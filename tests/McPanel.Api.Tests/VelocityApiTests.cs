@@ -238,6 +238,25 @@ public sealed partial class ApiValidationRegressionTests
         Assert.True(page2!.HasForwardingSecret);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Removing_the_Velocity_config_from_Files_applies_repair_permissions(bool move)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var config = await ConvertToVelocityAsync();
+        var marker = Path.Combine(Path.GetDirectoryName(config)!, "regular.txt");
+        await File.WriteAllTextAsync(marker, "fixture");
+        File.SetUnixFileMode(marker, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
+        var endpoint = $"/api/v1/servers/{_serverId}/files";
+        using var response = move
+            ? await SendJsonAsync(HttpMethod.Post, endpoint + "/move", """{"source":"velocity.toml","destination":"old.toml"}""")
+            : await SendJsonAsync(HttpMethod.Delete, endpoint + "?path=velocity.toml", "{}");
+        response.EnsureSuccessStatusCode();
+        Assert.False(File.Exists(config));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(marker));
+    }
+
     [Fact]
     public async Task Velocity_secret_stays_owner_only_through_instance_permission_normalization()
     {
@@ -293,13 +312,20 @@ public sealed partial class ApiValidationRegressionTests
         return await db.Servers.AsNoTracking().Where(x => x.Id == _serverId).Select(x => x.Port).SingleAsync();
     }
 
-    [Fact]
-    public async Task Velocity_save_restores_the_previous_file_and_secret_when_the_database_commit_fails()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Velocity_save_restores_the_previous_file_and_secret_when_the_database_commit_fails(bool existingEmptySecret)
     {
         var config = await ConvertToVelocityAsync();
         var instance = _paths!.Instance(_serverId);
         var secret = Path.Combine(instance, VelocityToml.DefaultSecretFile);
         File.Delete(secret);
+        if (existingEmptySecret)
+        {
+            await File.WriteAllBytesAsync(secret, []);
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(secret, UnixFileMode.UserRead);
+        }
         var customMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(config, customMode);
         var before = await File.ReadAllBytesAsync(config);
@@ -312,7 +338,12 @@ public sealed partial class ApiValidationRegressionTests
 
         Assert.Equal(before, await File.ReadAllBytesAsync(config));
         if (!OperatingSystem.IsWindows()) Assert.Equal(customMode, File.GetUnixFileMode(config));
-        Assert.False(File.Exists(secret));
+        if (existingEmptySecret)
+        {
+            Assert.Empty(await File.ReadAllBytesAsync(secret));
+            if (!OperatingSystem.IsWindows()) Assert.Equal(UnixFileMode.UserRead, File.GetUnixFileMode(secret));
+        }
+        else Assert.False(File.Exists(secret));
         Assert.Equal(port, await StoredPortAsync());
         Assert.DoesNotContain(Directory.EnumerateFiles(instance), x => Path.GetFileName(x).StartsWith(".velocity.toml.", StringComparison.Ordinal));
     }

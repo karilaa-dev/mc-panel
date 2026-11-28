@@ -444,6 +444,7 @@ public sealed partial class VelocityProxyService(
         // Normalization may run over the whole instance, including the rollback copy, so its mode is restored explicitly.
         UnixFileMode? priorMode = config is not null && !OperatingSystem.IsWindows() ? File.GetUnixFileMode(file) : null;
         byte[]? priorSecret = null;
+        UnixFileMode? priorSecretMode = null;
         var secretWritten = false;
         var activated = false;
         var committed = false;
@@ -454,8 +455,9 @@ public sealed partial class VelocityProxyService(
             {
                 // HasSecret was false, so an existing file here is empty; keep its bytes to put it back.
                 priorSecret = File.Exists(secret) ? await File.ReadAllBytesAsync(secret, cancellationToken) : null;
-                secretWritten = true;
+                if (priorSecret is not null && !OperatingSystem.IsWindows()) priorSecretMode = File.GetUnixFileMode(secret);
                 await WriteSecretAsync(root, secret, cancellationToken);
+                secretWritten = true;
             }
             cancellationToken.ThrowIfCancellationRequested();
             if (config is not null)
@@ -486,7 +488,11 @@ public sealed partial class VelocityProxyService(
                 if (secretWritten)
                 {
                     if (priorSecret is null) { if (File.Exists(secret!)) File.Delete(secret!); }
-                    else await File.WriteAllBytesAsync(secret!, priorSecret, CancellationToken.None);
+                    else
+                    {
+                        await File.WriteAllBytesAsync(secret!, priorSecret, CancellationToken.None);
+                        if (priorSecretMode is { } mode && !OperatingSystem.IsWindows()) File.SetUnixFileMode(secret!, mode);
+                    }
                 }
             }
             if (File.Exists(temporary)) File.Delete(temporary);

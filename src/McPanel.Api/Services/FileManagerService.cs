@@ -80,7 +80,7 @@ public sealed class FileManagerService(
             File.Move(temporary, target, true);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
-        if (permissions is not null) await permissions.NormalizeMutationAsync(serverId, target, cancellationToken);
+        if (permissions is not null) await permissions.NormalizeMutationAsync(serverId, target, CancellationToken.None);
     }
 
     public async Task CreateAsync(Guid serverId, string relativePath, bool directory, CancellationToken cancellationToken)
@@ -92,7 +92,7 @@ public sealed class FileManagerService(
         if (File.Exists(path) || Directory.Exists(path)) throw PanelProblems.Conflict("VALIDATION_FAILED", "The path already exists.");
         if (directory) Directory.CreateDirectory(path);
         else { Directory.CreateDirectory(Path.GetDirectoryName(path)!); using var _ = new FileStream(path, FileMode.CreateNew); }
-        if (permissions is not null) await permissions.NormalizeMutationAsync(serverId, path, cancellationToken);
+        if (permissions is not null) await permissions.NormalizeMutationAsync(serverId, path, CancellationToken.None);
     }
 
     public async Task UploadAsync(Guid serverId, string relativeDirectory, IFormFile file, CancellationToken cancellationToken, bool overwrite = false)
@@ -126,7 +126,7 @@ public sealed class FileManagerService(
             File.Move(temporary, target, overwrite);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
-        if (permissions is not null) await permissions.NormalizeMutationAsync(serverId, target, cancellationToken);
+        if (permissions is not null) await permissions.NormalizeMutationAsync(serverId, target, CancellationToken.None);
     }
 
     public (string Path, string Name) Download(Guid serverId, string relativePath)
@@ -158,7 +158,7 @@ public sealed class FileManagerService(
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         if (sourceIsFile) File.Move(source, destination);
         else Directory.Move(source, destination);
-        if (permissions is not null) await permissions.NormalizeMutationAsync(serverId, destination, cancellationToken);
+        if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, [source, destination], CancellationToken.None);
     }
 
     public async Task DeleteAsync(Guid serverId, string relativePath, CancellationToken cancellationToken)
@@ -171,6 +171,8 @@ public sealed class FileManagerService(
         if (File.Exists(path)) File.Delete(path);
         else if (Directory.Exists(path)) Directory.Delete(path, true);
         else throw PanelProblems.NotFound("Path");
+        if (permissions is not null && path == mutation.Velocity?.ConfigPath)
+            await permissions.NormalizeMutationAsync(serverId, path, CancellationToken.None);
     }
 
     public async Task ExtractAsync(Guid serverId, string archiveRelative, string destinationRelative, CancellationToken cancellationToken)
@@ -218,7 +220,7 @@ public sealed class FileManagerService(
                 .ToArray();
             if (!Directory.Exists(destination)) Directory.Move(stage, destination);
             else ActivateDirectory(stage, destination);
-            if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, changedPaths, cancellationToken);
+            if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, changedPaths, CancellationToken.None);
         }
         catch (Exception exception) when (exception is InvalidDataException or NotSupportedException)
         {

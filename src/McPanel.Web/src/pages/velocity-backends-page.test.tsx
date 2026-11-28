@@ -78,6 +78,28 @@ describe("VelocityBackendsPage", () => {
     expect(port).toBeInTheDocument()
   })
 
+  it("keeps a saved revision when an earlier refresh finishes late", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const key = ["velocity", config.serverId]
+    const user = userEvent.setup()
+    renderPage(client)
+    const port = await screen.findByRole("spinbutton", { name: "Listener port" })
+    let finishRefresh!: (value: VelocityConfigurationDto) => void
+    mockedApi.velocity.mockImplementationOnce(() => new Promise((resolve) => { finishRefresh = resolve }))
+    const refresh = client.invalidateQueries({ queryKey: key })
+    const saved = { ...config, revision: "rev-2", port: 25580 }
+    mockedApi.saveVelocity.mockResolvedValueOnce(saved)
+    await user.clear(port)
+    await user.type(port, String(saved.port))
+    await user.click(screen.getByRole("button", { name: "Save configuration" }))
+    await waitFor(() => expect(client.getQueryData(key)).toEqual(saved))
+
+    finishRefresh(config)
+    await refresh
+    expect(client.getQueryData(key)).toEqual(saved)
+    expect(port).toHaveValue(saved.port)
+  })
+
   it("retains a draft until the operator reloads another writer’s changes", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const user = userEvent.setup()

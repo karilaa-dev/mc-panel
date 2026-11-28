@@ -87,9 +87,11 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
 
   const save = useMutation({
     mutationFn: (submitted: UpdateVelocityConfigurationRequest) => api.saveVelocity(config.serverId, submitted),
-    onSuccess: (value, submitted) => {
+    onSuccess: async (value, submitted) => {
+      const queryKey = ["velocity", config.serverId]
+      await queryClient.cancelQueries({ queryKey, exact: true })
       setEdits((current) => current && current !== submitted ? { ...current, expectedRevision: value.revision } : null)
-      queryClient.setQueryData(["velocity", config.serverId], value)
+      queryClient.setQueryData(queryKey, value)
       void queryClient.invalidateQueries({ queryKey: ["server", config.serverId] })
       void queryClient.invalidateQueries({ queryKey: ["servers"] })
       toast.success("Velocity configuration saved", value.restartRequired ? { description: "Restart the proxy to apply it." } : undefined)
