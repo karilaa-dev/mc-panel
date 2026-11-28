@@ -179,7 +179,7 @@ public sealed class PropertiesService(
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Server");
-        EnsureMinecraft(server);
+        EnsureJavaServer(server);
         return RuntimeDto(server);
     }
 
@@ -190,7 +190,7 @@ public sealed class PropertiesService(
         using var serverLock = await keyedLock.AcquireAsync(id, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Server");
-        EnsureMinecraft(server);
+        EnsureJavaServer(server);
         EnsureStableState(server, processStatus.IsRunning(id));
         if (!await db.JavaRuntimes.AnyAsync(x => x.Id == dto.JavaRuntimeId, cancellationToken))
             throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
@@ -384,6 +384,13 @@ public sealed class PropertiesService(
     }
 
     private static void EnsureMinecraft(ServerEntity server)
+    {
+        EnsureJavaServer(server);
+        if (server.Kind == ServerKind.Velocity)
+            throw new PanelException(404, "VELOCITY_PAGE_UNAVAILABLE", "Velocity has no server.properties. Edit velocity.toml from the Backends page or Files.");
+    }
+
+    private static void EnsureJavaServer(ServerEntity server)
     {
         if (server.Kind == ServerKind.Gate)
             throw new PanelException(404, "GATE_PAGE_UNAVAILABLE", "This Minecraft-only configuration is not available for Gate servers.");

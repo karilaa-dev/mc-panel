@@ -625,8 +625,12 @@ public sealed class ProcessSupervisor(
         if (command.Trim().Equals("stop", StringComparison.OrdinalIgnoreCase)) { await StopAsync(id, cancellationToken); return; }
         await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
         {
-            if (await db.Servers.AnyAsync(x => x.Id == id && x.Kind == ServerKind.Gate, cancellationToken))
+            var kind = await db.Servers.Where(x => x.Id == id).Select(x => (ServerKind?)x.Kind).SingleOrDefaultAsync(cancellationToken);
+            if (kind == ServerKind.Gate)
                 throw new PanelException(409, "GATE_COMMAND_UNSUPPORTED", "Gate does not accept Minecraft console commands.");
+            // Velocity's shutdown, end and stop (optionally slash-prefixed, with a reason) all exit the
+            // proxy. Route them through the supervised stop so the exit is not treated as a crash.
+            if (kind == ServerKind.Velocity && IsVelocityShutdown(command)) { await StopAsync(id, cancellationToken); return; }
         }
         if (persistentRuntime.Enabled)
         {
@@ -791,7 +795,14 @@ public sealed class ProcessSupervisor(
         { logger.LogDebug(exception, "Console stream ended for {ServerId}", id); }
     }
 
-    private static ProcessStartInfo BuildStartInfo(ServerEntity server, string javaPath, string instance)
+    internal static bool IsVelocityShutdown(string command)
+    {
+        var name = command.Trim().TrimStart('/').Split(' ', 2, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        return name.Equals("shutdown", StringComparison.OrdinalIgnoreCase) || name.Equals("end", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("stop", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static ProcessStartInfo BuildStartInfo(ServerEntity server, string javaPath, string instance)
     {
         var start = new ProcessStartInfo
         {
@@ -805,7 +816,14 @@ public sealed class ProcessSupervisor(
         foreach (var argument in JvmArgumentParser.Parse(server.JvmArguments)) start.ArgumentList.Add(argument);
         if (server.LaunchMode == LaunchMode.ArgumentFile) start.ArgumentList.Add("@" + server.LaunchTarget.Replace(Path.DirectorySeparatorChar, '/'));
         else { start.ArgumentList.Add("-jar"); start.ArgumentList.Add(server.LaunchTarget); }
-        start.ArgumentList.Add("nogui");
+        if (server.Kind == ServerKind.Velocity)
+        {
+            // Velocity's official --port option overrides the bind port in velocity.toml, so the
+            // panel's conflict-checked port stays authoritative. Velocity has no nogui flag.
+            start.ArgumentList.Add("--port");
+            start.ArgumentList.Add(server.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        else start.ArgumentList.Add("nogui");
         start.Environment.Remove("JAVA_TOOL_OPTIONS"); start.Environment.Remove("_JAVA_OPTIONS"); start.Environment.Remove("JDK_JAVA_OPTIONS");
         foreach (var key in start.Environment.Keys.Where(x => x.StartsWith("MCPANEL_", StringComparison.OrdinalIgnoreCase) || x.StartsWith("ASPNETCORE_", StringComparison.OrdinalIgnoreCase)).ToArray())
             start.Environment.Remove(key);

@@ -260,7 +260,7 @@ function ConsoleSession({ serverId }: { serverId: string }) {
   return (
     <Page
       title="Console"
-      description={isGate ? "Follow Gate logs across reconnects. Warnings and errors are highlighted." : "Send Minecraft commands and follow logs across reconnects. Warnings and errors are highlighted."}
+      description={isGate ? "Follow Gate logs across reconnects. Warnings and errors are highlighted." : server.data?.kind === "Velocity" ? "Send Velocity commands and follow logs across reconnects. Warnings and errors are highlighted." : "Send Minecraft commands and follow logs across reconnects. Warnings and errors are highlighted."}
     >
       <Section
         title={isGate ? "Gate output" : "Server output"}
@@ -296,7 +296,7 @@ function ConsoleSession({ serverId }: { serverId: string }) {
           </div>
         </div>
         <div className="h-[clamp(10rem,calc(100dvh_-_31rem),42rem)] @xl/section:h-[clamp(12rem,calc(100dvh_-_28rem),42rem)] overflow-hidden rounded-lg bg-kumo-base p-3 ring ring-kumo-line">
-          <Suspense fallback={<Skeleton className="h-full" />}><TerminalView onReady={onTerminalReady} label={isGate ? "Gate proxy console output" : "Minecraft server console output"} /></Suspense>
+          <Suspense fallback={<Skeleton className="h-full" />}><TerminalView onReady={onTerminalReady} label={isGate ? "Gate proxy console output" : server.data?.kind === "Velocity" ? "Velocity proxy console output" : "Minecraft server console output"} /></Suspense>
         </div>
         {!isGate && <form onSubmit={submit}>
           <InputGroup disabled={sendCommand.isPending || !canSendCommand}>
@@ -304,7 +304,7 @@ function ConsoleSession({ serverId }: { serverId: string }) {
             <InputGroup.Input
               aria-label="Console command"
               className="font-mono"
-              placeholder={canSendCommand ? "Enter a Minecraft command without /" : "Start the server to send commands"}
+              placeholder={canSendCommand ? (server.data?.kind === "Velocity" ? "Enter a Velocity command, such as glist" : "Enter a Minecraft command without /") : "Start the server to send commands"}
               value={command}
               maxLength={4096}
               title={commandHint}
@@ -447,7 +447,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
   return (
     <Page
       title="Files"
-      description={isGate ? "Manage this Gate instance’s files. Forwarding secrets remain protected." : "Manage files inside this server’s confined directory."}
+      description={isGate ? "Manage this Gate instance’s files. Forwarding secrets remain protected." : server.data?.kind === "Velocity" ? "Manage this proxy’s files, including velocity.toml. The forwarding secret stays protected." : "Manage files inside this server’s confined directory."}
       actions={<>
         <input
           ref={uploadRef}
@@ -471,7 +471,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
       {modifyHint && !server.isLoading && <Banner variant="secondary" icon={<InfoCircleFilledIcon />} title="File changes are paused" description={modifyHint} />}
       <Section
         title={breadcrumb}
-        description={isGate ? "Gate configuration, versions, rollback data, and logs are available here. The keys directory is intentionally hidden." : "Archives are extracted with traversal, symlink, size, and entry-count checks."}
+        description={isGate ? "Gate configuration, versions, rollback data, and logs are available here. The keys directory is intentionally hidden." : server.data?.kind === "Velocity" ? "Edit velocity.toml here for settings the Backends page does not manage. forwarding.secret is hidden; reveal it from Backends." : "Archives are extracted with traversal, symlink, size, and entry-count checks."}
         actions={<Button size="sm" variant="ghost" shape="square" icon={RefreshIcon} aria-label="Refresh files" loading={files.isFetching && !files.isLoading} onClick={() => void refresh()} />}
         flush
       >

@@ -22,7 +22,7 @@ export function GateBackendsPage() {
   if (gate.isLoading || servers.isLoading) return <Page title="Backends" size="narrow"><SectionSkeleton rows={4} /><SectionSkeleton rows={2} /></Page>
   if (servers.isError) return <Page title="Backends" size="narrow"><ErrorBanner title="Servers unavailable" description={servers.error.message} onRetry={() => void servers.refetch()} /></Page>
   if (!gate.data) return <Page title="Backends" size="narrow"><EmptyState icon={<SignRightIcon />} title="Gate is unavailable" description="This Gate server could not be loaded." /></Page>
-  return <GateBackendsEditor key={gate.data.configuration.revision} gate={gate.data} servers={(servers.data ?? []).filter((server) => server.kind !== "Gate")} />
+  return <GateBackendsEditor key={gate.data.configuration.revision} gate={gate.data} servers={(servers.data ?? []).filter((server) => server.kind !== "Gate" && server.kind !== "Velocity")} />
 }
 
 function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: ServerSummaryDto[] }) {

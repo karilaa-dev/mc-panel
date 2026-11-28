@@ -16,7 +16,7 @@ import { ErrorBanner, SectionSkeleton } from "@/components/feedback"
 import { Modal, ModalClose } from "@/components/modal"
 import { DetailList, Section } from "@/components/section"
 
-type OfficialKind = "Vanilla" | "Paper" | "Fabric" | "Forge" | "NeoForge"
+type OfficialKind = "Vanilla" | "Paper" | "Fabric" | "Forge" | "NeoForge" | "Velocity"
 
 export function ServerCoreSettingsSection() {
   const { serverId = "" } = useParams()
@@ -87,13 +87,17 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
       setExistingJar(software.data.launchTarget)
   }
 
+  // A Velocity proxy only changes between Velocity versions; the API rejects cross-type changes.
+  const velocity = software.data?.kind === "Velocity"
   const versions = useMemo(() => {
     if (!catalog.data) return []
+    if (kind === "Velocity") return catalog.data.velocity ?? []
     if (kind === "NeoForge") return catalog.data.neoForge
     return catalog.data[kind.toLowerCase() as "vanilla" | "paper" | "fabric" | "forge"]
   }, [catalog.data, kind])
   const selectedVersion = mode === "Official" && !versions.includes(version) ? (versions[0] ?? "") : version
-  const paperBuilds = kind === "Paper" ? (catalog.data?.paperBuilds[selectedVersion] ?? []) : []
+  const paperBuilds = kind === "Paper" ? (catalog.data?.paperBuilds[selectedVersion] ?? [])
+    : kind === "Velocity" ? (catalog.data?.velocityBuilds?.[selectedVersion] ?? []) : []
   const selectedBuild = paperBuilds.some((item) => item.id === build) ? build : (paperBuilds[0]?.id ?? "")
   const fabricLoaders = catalog.data?.fabricLoaders ?? []
   const fabricInstallers = catalog.data?.fabricInstallers ?? []
@@ -104,7 +108,7 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
     : (loaderBuilds.some((item) => item.version === loader) ? loader : (loaderBuilds[0]?.version ?? ""))
   const selectedInstaller = fabricInstallers.some((item) => item.version === installer) ? installer : (fabricInstallers[0]?.version ?? "")
   const targetKind: ServerKind = mode === "CustomJar" ? "CustomJar" : kind
-  const requiredJava = recommendedJavaMajor(selectedVersion, targetKind)
+  const requiredJava = recommendedJavaMajor(selectedVersion, targetKind, catalog.data?.velocityJava)
   const compatibleJava = (java.data ?? []).filter((runtime) => targetKind === "Forge" && requiredJava === 8
     ? runtime.major === 8 : runtime.major >= requiredJava)
   const selectedJava = compatibleJava.some((runtime) => runtime.id === javaRuntimeId)
@@ -113,7 +117,7 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
   const stopped = server.data?.state === "Stopped"
   const customReady = customSource === "upload" ? Boolean(customJar) : Boolean(existingJar)
   const targetDetail = mode === "CustomJar" ? (customSource === "upload" ? customJar?.fileName : existingJar)
-    : kind === "Paper" ? `build ${selectedBuild}`
+    : kind === "Paper" || kind === "Velocity" ? `build ${selectedBuild}`
     : kind === "Fabric" ? `loader ${selectedLoader}, installer ${selectedInstaller}`
     : kind === "Forge" || kind === "NeoForge" ? `loader ${selectedLoader}` : undefined
   const selectionsReady = Boolean(selectedVersion && selectedJava) && (mode === "CustomJar" ? customReady
@@ -125,7 +129,7 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
     javaRuntimeId: selectedJava,
     includeExperimental: experimental,
     createBackup,
-    ...(kind === "Paper" && mode === "Official" && selectedBuild ? { build: selectedBuild } : {}),
+    ...((kind === "Paper" || kind === "Velocity") && mode === "Official" && selectedBuild ? { build: selectedBuild } : {}),
     ...(kind === "Fabric" && mode === "Official" ? { loaderVersion: selectedLoader, installerVersion: selectedInstaller } : {}),
     ...((kind === "Forge" || kind === "NeoForge") && mode === "Official" ? { loaderVersion: selectedLoader } : {}),
     ...(mode === "CustomJar" && customSource === "upload" && customJar ? { customJarImportToken: customJar.token } : {}),
@@ -160,37 +164,37 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
     <Section title="Current server core" description="The active launcher recorded by MC Panel.">
       <DetailList className="@3xl/section:grid-cols-4" items={[
         { label: "Core", value: serverKindLabel(software.data.kind) },
-        { label: "Minecraft", value: software.data.version },
+        { label: velocity ? "Version" : "Minecraft", value: software.data.version },
         { label: "Launcher", value: software.data.launchTarget, mono: true },
         { label: "Java", value: java.data?.find((item) => item.id === software.data?.javaRuntimeId)?.version ?? software.data.javaRuntimeId },
       ]} />
     </Section>
     <Section
-      title="Change server core"
-      description="Official cores are downloaded from verified catalogs. Custom JARs need an executable manifest."
+      title={velocity ? "Change Velocity version" : "Change server core"}
+      description={velocity ? "Velocity builds are downloaded from PaperMC and checked against their SHA-256 checksums." : "Official cores are downloaded from verified catalogs. Custom JARs need an executable manifest."}
       footer={<div className="flex w-full flex-col items-start gap-2 @xl/section:flex-row @xl/section:items-center @xl/section:justify-between @xl/section:gap-4">
-        <p className="text-sm text-kumo-subtle">{stopped ? "Worlds, properties, plugins, and mods stay in place." : "Stop the server to change its core."}</p>
+        <p className="text-sm text-kumo-subtle">{stopped ? (velocity ? "velocity.toml, plugins, and the forwarding secret stay in place." : "Worlds, properties, plugins, and mods stay in place.") : "Stop the server to change its core."}</p>
         <Button variant="primary" icon={ArrowsExchangeIcon} disabled={!stopped || !selectionsReady || jarUpload.isPending || awaitingJob} onClick={() => setConfirmOpen(true)}>Review server core change</Button>
       </div>}
     >
       {!stopped && <Banner variant="alert" icon={<AlertTriangleFilledIcon />} title="Stop the server first" description="Server core changes are disabled until the server is fully stopped." />}
       <div className="flex flex-col gap-5">
-        <div className="flex flex-col gap-2">
+        {!velocity && <div className="flex flex-col gap-2">
           <Label>Source</Label>
           <SegmentedControl aria-label="Source" value={mode} onValueChange={(values) => values[0] && setMode(values[0])} options={[
             { value: "Official", label: "Official server core" },
             { value: "CustomJar", label: "Custom JAR" },
           ]} />
-        </div>
+        </div>}
         {mode === "Official" ? <>
           <SwitchField id="software-experimental" label="Show experimental choices" description="Allow snapshots and unstable loader builds." checked={experimental} onCheckedChange={setExperimental} />
-          <div className="flex flex-col gap-2">
+          {!velocity && <div className="flex flex-col gap-2">
             <Label>Server core</Label>
             <SegmentedControl aria-label="Server core" value={kind} onValueChange={(values) => values[0] && setKind(values[0])} options={(["Vanilla", "Paper", "Fabric", "Forge", "NeoForge"] as OfficialKind[]).map((item) => ({ value: item, label: item }))} />
-          </div>
+          </div>}
           <div className="grid gap-5 @xl/section:grid-cols-2">
-            <Choice label="Minecraft version" value={selectedVersion} loading={catalog.isLoading} choices={versions.map((item) => ({ value: item, label: item }))} onChange={setVersion} placeholder="Choose version" />
-            {kind === "Paper" && <Choice label="Paper build" value={selectedBuild} choices={paperBuilds.map((item) => ({ value: item.id, label: `${item.id} · ${item.channel}` }))} onChange={setBuild} />}
+            <Choice label={velocity ? "Velocity version" : "Minecraft version"} value={selectedVersion} loading={catalog.isLoading} choices={versions.map((item) => ({ value: item, label: item }))} onChange={setVersion} placeholder="Choose version" />
+            {(kind === "Paper" || kind === "Velocity") && <Choice label={`${kind} build`} value={selectedBuild} choices={paperBuilds.map((item) => ({ value: item.id, label: `${item.id} · ${item.channel}` }))} onChange={setBuild} />}
             {kind === "Fabric" && <>
               <Choice label="Fabric loader" value={selectedLoader} choices={fabricLoaders.map((item) => ({ value: item.version, label: item.version }))} onChange={setLoader} />
               <Choice label="Fabric installer" value={selectedInstaller} choices={fabricInstallers.map((item) => ({ value: item.version, label: item.version }))} onChange={setInstaller} />
@@ -210,7 +214,7 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
           <Checkbox label="Create a backup before changing the server core" checked={createBackup} onCheckedChange={(checked) => setCreateBackup(checked === true)} />
           <p className="pl-6 text-sm text-kumo-subtle">Enabled by default. A backup failure cancels the change.</p>
         </div>
-        <Banner variant="secondary" icon={<CubeIcon />} title="Existing server content stays in place" description="Worlds, properties, plugins, mods, and unused launch files are preserved. A manual change clears the Modrinth pack link." />
+        <Banner variant="secondary" icon={<CubeIcon />} title={velocity ? "Existing proxy files stay in place" : "Existing server content stays in place"} description={velocity ? "Only server.jar is replaced. Velocity migrates velocity.toml itself on its next start if the new version needs it." : "Worlds, properties, plugins, mods, and unused launch files are preserved. A manual change clears the Modrinth pack link."} />
       </div>
     </Section>
     <Modal
@@ -218,7 +222,7 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
       onOpenChange={(open) => { if (!change.isPending) setConfirmOpen(open) }}
       dismissible={!change.isPending}
       title={`Change to ${serverKindLabel(targetKind)}?`}
-      description={`Minecraft ${selectedVersion} · Java ${compatibleJava.find((item) => item.id === selectedJava)?.major ?? requiredJava}${targetDetail ? ` · ${targetDetail}` : ""}`}
+      description={`${velocity ? "Velocity" : "Minecraft"} ${selectedVersion} · Java ${compatibleJava.find((item) => item.id === selectedJava)?.major ?? requiredJava}${targetDetail ? ` · ${targetDetail}` : ""}`}
       footer={<><ModalClose disabled={change.isPending} /><Button variant="primary" icon={ArrowsExchangeIcon} loading={change.isPending} onClick={() => change.mutate({ ...changeIntent, clientRequestId: requestIdentity.id })}>Change server core</Button></>}
     >
       <Banner variant={createBackup ? "default" : "alert"} icon={<InfoCircleFilledIcon />} title={createBackup ? "Backup required before activation" : "No backup selected"} description={createBackup ? "The backup must complete successfully before any launch files change." : "The change starts without creating a new recovery point."} />

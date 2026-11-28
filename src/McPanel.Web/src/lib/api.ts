@@ -31,6 +31,9 @@ import type {
   GateConfigurationWriteDto,
   GateBackendCheckDto,
   GateStatusDto,
+  UpdateVelocityConfigurationRequest,
+  VelocityConfigurationDto,
+  VelocitySecretDto,
   PlayerInventoryBackupDto,
   PlayerInventoryBackupPreviewDto,
   PlayerInventoryDto,
@@ -215,6 +218,12 @@ export const api = {
   }),
   gateVersions: () => request<string[]>("/catalog/gate"),
   gate: (id: string) => request<GateStatusDto>(`${serverPath(id)}/gate`),
+  velocity: (id: string) => request<VelocityConfigurationDto>(`${serverPath(id)}/velocity`),
+  saveVelocity: (id: string, body: UpdateVelocityConfigurationRequest) => request<VelocityConfigurationDto>(`${serverPath(id)}/velocity`, {
+    method: "PUT", body: JSON.stringify(body),
+  }),
+  revealVelocitySecret: (id: string) => request<VelocitySecretDto>(`${serverPath(id)}/velocity/secret/reveal`, { method: "POST" }),
+  generateVelocitySecret: (id: string) => request<VelocitySecretDto>(`${serverPath(id)}/velocity/secret/generate`, { method: "POST" }),
   checkGateBackends: (id: string, body: Pick<GateConfigurationWriteDto, "expectedRevision" | "mode" | "classicForwardingMode" | "backendServerIds" | "classic" | "externalBackends">) => request<GateBackendCheckDto[]>(`${serverPath(id)}/gate/check-backends`, {
     method: "POST", body: JSON.stringify(body),
   }),

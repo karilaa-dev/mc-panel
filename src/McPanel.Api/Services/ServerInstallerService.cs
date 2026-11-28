@@ -269,7 +269,7 @@ public sealed partial class ServerInstallerService(
             await operations.ProgressAsync(jobId, 10, "Resolving official distribution metadata", cancellationToken);
             var plan = await catalog.ResolveAsync(server.Kind, server.Version, server.DistributionBuild, server.LoaderVersion, server.InstallerVersion, includeExperimental, cancellationToken);
             if (runtime.Major < plan.RequiredJavaMajor)
-                throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Minecraft {server.Version} requires Java {plan.RequiredJavaMajor} or newer.");
+                throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{SoftwareName(server)} requires Java {plan.RequiredJavaMajor} or newer.");
             if (server.Kind == ServerKind.Forge && plan.RequiredJavaMajor == 8 && runtime.Major != 8)
                 throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
             await operations.ProgressAsync(jobId, 25, "Downloading and verifying server files", cancellationToken);
@@ -293,18 +293,29 @@ public sealed partial class ServerInstallerService(
             server.RequiredJavaMajor = plan.RequiredJavaMajor;
             server.IsExperimental = plan.Experimental;
             await operations.ProgressAsync(jobId, 80, "Writing initial configuration", cancellationToken);
-            await File.WriteAllTextAsync(Path.Combine(stage, "eula.txt"), $"# Accepted through MC Panel at {server.EulaAcceptedAt:O}{Environment.NewLine}eula=true{Environment.NewLine}", new UTF8Encoding(false), cancellationToken);
-            var properties = PropertiesDocument.Empty();
-            properties.Set("server-port", server.Port.ToString()); properties.Set("motd", server.Name);
-            properties.Set("max-players", "20"); properties.Set("online-mode", "true");
-            await File.WriteAllTextAsync(Path.Combine(stage, "server.properties"), properties.ToString(), new UTF8Encoding(false), cancellationToken);
+            if (server.Kind == ServerKind.Velocity)
+            {
+                // Start from the template inside the verified JAR so the file matches this Velocity version.
+                var template = await VelocityToml.ReadBundledDefaultAsync(Path.Combine(stage, "server.jar"), cancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(stage, VelocityToml.FileName), VelocityToml.PrepareInitial(template, server.Port), new UTF8Encoding(false), cancellationToken);
+                await VelocityProxyService.WriteSecretAsync(stage, Path.Combine(stage, VelocityToml.DefaultSecretFile), cancellationToken);
+                Directory.CreateDirectory(Path.Combine(stage, "plugins"));
+            }
+            else
+            {
+                await File.WriteAllTextAsync(Path.Combine(stage, "eula.txt"), $"# Accepted through MC Panel at {server.EulaAcceptedAt:O}{Environment.NewLine}eula=true{Environment.NewLine}", new UTF8Encoding(false), cancellationToken);
+                var properties = PropertiesDocument.Empty();
+                properties.Set("server-port", server.Port.ToString()); properties.Set("motd", server.Name);
+                properties.Set("max-players", "20"); properties.Set("online-mode", "true");
+                await File.WriteAllTextAsync(Path.Combine(stage, "server.properties"), properties.ToString(), new UTF8Encoding(false), cancellationToken);
+            }
             var destination = paths.Instance(id);
             if (Directory.Exists(destination)) throw PanelProblems.Conflict("SERVER_BUSY", "The managed server directory already exists.");
             Directory.Move(stage, destination);
             if (permissions is not null) await permissions.NormalizeInstanceAsync(id, cancellationToken);
             server.State = ServerState.Stopped; server.UpdatedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(cancellationToken);
-            await console.AppendAsync(id, "system", $"Installed {server.Kind} {server.Version} from verified official metadata.", cancellationToken);
+            await console.AppendAsync(id, "system", $"Installed {server.Kind} {server.Version}{(server.DistributionBuild is null ? "" : $" build {server.DistributionBuild}")} from verified official metadata.", cancellationToken);
             await operations.ProgressAsync(jobId, 95, "Installation complete", cancellationToken);
         }
         catch
@@ -491,7 +502,7 @@ public sealed partial class ServerInstallerService(
             await operations.ProgressAsync(jobId, 15, "Resolving latest pinned-version build", cancellationToken);
             var plan = await catalog.ResolveAsync(server.Kind, server.Version, null, null, null, server.IsExperimental, cancellationToken);
             if (runtime.Major < plan.RequiredJavaMajor)
-                throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Minecraft {server.Version} requires Java {plan.RequiredJavaMajor} or newer.");
+                throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{SoftwareName(server)} requires Java {plan.RequiredJavaMajor} or newer.");
             if (server.Kind == ServerKind.Forge && plan.RequiredJavaMajor == 8 && runtime.Major != 8)
                 throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
             var artifact = Path.Combine(stage, plan.Artifact.FileName);
@@ -521,7 +532,9 @@ public sealed partial class ServerInstallerService(
             server.State = ServerState.Stopped; server.RestartRequired = false; server.UpdatedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(cancellationToken);
             if (permissions is not null) await permissions.NormalizeMutationsAsync(id, changedPaths, cancellationToken);
-            await console.AppendAsync(id, "system", $"Updated {server.Kind} for Minecraft {server.Version}.", cancellationToken);
+            await console.AppendAsync(id, "system", server.Kind == ServerKind.Velocity
+                ? $"Updated Velocity {server.Version} to build {server.DistributionBuild}."
+                : $"Updated {server.Kind} for Minecraft {server.Version}.", cancellationToken);
         }
         catch
         {
@@ -621,6 +634,9 @@ public sealed partial class ServerInstallerService(
         foreach (var directory in Directory.EnumerateDirectories(source)) CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
     }
 
+    private static string SoftwareName(ServerEntity server) =>
+        server.Kind == ServerKind.Velocity ? $"Velocity {server.Version}" : $"Minecraft {server.Version}";
+
     internal static bool IsModLoader(ServerKind kind) => kind is ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge;
 
     private static void Validate(CreateServerRequest request)
@@ -632,8 +648,11 @@ public sealed partial class ServerInstallerService(
             throw PanelProblems.Validation("Upload an executable custom JAR before creating the server.");
         if (request.Kind != ServerKind.CustomJar && !string.IsNullOrWhiteSpace(request.CustomJarImportToken))
             throw PanelProblems.Validation("A custom JAR import token is only valid for Custom JAR servers.");
+        // Velocity is not Mojang software and never runs a world, so it has no EULA to accept.
         ValidateCommon(request.Name, request.Version, request.JavaRuntimeId, request.MemoryMb,
-            request.Port, request.EulaAccepted);
+            request.Port, request.EulaAccepted || request.Kind == ServerKind.Velocity);
+        if (request.Kind == ServerKind.Velocity && (request.LoaderVersion is not null || request.InstallerVersion is not null))
+            throw PanelProblems.Validation("Velocity does not use loader or installer versions.");
         if (request.Version.Length > 64 || request.Build?.Length > 64 || request.LoaderVersion?.Length > 64 || request.InstallerVersion?.Length > 64)
             throw PanelProblems.Validation("Distribution metadata values are too long.");
     }

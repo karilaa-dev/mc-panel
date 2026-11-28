@@ -20,6 +20,9 @@ type CatalogView = ModrinthProjectCardView
 
 const modLoaders = ["fabric", "forge", "neoforge"]
 const pluginLoaders = ["paper", "purpur", "spigot", "bukkit"]
+const velocityLoaders = ["velocity"]
+// Velocity's own version is not a Minecraft version, so its plugin search starts unfiltered.
+const anyGameVersion = "any"
 
 function label(value: string) {
   if (value === "neoforge") return "NeoForge"
@@ -50,11 +53,13 @@ export function Pager({ offset, pageSize, shown, total, fetching, onChange }: {
 export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; server: ServerSummaryDto; kind: CatalogKind }) {
   const queryClient = useQueryClient()
   const resultsRef = useRef<HTMLDivElement>(null)
-  const actualLoader = kind === "plugin" ? "paper" : server.kind.toLowerCase()
-  const loaderOptions = kind === "plugin" ? pluginLoaders : modLoaders
+  const velocity = server.kind === "Velocity"
+  const actualLoader = velocity ? "velocity" : kind === "plugin" ? "paper" : server.kind.toLowerCase()
+  const loaderOptions = velocity ? velocityLoaders : kind === "plugin" ? pluginLoaders : modLoaders
   const [searchInput, setSearchInput] = useState("")
   const [searchText, setSearchText] = useState("")
-  const [gameVersion, setGameVersion] = useState(server.version)
+  const [gameVersion, setGameVersion] = useState(velocity ? anyGameVersion : server.version)
+  const gameVersionFilter = gameVersion === anyGameVersion ? undefined : gameVersion
   const [loader, setLoader] = useState(actualLoader)
   const [view, setView] = useState<CatalogView>("list")
   const [offset, setOffset] = useState(0)
@@ -70,18 +75,19 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
         ? catalog.data.paper
         : [...catalog.data.fabric, ...catalog.data.forge, ...catalog.data.neoForge]
       : []
+    if (velocity) return [anyGameVersion, ...(catalog.data?.paper ?? [])]
     return [server.version, ...source.filter((value) => value !== server.version)]
       .filter((value, index, values) => values.indexOf(value) === index)
-  }, [catalog.data, kind, server.version])
+  }, [catalog.data, kind, server.version, velocity])
   const projects = useQuery({
     queryKey: ["modrinth-search", kind, serverId, searchText, gameVersion, loader, offset],
-    queryFn: () => api.modrinthSearch(kind, searchText, offset, { serverId, gameVersion, loader, limit: 20 }),
+    queryFn: () => api.modrinthSearch(kind, searchText, offset, { serverId, gameVersion: gameVersionFilter, loader, limit: 20 }),
     // Keep showing the current page while the next one loads instead of flashing skeletons.
     placeholderData: keepPreviousData,
   })
   const versions = useQuery({
     queryKey: ["modrinth-versions", kind, dialogProject?.id, serverId, gameVersion, loader],
-    queryFn: () => api.modrinthVersions(dialogProject!.id, { serverId, projectType: kind, gameVersion, loader }),
+    queryFn: () => api.modrinthVersions(dialogProject!.id, { serverId, projectType: kind, gameVersion: gameVersionFilter, loader }),
     enabled: Boolean(project),
   })
   const versionId = versions.data?.some((version) => version.id === selectedVersionId)
@@ -173,7 +179,7 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
             label="Minecraft version"
             className="w-full"
             loading={catalog.isLoading}
-            items={versionOptions.map((value) => ({ value, label: value }))}
+            items={versionOptions.map((value) => ({ value, label: value === anyGameVersion ? "Any version" : value }))}
             value={gameVersion}
             onValueChange={(value) => { if (value) { setGameVersion(value as string); resetResults() } }}
           />

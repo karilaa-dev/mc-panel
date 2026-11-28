@@ -27,7 +27,7 @@ public sealed class FileManagerService(
         RejectProtectedGatePath(access, directory);
         if (!Directory.Exists(directory)) throw PanelProblems.NotFound("Directory");
         return Directory.EnumerateFileSystemEntries(directory)
-            .Where(path => !access.IsGate || !IsProtectedGatePath(root, path))
+            .Where(path => !IsProtected(access.Root, access.IsGate, access.VelocitySecrets, path))
             .Select(path =>
         {
             var info = new FileInfo(path);
@@ -145,11 +145,13 @@ public sealed class FileManagerService(
         var root = mutation.Root;
         var source = resolver.Resolve(root, sourceRelative, false);
         RejectProtectedGatePath(mutation, source);
+        RejectProtectedContainer(mutation, source);
         var sourceIsFile = File.Exists(source);
         var sourceIsDirectory = Directory.Exists(source);
         if (!sourceIsFile && !sourceIsDirectory) throw PanelProblems.NotFound("Path");
         var destination = resolver.Resolve(root, destinationRelative);
         RejectProtectedGatePath(mutation, destination);
+        RejectProtectedContainer(mutation, destination);
         if (File.Exists(destination) || Directory.Exists(destination)) throw PanelProblems.Conflict("VALIDATION_FAILED", "The destination already exists.");
         if (sourceIsDirectory && IsDescendant(destination, source))
             throw PanelProblems.Validation("A directory cannot be moved inside itself.");
@@ -165,6 +167,7 @@ public sealed class FileManagerService(
         using var mutation = await AcquireMutationAsync(serverId, cancellationToken);
         var path = resolver.Resolve(mutation.Root, relativePath, false);
         RejectProtectedGatePath(mutation, path);
+        RejectProtectedContainer(mutation, path);
         if (File.Exists(path)) File.Delete(path);
         else if (Directory.Exists(path)) Directory.Delete(path, true);
         else throw PanelProblems.NotFound("Path");
@@ -207,7 +210,7 @@ public sealed class FileManagerService(
                 await using var target = new FileStream(output, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, true);
                 actual = await CopyWithLimitAsync(source, target, actual, options.Value.MaxExtractedBytes, cancellationToken);
             }
-            if (mutation.IsGate) ValidateGateActivation(stage, destination, root);
+            if (mutation.IsGate || mutation.VelocitySecrets is not null) ValidateProtectedActivation(mutation, stage, destination);
             ValidateActivation(stage, destination);
             var changedPaths = Directory.EnumerateFileSystemEntries(stage, "*", SearchOption.AllDirectories)
                 .Select(path => Path.Combine(destination, Path.GetRelativePath(stage, path)))
@@ -317,7 +320,7 @@ public sealed class FileManagerService(
                 ?? throw PanelProblems.NotFound("Server");
             var root = paths.Instance(serverId);
             if (!Directory.Exists(root)) throw PanelProblems.NotFound("Server directory");
-            return new ServerFileAccess(root, server.Kind == ServerKind.Gate);
+            return new ServerFileAccess(root, server.Kind == ServerKind.Gate, VelocitySecrets(server.Kind, root));
         }
     }
 
@@ -336,7 +339,7 @@ public sealed class FileManagerService(
 
             var root = paths.Instance(serverId);
             if (!Directory.Exists(root)) throw PanelProblems.NotFound("Server directory");
-            return new MutationLease(root, server.Kind == ServerKind.Gate, serverLock);
+            return new MutationLease(root, server.Kind == ServerKind.Gate, VelocitySecrets(server.Kind, root), serverLock);
         }
         catch
         {
@@ -345,41 +348,58 @@ public sealed class FileManagerService(
         }
     }
 
-    private static void ValidateGateActivation(string source, string destination, string root)
+    private static void ValidateProtectedActivation(MutationLease mutation, string source, string destination)
     {
         foreach (var entry in Directory.EnumerateFileSystemEntries(source, "*", SearchOption.AllDirectories))
         {
             var relative = Path.GetRelativePath(source, entry);
             var target = Path.GetFullPath(Path.Combine(destination, relative));
-            if (IsProtectedGatePath(root, target)) throw PanelProblems.NotFound("Path");
+            if (IsProtected(mutation.Root, mutation.IsGate, mutation.VelocitySecrets, target)) throw PanelProblems.NotFound("Path");
         }
     }
 
     private static void RejectProtectedGatePath(ServerFileAccess access, string path)
     {
-        if (access.IsGate && IsProtectedGatePath(access.Root, path)) throw PanelProblems.NotFound("Path");
+        if (IsProtected(access.Root, access.IsGate, access.VelocitySecrets, path)) throw PanelProblems.NotFound("Path");
     }
 
     private static void RejectProtectedGatePath(MutationLease mutation, string path)
     {
-        if (mutation.IsGate && IsProtectedGatePath(mutation.Root, path)) throw PanelProblems.NotFound("Path");
+        if (IsProtected(mutation.Root, mutation.IsGate, mutation.VelocitySecrets, path)) throw PanelProblems.NotFound("Path");
     }
 
-    private static bool IsProtectedGatePath(string root, string path)
+    // Moving or deleting a directory that holds the Velocity secret would expose or replace it under another name.
+    private static void RejectProtectedContainer(MutationLease mutation, string path)
     {
-        var protectedRoot = Path.GetFullPath(Path.Combine(root, "keys"));
-        var candidate = Path.GetFullPath(path);
+        if (mutation.VelocitySecrets is not { } secrets) return;
+        var candidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (secrets.Any(secret => IsDescendant(secret, candidate))) throw PanelProblems.NotFound("Path");
+    }
+
+    // Gate keeps secrets under keys/. Velocity reads its forwarding secret from a single file;
+    // the Backends page reveals and replaces it, so the file browser never exposes it.
+    private static bool IsProtected(string root, bool isGate, IReadOnlyList<string>? velocitySecrets, string path)
+    {
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var candidate = Path.GetFullPath(path);
+        if (velocitySecrets is not null) return velocitySecrets.Any(secret => candidate.Equals(secret, comparison));
+        if (!isGate) return false;
+        var protectedRoot = Path.GetFullPath(Path.Combine(root, "keys"));
         return candidate.Equals(protectedRoot, comparison)
             || candidate.StartsWith(protectedRoot + Path.DirectorySeparatorChar, comparison);
     }
 
-    private record ServerFileAccess(string Root, bool IsGate);
+    // Never throws, so an invalid velocity.toml can still be opened and repaired from Files.
+    private static IReadOnlyList<string>? VelocitySecrets(ServerKind kind, string root) =>
+        kind == ServerKind.Velocity ? VelocityProxyService.ProtectedSecretPaths(root) : null;
 
-    private sealed class MutationLease(string root, bool isGate, IDisposable serverLock) : IDisposable
+    private record ServerFileAccess(string Root, bool IsGate, IReadOnlyList<string>? VelocitySecrets);
+
+    private sealed class MutationLease(string root, bool isGate, IReadOnlyList<string>? velocitySecrets, IDisposable serverLock) : IDisposable
     {
         public string Root { get; } = root;
         public bool IsGate { get; } = isGate;
+        public IReadOnlyList<string>? VelocitySecrets { get; } = velocitySecrets;
         public void Dispose() => serverLock.Dispose();
     }
 }

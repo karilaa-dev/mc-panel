@@ -1,4 +1,4 @@
-export type ServerKind = "Vanilla" | "Paper" | "Fabric" | "Forge" | "NeoForge" | "CustomJar" | "Gate"
+export type ServerKind = "Vanilla" | "Paper" | "Fabric" | "Forge" | "NeoForge" | "CustomJar" | "Gate" | "Velocity"
 
 export type ServerState =
   | "Installing"
@@ -518,6 +518,53 @@ export interface CatalogDto {
   forgeBuilds: Record<string, LoaderBuildDto[]>
   neoForgeBuilds: Record<string, LoaderBuildDto[]>
   fetchedAt: string
+  /** Velocity versions (3.0 and newer); empty when PaperMC's Fill API is unavailable. */
+  velocity?: string[] | null
+  velocityBuilds?: Record<string, PaperBuildDto[]> | null
+  /** Minimum Java major per Velocity version, from Fill metadata. */
+  velocityJava?: Record<string, number> | null
+}
+
+export type VelocityForwardingMode = "NONE" | "LEGACY" | "BUNGEEGUARD" | "MODERN"
+
+export interface VelocityBackendDto {
+  name: string
+  address: string
+  serverId?: string | null
+  serverName?: string | null
+}
+
+export interface VelocityForcedHostDto {
+  hostname: string
+  servers: string[]
+}
+
+export interface VelocityConfigurationDto {
+  serverId: string
+  revision: string
+  port: number
+  servers: VelocityBackendDto[]
+  try: string[]
+  forcedHosts: VelocityForcedHostDto[]
+  forwardingMode: VelocityForwardingMode
+  onlineMode: boolean
+  hasForwardingSecret: boolean
+  restartRequired: boolean
+  warnings: string[]
+}
+
+export interface UpdateVelocityConfigurationRequest {
+  expectedRevision: string
+  port: number
+  servers: Array<Pick<VelocityBackendDto, "name" | "address">>
+  try: string[]
+  forcedHosts: VelocityForcedHostDto[]
+  forwardingMode: VelocityForwardingMode
+  onlineMode: boolean
+}
+
+export interface VelocitySecretDto {
+  secret: string
 }
 
 export type ModParseStatus = "Parsed" | "Partial" | "Invalid" | "Unrecognized"
@@ -649,7 +696,8 @@ export interface CreateServerRequest {
   javaRuntimeId: string
   memoryMb: number
   port: number
-  eulaAccepted: true
+  /** Always true for Minecraft servers; Velocity proxies send false because they have no EULA. */
+  eulaAccepted: boolean
   startOnBoot?: boolean
   includeExperimental?: boolean
   build?: string

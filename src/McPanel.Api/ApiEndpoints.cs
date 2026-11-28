@@ -188,6 +188,18 @@ public static partial class ApiEndpoints
             response.Headers.CacheControl = "no-store";
             return await gate.GenerateSecretAsync(id, kind, request.ConfirmReplace, token);
         });
+        api.MapGet("/servers/{id:guid}/velocity", (Guid id, VelocityProxyService velocity, CancellationToken token) => velocity.GetAsync(id, token));
+        api.MapPut("/servers/{id:guid}/velocity", (Guid id, UpdateVelocityConfigurationRequest request, VelocityProxyService velocity, CancellationToken token) => velocity.UpdateAsync(id, request, token));
+        api.MapPost("/servers/{id:guid}/velocity/secret/reveal", async (Guid id, HttpResponse response, VelocityProxyService velocity, CancellationToken token) =>
+        {
+            response.Headers.CacheControl = "no-store";
+            return await velocity.RevealSecretAsync(id, token);
+        });
+        api.MapPost("/servers/{id:guid}/velocity/secret/generate", async (Guid id, HttpResponse response, VelocityProxyService velocity, CancellationToken token) =>
+        {
+            response.Headers.CacheControl = "no-store";
+            return await velocity.GenerateSecretAsync(id, token);
+        });
         api.MapGet("/system/info", (PanelPaths paths) =>
         {
             var total = HostMetricsService.ReadMemory().Total;

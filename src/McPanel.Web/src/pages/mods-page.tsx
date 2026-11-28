@@ -99,7 +99,7 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
   const [sheetOpen, setSheetOpen] = useState(false)
   const server = useQuery({ queryKey: ["server", serverId], queryFn: () => api.server(serverId) })
   const supportsMods = server.data ? moddedKinds.has(server.data.kind) : false
-  const supportsPlugins = server.data?.kind === "Paper"
+  const supportsPlugins = server.data?.kind === "Paper" || server.data?.kind === "Velocity"
   const supported = kind === "plugin" ? supportsPlugins : supportsMods || Boolean(server.data?.modpack)
   const canBrowse = kind === "plugin" ? supportsPlugins : supportsMods
   const plural = kind === "plugin" ? "plugins" : "mods"
@@ -167,7 +167,7 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
   ]
 
   return <Page title={title} description={kind === "plugin"
-    ? "Installed Paper plugins and compatible Modrinth downloads."
+    ? `Installed ${server.data?.kind === "Velocity" ? "Velocity" : "Paper"} plugins and compatible Modrinth downloads.`
     : "Installed files, compatible Modrinth downloads, and modpack drift."}
   >
     <Tabs variant="underline" value={tab} onValueChange={setTab} tabs={tabs} />

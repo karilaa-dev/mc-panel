@@ -37,8 +37,9 @@ All paths below use the `/api/v1` prefix.
 | `/servers/{id}/backups` | Backup creation, download, restore, and deletion |
 | `/servers/{id}/schedules` | Timed server actions |
 | `/servers/{id}/mods` | Mod inventory and Modrinth installation |
-| `/servers/{id}/plugins` | Paper plugin inventory and Modrinth installation |
+| `/servers/{id}/plugins` | Paper and Velocity plugin inventory and Modrinth installation |
 | `/servers/{id}/gate` | Gate configuration, updates, backends, and secrets |
+| `/servers/{id}/velocity` | Velocity backends, connection order, forced hosts, forwarding, and secret |
 | `/modrinth` | Project search, versions, and modpack imports |
 | `/java` | Runtime discovery and custom executable validation |
 | `/catalog` | Minecraft distributions, versions, and builds |
@@ -65,6 +66,21 @@ symlink escapes.
 
 Gate is a normal server kind. Each Gate has its own listener, configuration,
 backends, secrets, logs, and rollback copy.
+
+`Velocity` is a Java server kind created with `POST /servers` (`eulaAccepted`
+may be false). `/catalog` adds `velocity`, `velocityBuilds` and `velocityJava`.
+`GET /servers/{id}/velocity` reads the managed parts of `velocity.toml`;
+`PUT` writes them with the expected `revision` (a SHA-256 of the file) and
+returns `409 CONFIGURATION_CHANGED` when the file changed, or
+`409 VELOCITY_CONFIG_UNSUPPORTED` when its layout cannot be edited safely.
+`POST /servers/{id}/velocity/secret/reveal` and `/secret/generate` return the
+forwarding secret with `Cache-Control: no-store`, or
+`409 VELOCITY_CONFIG_UNSUPPORTED` when `forwarding-secret-file` leaves the
+instance, passes through a link or names a directory or `velocity.toml`. The
+secret file is hidden from `/files`, which keeps working when `velocity.toml`
+is invalid. `server.properties` endpoints return `404 VELOCITY_PAGE_UNAVAILABLE`.
+Software changes cannot convert between Velocity and Minecraft cores. See
+[Velocity proxies](../../deploy/VELOCITY.md).
 
 Inventory reads return Minecraft's most recent saved file, which may lag behind
 an online player. Inventory restores require that player to be offline. MC

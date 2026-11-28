@@ -1,5 +1,6 @@
 using McPanel.Api.Configuration;
 using McPanel.Api.Data;
+using McPanel.Api.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 
 namespace McPanel.Api.Services;
@@ -13,7 +14,9 @@ public sealed class InstancePermissionService(
         if (OperatingSystem.IsWindows()) return;
         var kind = await KindAsync(serverId, cancellationToken);
         if (kind is null) return;
-        NormalizeTree(paths.Instance(serverId), kind == ServerKind.Gate);
+        var root = paths.Instance(serverId);
+        NormalizeTree(root, kind == ServerKind.Gate, ownerOnly: OwnerOnlyFiles(kind.Value, root));
+        if (kind == ServerKind.Velocity) ProtectVelocitySecret(root);
     }
 
     public Task NormalizeMutationAsync(
@@ -42,11 +45,35 @@ public sealed class InstancePermissionService(
         var kind = await KindAsync(serverId, cancellationToken);
         if (kind is null) return;
         var privateInstance = kind == ServerKind.Gate;
+        var ownerOnly = OwnerOnlyFiles(kind.Value, root);
         foreach (var mutation in mutations)
         {
             cancellationToken.ThrowIfCancellationRequested();
             NormalizeAncestors(root, mutation, privateInstance);
-            NormalizeEntry(mutation, privateInstance);
+            NormalizeEntry(mutation, privateInstance, ownerOnly: ownerOnly?.Contains(mutation) == true);
+        }
+        if (kind == ServerKind.Velocity) ProtectVelocitySecret(root);
+    }
+
+    // Velocity runs as the panel user, so its forwarding secret never needs group access. Files that hold it are
+    // never widened to group access, even briefly, and are then forced back to 0600.
+    private static HashSet<string>? OwnerOnlyFiles(ServerKind kind, string root) =>
+        kind == ServerKind.Velocity ? new HashSet<string>(VelocityProxyService.ProtectedSecretPaths(root), StringComparer.Ordinal) : null;
+
+    private static void ProtectVelocitySecret(string root)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var resolver = new SafePathResolver();
+        foreach (var secret in VelocityProxyService.ProtectedSecretPaths(root))
+        {
+            try
+            {
+                // Same confinement as Files: never follow a link at the secret or any of its parent directories.
+                var path = resolver.Resolve(root, Path.GetRelativePath(Path.GetFullPath(root), secret));
+                if (File.Exists(path) && (File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
+                    File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException or PanelException) { }
         }
     }
 
@@ -58,7 +85,7 @@ public sealed class InstancePermissionService(
     }
 
 #pragma warning disable CA1416 // Guarded by the public non-Windows entry points and import call site.
-    internal static void NormalizeTree(string root, bool privateInstance, bool tolerateMissing = false)
+    internal static void NormalizeTree(string root, bool privateInstance, bool tolerateMissing = false, IReadOnlySet<string>? ownerOnly = null)
     {
         if (!Directory.Exists(root)) return;
         var enumeration = new EnumerationOptions
@@ -76,7 +103,7 @@ public sealed class InstancePermissionService(
         }
         catch (Exception exception) when (tolerateMissing && exception is FileNotFoundException or DirectoryNotFoundException)
         { return; }
-        foreach (var file in files) NormalizeEntry(file, privateInstance, tolerateMissing);
+        foreach (var file in files) NormalizeEntry(file, privateInstance, tolerateMissing, ownerOnly?.Contains(Path.GetFullPath(file)) == true);
         foreach (var directory in directories) NormalizeEntry(directory, privateInstance, tolerateMissing);
     }
 
@@ -94,7 +121,7 @@ public sealed class InstancePermissionService(
         }
     }
 
-    private static void NormalizeEntry(string path, bool privateInstance, bool tolerateMissing = true)
+    private static void NormalizeEntry(string path, bool privateInstance, bool tolerateMissing = true, bool ownerOnly = false)
     {
         try
         {
@@ -112,6 +139,11 @@ public sealed class InstancePermissionService(
             var current = File.GetUnixFileMode(path);
             var executable = (current & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute)) != 0;
             var fileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            if (ownerOnly)
+            {
+                File.SetUnixFileMode(path, fileMode);
+                return;
+            }
             if (executable) fileMode |= UnixFileMode.UserExecute;
             if (!privateInstance)
             {

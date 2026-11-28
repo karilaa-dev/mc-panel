@@ -111,6 +111,7 @@ builder.Services.AddSingleton<JavaDiscoveryService>(); builder.Services.AddSingl
 builder.Services.AddSingleton<PersistentRuntimeClient>();
 builder.Services.AddSingleton<GateReleaseService>(); builder.Services.AddSingleton<GateConfigurationService>();
 builder.Services.AddSingleton<GateApiClient>(); builder.Services.AddSingleton<GateProxyService>();
+builder.Services.AddSingleton<VelocityProxyService>();
 builder.Services.AddHostedService<GateConfigurationReconciler>();
 builder.Services.AddSingleton<ServerExportService>();
 builder.Services.AddSingleton<InstanceExportService>();

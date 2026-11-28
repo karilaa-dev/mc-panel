@@ -31,8 +31,8 @@ public sealed class ModMetadataService(
             ?? throw PanelProblems.NotFound("Server");
         if (!plugin && server.Kind is not (ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge))
             throw PanelProblems.Validation("Mods are available only for Fabric, Forge, and NeoForge servers.");
-        if (plugin && server.Kind != ServerKind.Paper)
-            throw PanelProblems.Validation("Plugins are available only for Paper servers.");
+        if (plugin && server.Kind is not (ServerKind.Paper or ServerKind.Velocity))
+            throw PanelProblems.Validation("Plugins are available only for Paper and Velocity servers.");
 
         var directory = Path.Combine(paths.Instance(serverId), plugin ? "plugins" : "mods");
         if (!Directory.Exists(directory)) return [];
@@ -45,7 +45,7 @@ public sealed class ModMetadataService(
         {
             cancellationToken.ThrowIfCancellationRequested();
             result.Add(plugin
-                ? await ReadPluginFileAsync(file, cancellationToken)
+                ? await ReadPluginFileAsync(file, cancellationToken, server.Kind == ServerKind.Velocity)
                 : await ReadFileAsync(server.Kind, file, cancellationToken));
         }
         return result;
@@ -71,7 +71,7 @@ public sealed class ModMetadataService(
         }
     }
 
-    internal async Task<ModFileDto> ReadPluginFileAsync(string path, CancellationToken cancellationToken)
+    internal async Task<ModFileDto> ReadPluginFileAsync(string path, CancellationToken cancellationToken, bool velocity = false)
     {
         var info = new FileInfo(path);
         if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)
@@ -81,6 +81,16 @@ public sealed class ModMetadataService(
             using var archive = ZipFile.OpenRead(path);
             if (archive.Entries.Count > options.Value.MaxArchiveEntries)
                 return Invalid(info, "The JAR contains too many archive entries.");
+            if (velocity)
+            {
+                var velocityDescriptor = FindEntry(archive, "velocity-plugin.json");
+                if (velocityDescriptor is null) return Unrecognized(info, "No Velocity plugin descriptor was found.");
+                using var json = JsonDocument.Parse(await ReadTextAsync(velocityDescriptor, cancellationToken));
+                var root = json.RootElement;
+                var id = JsonString(root, "id");
+                return Parsed(info, velocityDescriptor.FullName, null, [new ModDeclarationDto(
+                    id, JsonString(root, "name") ?? id, JsonString(root, "version"), JsonString(root, "description"), ReadJsonAuthors(root))]);
+            }
             var descriptor = FindEntry(archive, "paper-plugin.yml") ?? FindEntry(archive, "plugin.yml");
             if (descriptor is null) return Unrecognized(info, "No Paper or Bukkit plugin descriptor was found.");
             var values = ParsePluginDescriptor(await ReadTextAsync(descriptor, cancellationToken));
@@ -92,7 +102,7 @@ public sealed class ModMetadataService(
             return Parsed(info, descriptor.FullName, null, [declaration]);
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
         {
             return Invalid(info, CleanMessage(exception.Message));
         }

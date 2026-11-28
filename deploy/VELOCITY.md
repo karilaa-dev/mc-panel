@@ -1,0 +1,119 @@
+# Velocity proxies
+
+MC Panel installs [PaperMC Velocity](https://docs.papermc.io/velocity/) 3.0 and
+newer as a managed Java server. Choose **Create server → Proxy → Velocity**,
+pick a version and build, a Java runtime, RAM (1 GiB by default), a name and a
+listener port. Velocity has no Minecraft EULA, so none is asked for.
+
+## Installation
+
+Versions, builds and the minimum Java version come from PaperMC's Fill API
+(`fill.papermc.io/v3/projects/velocity`). STABLE and RECOMMENDED builds are
+offered by default; snapshot versions and BETA/ALPHA builds need **Show
+experimental versions**. Versions PaperMC marks UNSUPPORTED appear only in the
+experimental list. The JAR is verified against Fill's SHA-256 before activation.
+
+The first `velocity.toml` is the template bundled in the downloaded JAR, so it
+matches that Velocity version. MC Panel changes only two things: `bind` uses the
+chosen port, and the template's sample `lobby`, `factions` and `minigames`
+backends and their forced hosts are removed, because they point at addresses
+that do not exist. A random `forwarding.secret` is created with mode 0600, so
+it is never readable by the panel group, even briefly.
+
+**Update** on the overview installs the newest stable build of the same version.
+**Runtime → Change Velocity version** moves to another Velocity version. Both
+replace `server.jar` only. A proxy cannot become a Minecraft server core, or the
+reverse.
+
+## Running
+
+The panel launches `java <heap and JVM flags> -jar server.jar --port <port>`.
+Velocity's official `--port` option overrides the port in `bind`, so the
+panel's conflict-checked port always wins. Readiness is Velocity's
+`Done (…)!` log line. A graceful stop sends `stop`, an alias of Velocity's
+`shutdown`. Typing `shutdown`, `end` or `stop` (with or without `/`) in the
+console also performs a supervised stop, so it is not treated as a crash.
+
+Backups work while the proxy runs. A proxy has no world, so no save pause is
+requested. Player counts come from Velocity's `[connected player] … has
+connected` and `has disconnected` log lines (`log-player-connections`, on by
+default), and the maximum shown is `show-max-players`.
+
+## Backends and forwarding
+
+**Backends** edits the managed parts of `velocity.toml`:
+
+- `[servers]`: each backend's name and address. Adding a panel server fills
+  in `127.0.0.1:<its port>` and a name derived from the server name.
+- `try`: the connection order. The first entry is the default.
+- `[forced-hosts]`: hostnames that send players straight to a backend.
+- `player-info-forwarding-mode`, `online-mode` and the listener port.
+
+Edit the remaining settings, such as `motd` or `[advanced]`, from **Files**.
+Lines outside the managed parts are kept byte for byte, including their
+comments. Inside the managed parts, comments are kept only in these places:
+
+- the comment block directly under the `[servers]` and `[forced-hosts]`
+  headers, and a comment block directly above the next table header;
+- nowhere else in `[servers]` or `[forced-hosts]`: their entries are
+  regenerated, so comments between or after entries are dropped;
+- a changed root key line (`bind`, `online-mode`,
+  `player-info-forwarding-mode`) is replaced whole, which drops a comment at
+  the end of that line.
+
+Saves use a revision of the file, so an edit made in **Files** in the
+meantime causes a conflict instead of being overwritten. Before anything is
+written, the panel parses the original and the edited file with a full TOML
+parser. The managed values must read back as requested, and every other
+value, including `[[array-of-tables]]` entries and multi-line strings that
+contain text like `[servers]`, must be identical. A layout it cannot edit
+safely, such as an inline `servers = { … }` table or a managed root key whose
+value spans lines, is rejected without changes. While the proxy runs, a save
+sets **Restart required**.
+
+`forwarding.secret`, and the file named by `forwarding-secret-file`, are hidden
+from **Files**. They cannot be read, replaced, or moved or deleted together with
+their directory there. Reveal, copy or regenerate the secret on **Backends**.
+Choosing Modern or BungeeGuard forwarding creates a secret if one is missing.
+Secret files stay mode 0600 after file edits, backup restores and panel
+updates; the installer never changes permissions inside instance directories.
+
+`forwarding-secret-file` must name a file inside the proxy directory. An
+absolute path, a path outside the directory, a path through a symbolic link,
+a directory, or `velocity.toml` itself makes **Backends** refuse to reveal or
+write the secret. Point it back inside the directory from **Files**.
+
+If `velocity.toml` is not valid TOML, **Backends** shows an error and **Files**
+still opens and saves the file so it can be repaired. The secret stays hidden:
+the default `forwarding.secret` always, and the configured file when its name
+can still be read from the broken file. If you rename `forwarding-secret-file`,
+the previous secret file is no longer hidden; delete it from **Files** when it
+is no longer used. Player limits shown in the panel fall back to 500 while the
+file is invalid.
+
+MC Panel does not change backend servers. For Modern forwarding, configure
+each Paper backend by hand:
+
+1. In `server.properties`, set `online-mode=false`.
+2. In `spigot.yml`, keep `settings.bungeecord: false`. BungeeCord forwarding
+   conflicts with Velocity modern forwarding.
+3. In `config/paper-global.yml`, set `proxies.velocity.enabled: true`,
+   `proxies.velocity.online-mode` to the same value as the proxy's
+   `online-mode` (true unless the proxy runs in offline mode), and
+   `proxies.velocity.secret` to the revealed secret.
+4. Restart the backend. Restrict direct access to its port, for example by
+   binding `server-ip=127.0.0.1` when it runs on the same host.
+
+Legacy and BungeeGuard forwarding instead need `settings.bungeecord: true` in
+each backend's `spigot.yml` and `online-mode=false`. BungeeGuard also needs the
+BungeeGuard plugin on each backend, configured with the revealed secret.
+
+Velocity proxies cannot be Gate backends, and Velocity does not offer Gate
+servers or other proxies as backends.
+
+## Plugins
+
+**Plugins** lists JARs in `plugins/` using each one's `velocity-plugin.json`.
+**Browse Modrinth** searches projects for the `velocity` loader. Velocity's own
+version is not a Minecraft version, so results are not filtered by game version
+unless you choose one.

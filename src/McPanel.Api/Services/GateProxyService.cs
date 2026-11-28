@@ -925,8 +925,8 @@ public sealed class GateProxyService(
         var settings = await SettingsAsync(db, serverId, cancellationToken);
         if (!FixedRevision(settings.Revision, request.ExpectedRevision)) throw Changed();
         var ids = request.BackendServerIds.Distinct().ToList();
-        var backends = await db.Servers.Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate).ToListAsync(cancellationToken);
-        if (backends.Count != ids.Count) throw new PanelException(400, "GATE_CONFIG_INVALID", "One or more selected backends do not exist or are Gate servers.");
+        var backends = await db.Servers.Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
+        if (backends.Count != ids.Count) throw new PanelException(400, "GATE_CONFIG_INVALID", "One or more selected backends do not exist or are proxy servers.");
         if (request.DefaultServerId is not null && !ids.Contains(request.DefaultServerId.Value))
             throw new PanelException(400, "GATE_CONFIG_INVALID", "The default backend must be selected for this Gate instance.");
         var externalInputs = request.ExternalBackends ?? [];

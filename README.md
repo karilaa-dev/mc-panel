@@ -1,11 +1,11 @@
 # MC Panel
 
 MC Panel manages Minecraft servers from a web browser. It supports Vanilla,
-Paper, Fabric, Forge, NeoForge, custom executable JARs, Modrinth packs, and Minekube Gate proxies. The
+Paper, Fabric, Forge, NeoForge, custom executable JARs, Modrinth packs, and PaperMC Velocity and Minekube Gate proxies. The
 panel handles installs, Java selection, console access, files, players,
 backups, schedules, mods, and plugins.
 
-For proxy versions and Classic/Lite backend setup, see [Gate setup](deploy/GATE.md).
+For proxy setup, see [Velocity proxies](deploy/VELOCITY.md) and [Gate setup](deploy/GATE.md).
 
 It runs Java processes directly under systemd. Docker is not required. MC
 Panel finds Java runtimes already installed on the host but does not install

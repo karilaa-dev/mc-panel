@@ -321,4 +321,21 @@ describe("AppShell", () => {
     expect(screen.queryByRole("link", { name: "Players" })).not.toBeInTheDocument()
     expect(screen.queryByRole("link", { name: "Software" })).not.toBeInTheDocument()
   })
+
+  it("gives Velocity the proxy Backends row plus Java server pages, without Minecraft world pages", async () => {
+    mockedApi.servers.mockResolvedValue([{
+      id: "velocity-1", name: "Edge Velocity", kind: "Velocity", version: "3.5.1", state: "Stopped", port: 25565,
+      memoryMb: 1024, playerCount: 0, maxPlayers: 500, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0,
+      restartRequired: false, startOnBoot: false,
+    }])
+    renderShell("/servers/velocity-1")
+
+    const sidebar = within(screen.getByRole("complementary", { name: "Application sidebar" }))
+    await sidebar.findByRole("link", { name: "Plugins" })
+    const labels = sidebar.getAllByRole("link").map((link) => link.textContent)
+    expect(labels.slice(labels.indexOf("Overview"), labels.indexOf("Activity"))).toEqual(
+      ["Overview", "Console", "Files", "Backends", "Backups", "Schedules", "Server icon", "Runtime", "Plugins"])
+    expect(sidebar.getByRole("link", { name: "Backends" })).toHaveAttribute("href", "/servers/velocity-1/velocity")
+    expect(sidebar.getByRole("link", { name: "Plugins" })).toHaveAttribute("href", "/servers/velocity-1/plugins")
+  })
 })

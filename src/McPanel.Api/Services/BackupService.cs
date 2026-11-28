@@ -85,6 +85,8 @@ public sealed partial class BackupService(
         var server = await db.Servers.FindAsync([serverId], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         var running = supervisor.IsRunning(serverId);
         EnsureCreateAllowed(server.State, running);
+        // A proxy has no world to flush; Velocity rejects save-off and the runtime save lease.
+        var pauseSaves = running && server.Kind != ServerKind.Velocity;
         var softwareMetadataJson = JsonSerializer.Serialize(
             SoftwareActivationService.SoftwareMetadataSnapshot.Capture(server), MetadataJsonOptions);
         var measured = ArchiveIO.Measure(paths.Instance(serverId));
@@ -108,7 +110,7 @@ public sealed partial class BackupService(
         {
             try
             {
-                if (running)
+                if (pauseSaves)
                 {
                     await operations.ProgressAsync(jobId, 10, "Pausing world saves", cancellationToken);
                     if (supervisor.UsesPersistentRuntime)
