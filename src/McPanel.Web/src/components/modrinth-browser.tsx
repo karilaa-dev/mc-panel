@@ -126,6 +126,7 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
       toast.success(`${label(kind)} installed`, { description: [dialogProject?.title, detail].filter(Boolean).join(" · ") || undefined })
       setProject(undefined)
       void queryClient.invalidateQueries({ queryKey: [kind === "plugin" ? "plugins" : "mods", serverId] })
+      void queryClient.invalidateQueries({ queryKey: ["files", serverId] })
       void queryClient.invalidateQueries({ queryKey: ["server", serverId] })
       void queryClient.invalidateQueries({ queryKey: ["servers"] })
     },

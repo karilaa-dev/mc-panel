@@ -80,7 +80,7 @@ public sealed class ModrinthModInstallerServiceTests : IDisposable
             audience, Options.Create(options), NullLogger<ConsoleService>.Instance);
         var installer = new ModrinthModInstallerService(
             paths, modrinth, downloads, queue, new AsyncKeyedLock(), stateFactory,
-            new StoppedProcessStatus(), console);
+            new StoppedProcessStatus(), console, new ModMetadataService(paths, stateFactory, Options.Create(options)));
 
         await queue.StartAsync(CancellationToken.None);
         try

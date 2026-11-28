@@ -13,7 +13,7 @@ import { HubConnectionBuilder, LogLevel } from "@microsoft/signalr"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useParams } from "react-router-dom"
 import { Badge, Banner, Button, DropdownMenu, Input, InputGroup, LinkButton, Switch, Table, Tabs } from "@cloudflare/kumo"
-import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon, ShieldCheckIcon, Terminal2Icon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon } from "@/components/icons"
+import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, PackageIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon, ShieldCheckIcon, Terminal2Icon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import { imageFileType } from "@/lib/image-file"
 import { isConsoleError } from "@/lib/terminal-format"
@@ -29,6 +29,7 @@ import type {
 import { useRetained } from "@/hooks/use-retained"
 import { HintButton } from "@/components/controls"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
+import { usePluginFileInstall } from "@/hooks/use-plugin-file-install"
 import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
 import { FileImagePreview } from "@/components/file-image-preview"
 import { ConfirmDialog, Modal, ModalClose } from "@/components/modal"
@@ -384,6 +385,11 @@ function ServerFiles({ serverId }: { serverId: string }) {
   const segments = path.split("/").filter(Boolean)
   const join = (name: string) => [path, name].filter(Boolean).join("/")
   const isGate = server.data?.kind === "Gate"
+  const supportsPlugins = server.data?.kind === "Paper" || server.data?.kind === "Velocity"
+  const pluginInstall = usePluginFileInstall(serverId)
+  // A JAR directly inside plugins/ is already where the loader reads it.
+  const canInstallPlugin = (entry: FileEntryDto) =>
+    supportsPlugins && !entry.isDirectory && entry.name.toLowerCase().endsWith(".jar") && path !== "plugins"
 
   async function openEditor(entry: FileEntryDto) {
     const request = { kind: "opening", path: entry.path } as const
@@ -507,6 +513,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
                             ? <DropdownMenu.Item icon={PhotoIcon} onClick={() => setDialog({ kind: "preview", path: entry.path })}>Preview image</DropdownMenu.Item>
                             : <DropdownMenu.Item icon={PencilIcon} onClick={() => void openEditor(entry)}>Edit text</DropdownMenu.Item>)}
                           {!entry.isDirectory && <DropdownMenu.LinkItem icon={DownloadIcon} href={api.fileDownloadUrl(serverId, entry.path)}>Download</DropdownMenu.LinkItem>}
+                          {canInstallPlugin(entry) && <DropdownMenu.Item icon={PackageIcon} disabled={!canModify || pluginInstall.isPending} onClick={() => pluginInstall.mutate({ kind: "files", path: entry.path })}>Install plugin (copy to plugins)</DropdownMenu.Item>}
                           {!entry.isDirectory && entry.name.toLowerCase().endsWith(".zip") && <DropdownMenu.Item icon={FileZipIcon} disabled={!canModify} onClick={() => mutate.mutate(() => api.extractFile(serverId, entry.path, path))}>Extract here</DropdownMenu.Item>}
                           <DropdownMenu.Item icon={ArrowsLeftRightIcon} disabled={!canModify} onClick={() => { setDialog({ kind: "operation", operation: { type: "move", entry }, value: entry.path }) }}>Move or rename</DropdownMenu.Item>
                           <DropdownMenu.Separator />

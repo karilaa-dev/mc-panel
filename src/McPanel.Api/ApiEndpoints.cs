@@ -108,6 +108,10 @@ public static partial class ApiEndpoints
             var job = await service.QueuePluginAsync(id, request, token);
             return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
         });
+        api.MapPost("/servers/{id:guid}/plugins/upload", InstallPluginUploadAsync);
+        api.MapPost("/servers/{id:guid}/plugins/files", (
+            Guid id, InstallPluginFileRequest request, PluginFileInstallerService service, CancellationToken token) =>
+            service.InstallFromFilesAsync(id, request?.Path ?? "", token));
         api.MapGet("/servers/{id:guid}/modpack/changes", (
             Guid id, ModpackService service, CancellationToken token) => service.ChangesAsync(id, token));
 
@@ -362,6 +366,20 @@ public static partial class ApiEndpoints
         if (form.Files.Count != 1) throw PanelProblems.Validation("Upload exactly one JAR file.");
         var file = form.Files.GetFile("file") ?? throw PanelProblems.Validation("Multipart field 'file' is required.");
         return await service.PrepareAsync(file, token);
+    }
+
+    private static async Task<PluginInstallResultDto> InstallPluginUploadAsync(
+        Guid id, HttpRequest request, PluginFileInstallerService service, CancellationToken token)
+    {
+        if (!request.HasFormContentType) throw PanelProblems.Validation("Plugin upload must use multipart/form-data.");
+        IFormCollection form;
+        try { form = await request.ReadFormAsync(token); }
+        catch (InvalidDataException exception) when (exception.Message.Contains("length limit", StringComparison.OrdinalIgnoreCase))
+        { throw new PanelException(413, "FILE_TOO_LARGE", "The plugin JAR exceeds the configured upload limit."); }
+        catch (InvalidDataException) { throw PanelProblems.Validation("The multipart form data is invalid."); }
+        if (form.Files.Count != 1) throw PanelProblems.Validation("Upload exactly one plugin JAR.");
+        var file = form.Files.GetFile("file") ?? throw PanelProblems.Validation("Multipart field 'file' is required.");
+        return await service.InstallUploadAsync(id, file, token);
     }
 
     private static async Task<IResult> UploadAsync(Guid id, string? path, HttpRequest request, FileManagerService files, CancellationToken token)

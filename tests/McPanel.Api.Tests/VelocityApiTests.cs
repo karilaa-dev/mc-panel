@@ -414,3 +414,44 @@ public sealed partial class ApiValidationRegressionTests
         }
     }
 }
+
+public sealed partial class ApiValidationRegressionTests
+{
+    [Fact]
+    public async Task Velocity_plugin_upload_and_files_install_routes_copy_jars_into_plugins()
+    {
+        await ConvertToVelocityAsync();
+        var instance = _paths!.Instance(_serverId);
+        static byte[] PluginJar(string id)
+        {
+            using var output = new MemoryStream();
+            using (var archive = new System.IO.Compression.ZipArchive(output, System.IO.Compression.ZipArchiveMode.Create, true))
+            using (var writer = new StreamWriter(archive.CreateEntry("velocity-plugin.json").Open()))
+                writer.Write($$"""{"id":"{{id}}","name":"{{id}}","version":"1.0"}""");
+            return output.ToArray();
+        }
+
+        var csrf = await GetAntiforgeryAsync();
+        using (var multipart = new MultipartFormDataContent())
+        {
+            multipart.Add(new ByteArrayContent(PluginJar("uploaded")), "file", "uploaded.jar");
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/servers/{_serverId}/plugins/upload") { Content = multipart };
+            request.Headers.Add("X-XSRF-TOKEN", csrf);
+            using var response = await _client!.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+            using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("uploaded.jar", result.RootElement.GetProperty("fileName").GetString());
+            Assert.Equal("Parsed", result.RootElement.GetProperty("plugin").GetProperty("status").GetString());
+        }
+
+        await File.WriteAllBytesAsync(Path.Combine(instance, "staged.jar"), PluginJar("staged"));
+        using (var installed = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/plugins/files", """{"path":"staged.jar"}"""))
+            installed.EnsureSuccessStatusCode();
+        Assert.True(File.Exists(Path.Combine(instance, "staged.jar")));
+        using (var secret = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/plugins/files", """{"path":"forwarding.secret"}"""))
+            await AssertProblemAsync(secret, HttpStatusCode.NotFound, "NOT_FOUND");
+
+        using var plugins = JsonDocument.Parse(await _client!.GetStringAsync($"/api/v1/servers/{_serverId}/plugins"));
+        Assert.Equal(["staged.jar", "uploaded.jar"], plugins.RootElement.EnumerateArray().Select(x => x.GetProperty("fileName").GetString()));
+    }
+}

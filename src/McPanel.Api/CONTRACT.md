@@ -37,7 +37,7 @@ All paths below use the `/api/v1` prefix.
 | `/servers/{id}/backups` | Backup creation, download, restore, and deletion |
 | `/servers/{id}/schedules` | Timed server actions |
 | `/servers/{id}/mods` | Mod inventory and Modrinth installation |
-| `/servers/{id}/plugins` | Paper and Velocity plugin inventory and Modrinth installation |
+| `/servers/{id}/plugins` | Paper and Velocity plugin inventory, Modrinth installation, JAR upload (`POST /upload`) and copy from Files (`POST /files`) |
 | `/servers/{id}/gate` | Gate configuration, updates, backends, and secrets |
 | `/servers/{id}/velocity` | Velocity backends, connection order, forced hosts, forwarding, and secret |
 | `/modrinth` | Project search, versions, and modpack imports |
@@ -58,6 +58,16 @@ change accepts either one upload token or one safe in-instance JAR path, never
 both. `POST /servers/{id}/software/change` requires a stopped non-Gate server,
 can create a backup before staging, and returns a durable `ChangeSoftware` job.
 Manual changes preserve instance content and clear Modrinth pack linkage.
+
+Paper and Velocity accept a local plugin JAR from `POST /servers/{id}/plugins/upload`
+(one multipart `file`) or `POST /servers/{id}/plugins/files` with `{ "path" }` naming
+a JAR the Files rules can read. Both copy the JAR into `plugins/` and return
+`PluginInstallResultDto` synchronously instead of a job. The JAR must declare a plugin
+for the server's platform (`velocity-plugin.json`, or `plugin.yml`/`paper-plugin.yml`).
+An identical JAR returns `alreadyInstalled`, even under another filename. A different
+JAR with the same filename (`PLUGIN_FILE_EXISTS`) or plugin ID (`PLUGIN_ALREADY_INSTALLED`) returns 409.
+The Velocity secret is never a source or target (`PLUGIN_TARGET_PROTECTED`), and a
+proxy whose velocity.toml needs repair returns `VELOCITY_CONFIG_REPAIR_REQUIRED`.
 
 Writes that can race with another browser or filesystem change use an expected
 revision. A stale revision returns a conflict instead of overwriting newer

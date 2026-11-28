@@ -34,10 +34,11 @@ public sealed class ModMetadataService(
         if (plugin && server.Kind is not (ServerKind.Paper or ServerKind.Velocity))
             throw PanelProblems.Validation("Plugins are available only for Paper and Velocity servers.");
 
-        var directory = Path.Combine(paths.Instance(serverId), plugin ? "plugins" : "mods");
-        if (!Directory.Exists(directory)) return [];
-        var files = Directory.EnumerateFiles(directory, "*.jar", SearchOption.TopDirectoryOnly)
-            .Where(IsRegularFile)
+        var root = paths.Instance(serverId);
+        var directory = Path.Combine(root, plugin ? "plugins" : "mods");
+        // A Velocity forwarding secret may be configured inside plugins/; never open it.
+        var velocity = plugin && server.Kind == ServerKind.Velocity ? VelocityProxyService.SecretScope(root) : null;
+        var files = ExtensionDirectory.VisibleJars(directory, velocity)
             .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
             .ToList();
         var result = new List<ModFileDto>(files.Count);
@@ -87,6 +88,7 @@ public sealed class ModMetadataService(
                 if (velocityDescriptor is null) return Unrecognized(info, "No Velocity plugin descriptor was found.");
                 using var json = JsonDocument.Parse(await ReadTextAsync(velocityDescriptor, cancellationToken));
                 var root = json.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return Invalid(info, "velocity-plugin.json must contain a JSON object.");
                 var id = JsonString(root, "id");
                 return Parsed(info, velocityDescriptor.FullName, null, [new ModDeclarationDto(
                     id, JsonString(root, "name") ?? id, JsonString(root, "version"), JsonString(root, "description"), ReadJsonAuthors(root))]);
@@ -282,7 +284,8 @@ public sealed class ModMetadataService(
             return value.EnumerateArray().Select(x => x.ValueKind switch
                 {
                     JsonValueKind.String => x.GetString(),
-                    JsonValueKind.Object when x.TryGetProperty("name", out var authorName) => authorName.GetString(),
+                    JsonValueKind.Object when x.TryGetProperty("name", out var authorName)
+                        && authorName.ValueKind == JsonValueKind.String => authorName.GetString(),
                     _ => null
                 })
                 .Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x!).ToList();
@@ -372,15 +375,5 @@ public sealed class ModMetadataService(
     private static long SafeLength(FileInfo file) { try { return file.Length; } catch { return 0; } }
     private static bool IsMissingOrUnresolved(string? value) =>
         string.IsNullOrWhiteSpace(value) || value.StartsWith("${", StringComparison.Ordinal);
-    private static bool IsRegularFile(string path)
-    {
-        try
-        {
-            var file = new FileInfo(path);
-            return file.Exists && (file.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0 && file.LinkTarget is null;
-        }
-        catch (IOException) { return false; }
-        catch (UnauthorizedAccessException) { return false; }
-    }
     private static string CleanMessage(string value) => string.IsNullOrWhiteSpace(value) ? "The mod metadata could not be read." : value.Length <= 256 ? value : value[..256];
 }

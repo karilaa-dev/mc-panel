@@ -587,6 +587,13 @@ export interface ModFileDto {
   mods: ModDeclarationDto[]
 }
 
+export interface PluginInstallResultDto {
+  fileName: string
+  alreadyInstalled: boolean
+  restartRequired: boolean
+  plugin: ModFileDto
+}
+
 export interface ModpackSummaryDto {
   name: string
   version: string

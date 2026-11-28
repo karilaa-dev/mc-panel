@@ -249,6 +249,10 @@ public sealed record ModFileDto(
     string FileName, long Size, string? MetadataFormat, ModParseStatus Status,
     string? Message, string? License, IReadOnlyList<ModDeclarationDto> Mods);
 
+public sealed record InstallPluginFileRequest(string Path);
+public sealed record PluginInstallResultDto(
+    string FileName, bool AlreadyInstalled, bool RestartRequired, ModFileDto Plugin);
+
 public sealed record ModpackSummaryDto(
     string Name, string Version, string? ProjectId, string? VersionId, string Source);
 

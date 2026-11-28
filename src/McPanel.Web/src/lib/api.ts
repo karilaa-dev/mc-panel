@@ -14,6 +14,7 @@ import type {
   JavaRuntimeDto,
   JobDto,
   ModFileDto,
+  PluginInstallResultDto,
   ModpackChangesDto,
   ModpackInspectionDto,
   ModrinthSearchDto,
@@ -347,6 +348,16 @@ export const api = {
     }),
   mods: (id: string) => request<ModFileDto[]>(`${serverPath(id)}/mods`),
   plugins: (id: string) => request<ModFileDto[]>(`${serverPath(id)}/plugins`),
+  uploadPlugin: (id: string, file: File) => {
+    const body = new FormData()
+    body.set("file", file)
+    return request<PluginInstallResultDto>(`${serverPath(id)}/plugins/upload`, { method: "POST", body })
+  },
+  installPluginFromFiles: (id: string, path: string) =>
+    request<PluginInstallResultDto>(`${serverPath(id)}/plugins/files`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
   installModrinthMod: (
     id: string,
     projectId: string,

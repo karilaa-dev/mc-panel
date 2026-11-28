@@ -134,3 +134,8 @@ servers or other proxies as backends.
 **Browse Modrinth** searches projects for the `velocity` loader. Velocity's own
 version is not a Minecraft version, so results are not filtered by game version
 unless you choose one.
+
+To install a plugin, open **Plugins** and choose **Browse Modrinth** or
+**Upload plugin JAR**. For a JAR already on the server, open **Files**, open
+the JAR's actions menu, and choose **Install plugin (copy to plugins)**.
+The original file stays in place. Restart a running proxy to load the plugin.

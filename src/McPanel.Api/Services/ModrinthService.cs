@@ -266,9 +266,11 @@ public sealed class ModrinthService(
     public async Task<IReadOnlyList<InstalledModrinthArtifact>> InstalledArtifactsAsync(
         Guid serverId, bool plugin, CancellationToken cancellationToken)
     {
-        var directory = Path.Combine(paths.Instance(serverId), plugin ? "plugins" : "mods");
-        if (!Directory.Exists(directory)) return [];
-        var files = Directory.EnumerateFiles(directory, "*.jar", SearchOption.TopDirectoryOnly)
+        var root = paths.Instance(serverId);
+        var directory = Path.Combine(root, plugin ? "plugins" : "mods");
+        var velocity = plugin && (await ServerAsync(serverId, cancellationToken)).Kind == ServerKind.Velocity
+            ? VelocityProxyService.SecretScope(root) : null;
+        var files = ExtensionDirectory.VisibleJars(directory, velocity)
             .Select(path => new FileInfo(path))
             .Where(IsRegularFile)
             .ToList();
