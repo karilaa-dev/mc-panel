@@ -138,6 +138,24 @@ describe("VelocityBackendsPage", () => {
     })))
   })
 
+  it("keeps routes attached to their backend while a rename passes through another name", async () => {
+    mockedApi.velocity.mockResolvedValue({
+      ...config, servers: [{ name: "hub", address: "hub.internal:25565" }, { name: "h", address: "h.internal:25565" }],
+      try: ["hub"], forcedHosts: [{ hostname: "h.example.com", servers: ["h", "hub"] }],
+    })
+    const user = userEvent.setup()
+    renderPage()
+    const name = await screen.findByRole("textbox", { name: "Name for backend 1" })
+    await user.clear(name)
+    await user.type(name, "h")
+    expect(screen.getByRole("button", { name: "Save configuration" })).toBeDisabled()
+    await user.type(name, "ome")
+    await user.click(screen.getByRole("button", { name: "Save configuration" }))
+    await waitFor(() => expect(mockedApi.saveVelocity).toHaveBeenCalledWith("proxy-1", expect.objectContaining({
+      try: ["home"], forcedHosts: [{ hostname: "h.example.com", servers: ["h", "home"] }],
+    })))
+  })
+
   it("blocks saving invalid names and reveals the forwarding secret on request", async () => {
     mockedApi.velocity.mockResolvedValue({ ...config, servers: [{ name: "lobby", address: "127.0.0.1:25566" }], try: ["lobby"] })
     const user = userEvent.setup()

@@ -13,6 +13,22 @@ import { ConfirmDialog } from "@/components/modal"
 import { Page } from "@/components/page"
 import { Section } from "@/components/section"
 
+// Routing selections use a row's stable id until the request is serialized to Velocity backend names.
+type RoutingDraft = Omit<UpdateVelocityConfigurationRequest, "servers"> & {
+  servers: Array<{ id: string; name: string; address: string }>
+}
+
+function toRoutingRequest(draft: RoutingDraft): UpdateVelocityConfigurationRequest {
+  const names = new Map(draft.servers.map(({ id, name }) => [id, name]))
+  const nameFor = (id: string) => names.get(id) ?? id
+  return {
+    ...draft,
+    servers: draft.servers.map(({ name, address }) => ({ name, address })),
+    try: draft.try.map(nameFor),
+    forcedHosts: draft.forcedHosts.map((host) => ({ ...host, servers: host.servers.map(nameFor) })),
+  }
+}
+
 const backendName = /^[A-Za-z0-9_.-]{1,64}$/
 const forwardingOptions: Array<{ value: VelocityForwardingMode; label: string; description: string }> = [
   { value: "MODERN", label: "Modern", description: "Velocity’s signed forwarding for Paper 1.13 and newer. Recommended." },
@@ -51,17 +67,17 @@ export function VelocityBackendsPage() {
 
 function VelocityBackendsEditor({ config, servers, children }: { config: VelocityConfigurationDto; servers: ServerSummaryDto[]; children: ReactNode }) {
   const queryClient = useQueryClient()
-  const [edits, setEdits] = useState<UpdateVelocityConfigurationRequest | null>(null)
+  const [edits, setEdits] = useState<RoutingDraft | null>(null)
   const draft = edits ?? {
     expectedRevision: config.revision,
     port: config.port,
-    servers: config.servers.map(({ name, address }) => ({ name, address })),
+    servers: config.servers.map(({ name, address }) => ({ id: name, name, address })),
     try: config.try,
     forcedHosts: config.forcedHosts,
     forwardingMode: config.forwardingMode,
     onlineMode: config.onlineMode,
   }
-  function setDraft(update: (current: UpdateVelocityConfigurationRequest) => UpdateVelocityConfigurationRequest) {
+  function setDraft(update: (current: RoutingDraft) => RoutingDraft) {
     setEdits((current) => update(current ?? draft))
   }
   const staleDraft = draft.expectedRevision !== config.revision
@@ -81,12 +97,12 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
   const invalidHosts = draft.forcedHosts.some((host) => !host.hostname.trim() || host.servers.length === 0)
   const invalidPort = !Number.isInteger(draft.port) || draft.port < 1024 || draft.port > 65535
   const canSave = !staleDraft && !invalidRows && !invalidHosts && !invalidPort
-  const unordered = names.filter((name) => !draft.try.includes(name))
+  const unordered = draft.servers.filter((server) => !draft.try.includes(server.id))
   const usedPorts = new Set(draft.servers.map((server) => server.address))
   const availableServers = servers.filter((server) => !usedPorts.has(`127.0.0.1:${server.port}`))
 
   const save = useMutation({
-    mutationFn: (submitted: UpdateVelocityConfigurationRequest) => api.saveVelocity(config.serverId, submitted),
+    mutationFn: (submitted: RoutingDraft) => api.saveVelocity(config.serverId, toRoutingRequest(submitted)),
     onSuccess: async (value, submitted) => {
       const queryKey = ["velocity", config.serverId]
       await queryClient.cancelQueries({ queryKey, exact: true })
@@ -100,12 +116,15 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
   })
 
   function addBackend(name: string, address: string) {
-    setDraft((current) => ({
-      ...current,
-      servers: [...current.servers, { name, address }],
-      // The first backend becomes the default so a new proxy is usable after one step.
-      try: current.servers.length === 0 && current.try.length === 0 ? [name] : current.try,
-    }))
+    setDraft((current) => {
+      const id = suggestedName(name, new Set(current.servers.map((server) => server.id)))
+      return {
+        ...current,
+        servers: [...current.servers, { id, name, address }],
+        // The first backend becomes the default so a new proxy is usable after one step.
+        try: current.servers.length === 0 && current.try.length === 0 ? [id] : current.try,
+      }
+    })
   }
 
   function addManaged(event: FormEvent) {
@@ -124,31 +143,22 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
     setExternalAddress("")
   }
 
-  function rename(index: number, name: string) {
-    setDraft((current) => {
-      const previous = current.servers[index].name
-      const swap = (value: string) => value === previous ? name : value
-      return {
-        ...current,
-        servers: current.servers.map((server, position) => position === index ? { ...server, name } : server),
-        try: current.try.map(swap),
-        forcedHosts: current.forcedHosts.map((host) => ({ ...host, servers: host.servers.map(swap) })),
-      }
-    })
+  function rename(id: string, name: string) {
+    setDraft((current) => ({
+      ...current,
+      servers: current.servers.map((server) => server.id === id ? { ...server, name } : server),
+    }))
   }
 
-  function remove(index: number) {
-    setDraft((current) => {
-      const name = current.servers[index].name
-      return {
-        ...current,
-        servers: current.servers.filter((_, position) => position !== index),
-        try: current.try.filter((value) => value !== name),
-        forcedHosts: current.forcedHosts
-          .map((host) => ({ ...host, servers: host.servers.filter((value) => value !== name) }))
-          .filter((host) => host.servers.length > 0),
-      }
-    })
+  function remove(id: string) {
+    setDraft((current) => ({
+      ...current,
+      servers: current.servers.filter((server) => server.id !== id),
+      try: current.try.filter((target) => target !== id),
+      forcedHosts: current.forcedHosts
+        .map((host) => ({ ...host, servers: host.servers.filter((target) => target !== id) }))
+        .filter((host) => host.servers.length > 0),
+    }))
   }
 
   function move(index: number, offset: number) {
@@ -162,7 +172,11 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
   }
 
   const managedServer = (address: string) => servers.find((server) => address === `127.0.0.1:${server.port}` || address === `localhost:${server.port}`)
-  const serverItems = names.map((name) => ({ value: name, label: name }))
+  const serverItems = draft.servers.map(({ id, name }) => ({ value: id, label: name }))
+  const namesById = new Map(draft.servers.map(({ id, name }) => [id, name]))
+  const nameFor = (id: string) => namesById.get(id) ?? id
+  const selectedOrderId = unordered.find((server) => server.id === orderCandidate)?.id ?? unordered[0]?.id
+  const selectedHostId = namesById.has(hostTarget) ? hostTarget : draft.servers[0]?.id
 
   return (
     <Page
@@ -193,10 +207,10 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
           {draft.servers.map((server, index) => {
             const managed = managedServer(server.address)
             const nameError = backendNameError(server.name, duplicateNames)
-            return <fieldset key={index} aria-label={`Backend ${server.name || index + 1}`} className="grid min-w-0 grid-cols-[minmax(0,1fr)_2rem] items-start gap-x-3 gap-y-2 px-4 py-3 @2xl/backends:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_2rem]">
+            return <fieldset key={server.id} aria-label={`Backend ${server.name || index + 1}`} className="grid min-w-0 grid-cols-[minmax(0,1fr)_2rem] items-start gap-x-3 gap-y-2 px-4 py-3 @2xl/backends:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_2rem]">
               {/* Errors render beside the input: Kumo's error prop re-mounts it and would drop focus mid-edit. */}
               <div className="flex min-w-0 flex-col gap-1">
-                <Input aria-label={`Name for backend ${index + 1}`} aria-invalid={Boolean(nameError)} value={server.name} maxLength={64} autoCapitalize="none" spellCheck={false} onChange={(event) => rename(index, event.target.value)} />
+                <Input aria-label={`Name for backend ${index + 1}`} aria-invalid={Boolean(nameError)} value={server.name} maxLength={64} autoCapitalize="none" spellCheck={false} onChange={(event) => rename(server.id, event.target.value)} />
                 {nameError && <p className="text-xs text-kumo-danger">{nameError}</p>}
               </div>
               <div className="col-span-full row-start-2 flex min-w-0 flex-col gap-1 @2xl/backends:col-span-1 @2xl/backends:row-start-1 @2xl/backends:col-start-2">
@@ -204,7 +218,7 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
                 {!server.address.trim() ? <p className="text-xs text-kumo-danger">Enter an address.</p>
                   : managed && <p className="text-xs text-kumo-subtle">Panel server {managed.name} · {serverKindLabel(managed.kind)}</p>}
               </div>
-              <Button variant="ghost" size="sm" shape="square" icon={<TrashIcon size={16} />} className="col-start-2 row-start-1 @2xl/backends:col-start-3" aria-label={`Remove ${server.name || `backend ${index + 1}`}`} onClick={() => remove(index)} />
+              <Button variant="ghost" size="sm" shape="square" icon={<TrashIcon size={16} />} className="col-start-2 row-start-1 @2xl/backends:col-start-3" aria-label={`Remove ${server.name || `backend ${index + 1}`}`} onClick={() => remove(server.id)} />
             </fieldset>
           })}
         </div> : <EmptyState inset icon={<SignRightIcon />} title="No backends yet" description="Add a panel server or an external address. Your first backend becomes the default." />}
@@ -235,21 +249,20 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
         contentClassName="gap-0 p-0"
       >
         {draft.try.length ? <ol className="divide-y divide-kumo-hairline">
-          {draft.try.map((name, index) => <li key={name} className="flex min-w-0 items-center gap-3 px-4 py-2.5">
+          {draft.try.map((id, index) => <li key={id} className="flex min-w-0 items-center gap-3 px-4 py-2.5">
             <span className="w-5 shrink-0 text-right text-sm text-kumo-subtle tabular-nums">{index + 1}</span>
-            <span className="min-w-0 flex-1 truncate font-medium">{name}{index === 0 && <Badge variant="outline" className="ml-3">Default</Badge>}</span>
-            <Button variant="ghost" size="sm" shape="square" icon={<ArrowUpIcon size={16} />} aria-label={`Move ${name} up`} disabled={index === 0} onClick={() => move(index, -1)} />
-            <Button variant="ghost" size="sm" shape="square" icon={<ArrowDownIcon size={16} />} aria-label={`Move ${name} down`} disabled={index === draft.try.length - 1} onClick={() => move(index, 1)} />
-            <Button variant="ghost" size="sm" shape="square" icon={<XIcon size={16} />} aria-label={`Remove ${name} from the connection order`} onClick={() => setDraft((current) => ({ ...current, try: current.try.filter((value) => value !== name) }))} />
+            <span className="min-w-0 flex-1 truncate font-medium">{nameFor(id)}{index === 0 && <Badge variant="outline" className="ml-3">Default</Badge>}</span>
+            <Button variant="ghost" size="sm" shape="square" icon={<ArrowUpIcon size={16} />} aria-label={`Move ${nameFor(id)} up`} disabled={index === 0} onClick={() => move(index, -1)} />
+            <Button variant="ghost" size="sm" shape="square" icon={<ArrowDownIcon size={16} />} aria-label={`Move ${nameFor(id)} down`} disabled={index === draft.try.length - 1} onClick={() => move(index, 1)} />
+            <Button variant="ghost" size="sm" shape="square" icon={<XIcon size={16} />} aria-label={`Remove ${nameFor(id)} from the connection order`} onClick={() => setDraft((current) => ({ ...current, try: current.try.filter((value) => value !== id) }))} />
           </li>)}
         </ol> : <p className="px-4 py-3 text-sm text-kumo-subtle">No backends are in the connection order. Players can only join through a forced host.</p>}
-        {unordered.length > 0 && <form className="flex flex-col gap-3 border-t border-kumo-hairline px-4 py-3 sm:flex-row sm:items-end" onSubmit={(event) => {
+        {selectedOrderId && <form className="flex flex-col gap-3 border-t border-kumo-hairline px-4 py-3 sm:flex-row sm:items-end" onSubmit={(event) => {
           event.preventDefault()
-          const name = unordered.includes(orderCandidate) ? orderCandidate : unordered[0]
-          setDraft((current) => ({ ...current, try: [...current.try, name] }))
+          setDraft((current) => ({ ...current, try: [...current.try, selectedOrderId] }))
           setOrderCandidate("")
         }}>
-          <Select label="Add to the order" className="w-full sm:min-w-64" items={unordered.map((name) => ({ value: name, label: name }))} value={unordered.includes(orderCandidate) ? orderCandidate : unordered[0]} onValueChange={(value) => setOrderCandidate((value as string) ?? "")} />
+          <Select label="Add to the order" className="w-full sm:min-w-64" items={unordered.map(({ id, name }) => ({ value: id, label: name }))} value={selectedOrderId} onValueChange={(value) => setOrderCandidate((value as string) ?? "")} />
           <Button type="submit">Add</Button>
         </form>}
       </Section>
@@ -269,20 +282,19 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
             <div className="col-span-full row-start-2 flex min-w-0 flex-col gap-1 sm:col-span-1 sm:col-start-2 sm:row-start-1">
               <Select aria-label={`Backend for ${host.hostname || `forced host ${index + 1}`}`} className="w-full" items={serverItems} value={host.servers[0] ?? ""} placeholder="Choose a backend"
                 onValueChange={(value) => value && setDraft((current) => ({ ...current, forcedHosts: current.forcedHosts.map((item, position) => position === index ? { ...item, servers: [value as string, ...item.servers.slice(1).filter((name) => name !== value)] } : item) }))} />
-              {host.servers.length > 1 && <p className="text-xs text-kumo-subtle">Then tries {host.servers.slice(1).join(", ")}</p>}
+              {host.servers.length > 1 && <p className="text-xs text-kumo-subtle">Then tries {host.servers.slice(1).map(nameFor).join(", ")}</p>}
             </div>
             <Button variant="ghost" size="sm" shape="square" icon={<TrashIcon size={16} />} className="col-start-2 row-start-1 sm:col-start-3" aria-label={`Remove forced host ${host.hostname || index + 1}`} onClick={() => setDraft((current) => ({ ...current, forcedHosts: current.forcedHosts.filter((_, position) => position !== index) }))} />
           </fieldset>)}
         </div>}
-        {names.length ? <form className={`grid gap-3 px-4 py-3 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto] sm:items-end ${draft.forcedHosts.length ? "border-t border-kumo-hairline" : ""}`} onSubmit={(event) => {
+        {selectedHostId ? <form className={`grid gap-3 px-4 py-3 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto] sm:items-end ${draft.forcedHosts.length ? "border-t border-kumo-hairline" : ""}`} onSubmit={(event) => {
           event.preventDefault()
-          const target = nameSet.has(hostTarget) ? hostTarget : names[0]
           if (!hostName.trim()) return
-          setDraft((current) => ({ ...current, forcedHosts: [...current.forcedHosts, { hostname: hostName.trim(), servers: [target] }] }))
+          setDraft((current) => ({ ...current, forcedHosts: [...current.forcedHosts, { hostname: hostName.trim(), servers: [selectedHostId] }] }))
           setHostName("")
         }}>
           <Input label="Hostname" value={hostName} placeholder="play.example.com" maxLength={253} autoCapitalize="none" spellCheck={false} onChange={(event) => setHostName(event.target.value)} />
-          <Select label="Backend" className="w-full" items={serverItems} value={nameSet.has(hostTarget) ? hostTarget : names[0]} onValueChange={(value) => setHostTarget((value as string) ?? "")} />
+          <Select label="Backend" className="w-full" items={serverItems} value={selectedHostId} onValueChange={(value) => setHostTarget((value as string) ?? "")} />
           <Button type="submit" disabled={!hostName.trim()}>Add forced host</Button>
         </form> : <p className="px-4 py-3 text-sm text-kumo-subtle">Add a backend before creating forced hosts.</p>}
       </Section>
