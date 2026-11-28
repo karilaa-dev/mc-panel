@@ -104,7 +104,9 @@ A **Backends** save writes `velocity.toml`, any new secret and the panel's
 port and **Restart required** state together. If the permission update or the
 database commit fails, the previous `velocity.toml`, with its contents and
 mode, is restored and a newly created secret is removed. Once the new file is
-in place, a cancelled request still finishes the save.
+in place, a cancelled request still finishes the save. **Regenerate secret**
+also commits the replacement and restart warning together. A failed rotation
+restores the previous secret, and **Reveal** waits for an in-progress rotation.
 
 MC Panel does not change backend servers. For Modern forwarding, configure
 each Paper backend by hand:

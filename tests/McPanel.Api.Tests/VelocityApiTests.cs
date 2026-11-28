@@ -349,6 +349,32 @@ public sealed partial class ApiValidationRegressionTests
     }
 
     [Fact]
+    public async Task Velocity_secret_rotation_matches_the_restart_flag_on_failure_and_cancellation()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        await ConvertToVelocityAsync();
+        try
+        {
+            var started = await QueueActionAndWaitAsync("start");
+            Assert.Equal("Completed", started.GetProperty("state").GetString());
+            await WaitForServerAsync(x => x.State == ServerState.Running && !x.RestartRequired);
+            var failing = VelocityServiceWith(new FailingSave());
+            var original = await failing.RevealSecretAsync(_serverId, default);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failing.GenerateSecretAsync(_serverId, default));
+            Assert.True(original == await failing.RevealSecretAsync(_serverId, default));
+            Assert.False((await failing.GetAsync(_serverId, default)).RestartRequired);
+
+            using var cancellation = new CancellationTokenSource();
+            var cancelling = VelocityServiceWith(new CancellingSave(cancellation));
+            var rotated = await cancelling.GenerateSecretAsync(_serverId, cancellation.Token);
+            Assert.True(cancellation.IsCancellationRequested);
+            Assert.True(rotated != original && rotated == await cancelling.RevealSecretAsync(_serverId, default));
+            Assert.True((await cancelling.GetAsync(_serverId, default)).RestartRequired);
+        }
+        finally { await StopManagedServerAsync(); }
+    }
+
+    [Fact]
     public async Task Velocity_save_completes_the_file_and_database_pair_once_the_file_is_activated()
     {
         var config = await ConvertToVelocityAsync();

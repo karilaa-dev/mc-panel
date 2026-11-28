@@ -429,13 +429,12 @@ public sealed partial class VelocityProxyService(
     }
 
     /// <summary>
-    /// Writes velocity.toml (and a missing forwarding secret) together with the matching database update.
-    /// Cancellation is honoured until the new file is activated; after that the permission normalization and
-    /// database commit always run to completion. If either fails, the previous velocity.toml inode, with its
-    /// original bytes and mode, is put back and a newly written secret is removed.
+    /// Commits configuration and secret changes with their database metadata. Activated files are restored
+    /// if permission normalization or the database write fails. Returns the new secret when one was written.
     /// </summary>
-    private async Task CommitAsync(StateDbContext db, Guid serverId, string? config, string? secret, Action applyEntity, CancellationToken cancellationToken)
+    private async Task<string?> CommitAsync(StateDbContext db, Guid serverId, string? config, string? secret, Action applyEntity, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var root = paths.Instance(serverId);
         var file = ConfigPath(serverId);
         var nonce = Guid.NewGuid().ToString("N");
@@ -443,25 +442,23 @@ public sealed partial class VelocityProxyService(
         var rollback = Path.Combine(root, $".velocity.toml.{nonce}.rollback");
         // Normalization may run over the whole instance, including the rollback copy, so its mode is restored explicitly.
         UnixFileMode? priorMode = config is not null && !OperatingSystem.IsWindows() ? File.GetUnixFileMode(file) : null;
-        byte[]? priorSecret = null;
-        UnixFileMode? priorSecretMode = null;
-        var secretWritten = false;
+        // Keep the previous inode readable across replacement without creating a second secret in Files.
+        using var priorSecret = secret is not null && File.Exists(secret)
+            ? new FileStream(secret, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete)
+            : null;
+        UnixFileMode? priorSecretMode = priorSecret is not null && !OperatingSystem.IsWindows()
+            ? File.GetUnixFileMode(priorSecret.SafeFileHandle) : null;
+        string? generated = null;
         var activated = false;
         var committed = false;
         try
         {
             if (config is not null) await File.WriteAllTextAsync(temporary, config, new UTF8Encoding(false), cancellationToken);
             if (secret is not null)
-            {
-                // HasSecret was false, so an existing file here is empty; keep its bytes to put it back.
-                priorSecret = File.Exists(secret) ? await File.ReadAllBytesAsync(secret, cancellationToken) : null;
-                if (priorSecret is not null && !OperatingSystem.IsWindows()) priorSecretMode = File.GetUnixFileMode(secret);
-                await WriteSecretAsync(root, secret, cancellationToken);
-                secretWritten = true;
-            }
-            cancellationToken.ThrowIfCancellationRequested();
+                generated = await WriteSecretAsync(root, secret, cancellationToken);
             if (config is not null)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 File.Replace(temporary, file, rollback);
                 activated = true;
             }
@@ -485,12 +482,13 @@ public sealed partial class VelocityProxyService(
                     File.Replace(rollback, file, null);
                     if (priorMode is { } mode && !OperatingSystem.IsWindows()) File.SetUnixFileMode(file, mode);
                 }
-                if (secretWritten)
+                if (generated is not null)
                 {
                     if (priorSecret is null) { if (File.Exists(secret!)) File.Delete(secret!); }
                     else
                     {
-                        await File.WriteAllBytesAsync(secret!, priorSecret, CancellationToken.None);
+                        await using (var output = new FileStream(secret!, FileMode.Truncate, FileAccess.Write, FileShare.None))
+                            await priorSecret.CopyToAsync(output, CancellationToken.None);
                         if (priorSecretMode is { } mode && !OperatingSystem.IsWindows()) File.SetUnixFileMode(secret!, mode);
                     }
                 }
@@ -498,10 +496,12 @@ public sealed partial class VelocityProxyService(
             if (File.Exists(temporary)) File.Delete(temporary);
             if (File.Exists(rollback)) File.Delete(rollback);
         }
+        return generated;
     }
 
     public async Task<VelocitySecretDto> RevealSecretAsync(Guid serverId, CancellationToken cancellationToken)
     {
+        using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         _ = await RequireVelocityAsync(db, serverId, tracking: false, cancellationToken);
         var root = paths.Instance(serverId);
@@ -520,11 +520,12 @@ public sealed partial class VelocityProxyService(
             throw PanelProblems.Conflict("SERVER_BUSY", "The forwarding secret cannot be changed in the proxy's current state.");
         var root = paths.Instance(serverId);
         var path = ResolveSecret(root, Decode(await ReadConfigAsync(serverId, cancellationToken)));
-        var secret = await WriteSecretAsync(root, path, cancellationToken);
-        server.RestartRequired |= server.State == ServerState.Running;
-        server.UpdatedAt = DateTimeOffset.UtcNow;
-        await db.SaveChangesAsync(cancellationToken);
-        return new VelocitySecretDto(secret);
+        var secret = await CommitAsync(db, serverId, null, path, () =>
+        {
+            server.RestartRequired |= server.State == ServerState.Running;
+            server.UpdatedAt = DateTimeOffset.UtcNow;
+        }, cancellationToken);
+        return new VelocitySecretDto(secret!);
     }
 
     /// <summary>
