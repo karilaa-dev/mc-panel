@@ -250,6 +250,7 @@ public sealed partial class BackupService(
         var targetMetadata = (backupMetadata ?? originalMetadata) with { RestartRequired = false };
         if (backupMetadata?.ModpackName is not null && !restoreModpack)
             targetMetadata = WithoutModpack(targetMetadata);
+        await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);
         var archivePath = Path.Combine(paths.ServerBackups(serverId), backup.FileName);
         if (!File.Exists(archivePath)) throw PanelProblems.NotFound("Backup file");
         if (backup.Sha256 is not null && await ArchiveIO.Sha256Async(archivePath, cancellationToken) != backup.Sha256)
@@ -271,6 +272,8 @@ public sealed partial class BackupService(
             var launchTarget = ProcessSupervisor.ResolveLaunchTarget(restore.Stage, targetMetadata.LaunchTarget);
             if (!File.Exists(launchTarget))
                 throw new PanelException(400, "OPERATION_FAILED", "The backup does not contain this server's launch target.");
+            // Another server's lock may have claimed the port while the safety backup ran.
+            await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);
             restore.Activate();
             if (permissions is not null) await permissions.NormalizeInstanceAsync(serverId, cancellationToken);
             targetMetadata.Restore(server);
@@ -315,14 +318,25 @@ public sealed partial class BackupService(
         }
     }
 
+    private static async Task EnsureRestoredPortAvailableAsync(StateDbContext db, ServerEntity server,
+        SoftwareActivationService.SoftwareMetadataSnapshot target, CancellationToken cancellationToken)
+    {
+        if (target.VelocityPort is not { } port || port == server.Port) return;
+        if (await db.Servers.AnyAsync(x => x.Id != server.Id && x.Port == port, cancellationToken))
+            throw PanelProblems.Conflict("PORT_IN_USE",
+                $"The backup's Velocity listener port {port} is now assigned to another server. Free that port, then restore again.");
+    }
+
     private static SoftwareActivationService.SoftwareMetadataSnapshot? ReadSoftwareMetadata(BackupEntity backup)
     {
         if (string.IsNullOrWhiteSpace(backup.SoftwareMetadataJson)) return null;
         try
         {
-            return JsonSerializer.Deserialize<SoftwareActivationService.SoftwareMetadataSnapshot>(
-                       backup.SoftwareMetadataJson, MetadataJsonOptions)
-                   ?? throw new JsonException("The metadata document is empty.");
+            var metadata = JsonSerializer.Deserialize<SoftwareActivationService.SoftwareMetadataSnapshot>(
+                               backup.SoftwareMetadataJson, MetadataJsonOptions)
+                           ?? throw new JsonException("The metadata document is empty.");
+            if (metadata.VelocityPort is < 1 or > 65535) throw new JsonException("The Velocity listener port is out of range.");
+            return metadata;
         }
         catch (JsonException)
         {
