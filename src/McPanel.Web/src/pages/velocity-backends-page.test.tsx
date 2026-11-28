@@ -78,6 +78,24 @@ describe("VelocityBackendsPage", () => {
     expect(port).toBeInTheDocument()
   })
 
+  it("retains a draft until the operator reloads another writer’s changes", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const user = userEvent.setup()
+    renderPage(client)
+    const port = await screen.findByRole("spinbutton", { name: "Listener port" })
+    await user.clear(port)
+    await user.type(port, "25570")
+    mockedApi.velocity.mockResolvedValue({ ...config, revision: "rev-2", port: 25580 })
+    await client.invalidateQueries({ queryKey: ["velocity", config.serverId] })
+
+    const reload = await screen.findByRole("button", { name: "Reload saved configuration" })
+    expect(port).toHaveValue(25570)
+    expect(screen.getByRole("button", { name: "Save configuration" })).toBeDisabled()
+    await user.click(reload)
+    expect(port).toHaveValue(25580)
+    expect(screen.getByRole("button", { name: "Save configuration" })).toBeEnabled()
+  })
+
   it("renames and removes backends everywhere they are referenced", async () => {
     mockedApi.velocity.mockResolvedValue({
       ...config, servers: [{ name: "lobby", address: "127.0.0.1:25566", serverId: "server-1", serverName: "Survival World" }, { name: "events", address: "events.internal:25565" }],
@@ -103,6 +121,10 @@ describe("VelocityBackendsPage", () => {
     const user = userEvent.setup()
     renderPage()
     const name = await screen.findByRole("textbox", { name: "Name for backend 1" })
+    await user.clear(name)
+    await user.type(name, "TRY")
+    expect(screen.getByText(/reserves ‘try’/)).toBeVisible()
+    expect(screen.getByRole("button", { name: "Save configuration" })).toBeDisabled()
     await user.clear(name)
     await user.type(name, "has space")
     expect(screen.getByRole("button", { name: "Save configuration" })).toBeDisabled()

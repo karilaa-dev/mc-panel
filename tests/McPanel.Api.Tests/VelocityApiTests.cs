@@ -80,6 +80,9 @@ public sealed partial class ApiValidationRegressionTests
         using (var unknown = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/velocity",
                    JsonSerializer.Serialize(request with { ExpectedRevision = current.Revision, Try = ["missing"] }, JsonSerializerOptions.Web)))
             await AssertProblemAsync(unknown, HttpStatusCode.BadRequest, "VALIDATION_FAILED");
+        using (var reserved = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/velocity",
+                   JsonSerializer.Serialize(request with { ExpectedRevision = current.Revision, Servers = [new("TRY", "localhost")], Try = [], ForcedHosts = [] }, JsonSerializerOptions.Web)))
+            await AssertProblemAsync(reserved, HttpStatusCode.BadRequest, "VALIDATION_FAILED");
         Assert.Equal(text, await File.ReadAllTextAsync(config));
     }
 

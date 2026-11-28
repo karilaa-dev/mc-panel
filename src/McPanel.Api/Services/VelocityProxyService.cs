@@ -576,6 +576,8 @@ public sealed partial class VelocityProxyService(
         {
             var name = entry?.Name?.Trim() ?? "";
             if (!ServerNameRegex().IsMatch(name)) throw PanelProblems.Validation("Backend names must be 1 to 64 letters, numbers, '.', '-' or '_'.");
+            if (name.Equals("try", StringComparison.OrdinalIgnoreCase))
+                throw PanelProblems.Validation("Velocity reserves the backend name 'try' for connection order.");
             if (!names.Add(name)) throw PanelProblems.Validation($"Backend name '{name}' is used more than once.");
             servers.Add(new(name, NormalizeAddress(entry!.Address)));
         }

@@ -21,7 +21,11 @@ const forwardingOptions: Array<{ value: VelocityForwardingMode; label: string; d
   { value: "NONE", label: "None", description: "No forwarding. Players appear with offline-mode UUIDs and the proxy’s IP address." },
 ]
 
-type Draft = Omit<UpdateVelocityConfigurationRequest, "expectedRevision">
+function backendNameError(name: string, duplicates: Set<string>) {
+  if (name.toLowerCase() === "try") return "Velocity reserves ‘try’ for the connection order."
+  if (!backendName.test(name)) return "Use 1–64 letters, numbers, '.', '-' or '_'."
+  if (duplicates.has(name)) return "Each backend needs a unique name."
+}
 
 /** Velocity backend names allow letters, digits, '.', '-' and '_'; derive one from a panel server name. */
 function suggestedName(name: string, taken: Set<string>) {
@@ -40,21 +44,27 @@ export function VelocityBackendsPage() {
   if (!velocity.data) return <Page title="Backends" size="narrow"><EmptyState icon={<SignRightIcon />} title="Velocity is unavailable" description="This proxy could not be loaded." /></Page>
   // Only Minecraft servers can be backends; proxies never route to each other here.
   const candidates = (servers.data ?? []).filter((server) => server.kind !== "Gate" && server.kind !== "Velocity")
-  return <VelocityBackendsEditor key={velocity.data.revision} config={velocity.data} servers={candidates}>
+  return <VelocityBackendsEditor key={serverId} config={velocity.data} servers={candidates}>
     <QueryFeedback query={velocity} title="Could not refresh the proxy configuration" />
   </VelocityBackendsEditor>
 }
 
 function VelocityBackendsEditor({ config, servers, children }: { config: VelocityConfigurationDto; servers: ServerSummaryDto[]; children: ReactNode }) {
   const queryClient = useQueryClient()
-  const [draft, setDraft] = useState<Draft>({
+  const [edits, setEdits] = useState<UpdateVelocityConfigurationRequest | null>(null)
+  const draft = edits ?? {
+    expectedRevision: config.revision,
     port: config.port,
     servers: config.servers.map(({ name, address }) => ({ name, address })),
     try: config.try,
     forcedHosts: config.forcedHosts,
     forwardingMode: config.forwardingMode,
     onlineMode: config.onlineMode,
-  })
+  }
+  function setDraft(update: (current: UpdateVelocityConfigurationRequest) => UpdateVelocityConfigurationRequest) {
+    setEdits((current) => update(current ?? draft))
+  }
+  const staleDraft = draft.expectedRevision !== config.revision
   const [adding, setAdding] = useState(false)
   const [source, setSource] = useState(servers.length ? "managed" : "external")
   const [managedId, setManagedId] = useState("")
@@ -67,17 +77,18 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
   const names = draft.servers.map((server) => server.name)
   const nameSet = new Set(names)
   const duplicateNames = new Set(names.filter((name, index) => names.indexOf(name) !== index))
-  const invalidRows = draft.servers.some((server) => !backendName.test(server.name) || duplicateNames.has(server.name) || !server.address.trim())
+  const invalidRows = draft.servers.some((server) => backendNameError(server.name, duplicateNames) || !server.address.trim())
   const invalidHosts = draft.forcedHosts.some((host) => !host.hostname.trim() || host.servers.length === 0)
   const invalidPort = !Number.isInteger(draft.port) || draft.port < 1024 || draft.port > 65535
-  const canSave = !invalidRows && !invalidHosts && !invalidPort
+  const canSave = !staleDraft && !invalidRows && !invalidHosts && !invalidPort
   const unordered = names.filter((name) => !draft.try.includes(name))
   const usedPorts = new Set(draft.servers.map((server) => server.address))
   const availableServers = servers.filter((server) => !usedPorts.has(`127.0.0.1:${server.port}`))
 
   const save = useMutation({
-    mutationFn: () => api.saveVelocity(config.serverId, { ...draft, expectedRevision: config.revision }),
-    onSuccess: (value) => {
+    mutationFn: (submitted: UpdateVelocityConfigurationRequest) => api.saveVelocity(config.serverId, submitted),
+    onSuccess: (value, submitted) => {
+      setEdits((current) => current && current !== submitted ? { ...current, expectedRevision: value.revision } : null)
       queryClient.setQueryData(["velocity", config.serverId], value)
       void queryClient.invalidateQueries({ queryKey: ["server", config.serverId] })
       void queryClient.invalidateQueries({ queryKey: ["servers"] })
@@ -156,9 +167,12 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
       title="Backends"
       size="narrow"
       description="The servers players reach through Velocity, the order it tries them, and how it forwards player identity."
-      actions={<Button variant="primary" loading={save.isPending} disabled={!canSave} onClick={() => save.mutate()}>Save configuration</Button>}
+      actions={<Button variant="primary" loading={save.isPending} disabled={!canSave} onClick={() => save.mutate(draft)}>Save configuration</Button>}
     >
       {children}
+      {staleDraft && <Banner variant="alert" icon={<AlertTriangleFilledIcon />} title="Saved configuration changed"
+        description="Your edits are still here. Reload the saved configuration to discard this draft and use the latest routes."
+        action={<Banner.Action variant="secondary" onClick={() => setEdits(null)}>Reload saved configuration</Banner.Action>} />}
       {config.restartRequired && <Banner variant="alert" icon={<AlertTriangleFilledIcon />} title="Restart required" description="The running proxy still uses its previous configuration. Restart it from the overview to apply saved changes." />}
 
       <Section
@@ -176,7 +190,7 @@ function VelocityBackendsEditor({ config, servers, children }: { config: Velocit
           </div>
           {draft.servers.map((server, index) => {
             const managed = managedServer(server.address)
-            const nameError = !backendName.test(server.name) ? "Use 1–64 letters, numbers, '.', '-' or '_'." : duplicateNames.has(server.name) ? "Each backend needs a unique name." : undefined
+            const nameError = backendNameError(server.name, duplicateNames)
             return <fieldset key={index} aria-label={`Backend ${server.name || index + 1}`} className="grid min-w-0 grid-cols-[minmax(0,1fr)_2rem] items-start gap-x-3 gap-y-2 px-4 py-3 @2xl/backends:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_2rem]">
               {/* Errors render beside the input: Kumo's error prop re-mounts it and would drop focus mid-edit. */}
               <div className="flex min-w-0 flex-col gap-1">
