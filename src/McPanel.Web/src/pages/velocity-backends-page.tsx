@@ -332,6 +332,8 @@ function ForwardingSecret({ serverId, hasSecret }: { serverId: string; hasSecret
     onSuccess: (value) => {
       setSecret(value.secret)
       void queryClient.invalidateQueries({ queryKey: ["velocity", serverId] })
+      void queryClient.invalidateQueries({ queryKey: ["server", serverId] })
+      void queryClient.invalidateQueries({ queryKey: ["servers"] })
       toast.success("Forwarding secret generated")
     },
     onError: (error) => toast.error(error.message),

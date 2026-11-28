@@ -65,6 +65,14 @@ public sealed class InstancePermissionService(
         if (velocity is not null) ProtectVelocitySecret(velocity);
     }
 
+    internal static void ProtectExportedSecrets(ServerKind kind, string stagedRoot, string instanceRoot)
+    {
+        if (kind != ServerKind.Velocity || OperatingSystem.IsWindows()) return;
+        var scope = VelocityProxyService.SecretScope(stagedRoot, instanceRoot);
+        if (!scope.ConfigTrusted) NormalizeTree(stagedRoot, privateInstance: true, velocity: scope);
+        ProtectVelocitySecret(scope);
+    }
+
     // Velocity runs as the panel user, so its forwarding secret never needs group access. Files that hold it are
     // never widened to group access, even briefly, and are then forced back to 0600.
     private static void ProtectVelocitySecret(VelocitySecretScope velocity)

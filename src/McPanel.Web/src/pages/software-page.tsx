@@ -226,7 +226,7 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
       footer={<><ModalClose disabled={change.isPending} /><Button variant="primary" icon={ArrowsExchangeIcon} loading={change.isPending} onClick={() => change.mutate({ ...changeIntent, clientRequestId: requestIdentity.id })}>Change server core</Button></>}
     >
       <Banner variant={createBackup ? "default" : "alert"} icon={<InfoCircleFilledIcon />} title={createBackup ? "Backup required before activation" : "No backup selected"} description={createBackup ? "The backup must complete successfully before any launch files change." : "The change starts without creating a new recovery point."} />
-      <p className="text-sm text-kumo-subtle">MC Panel stages new launch files outside the instance, rolls activation back on failure, and preserves worlds and other existing content.</p>
+      <p className="text-sm text-kumo-subtle">MC Panel stages new launch files outside the instance, rolls activation back on failure, and preserves existing instance data.</p>
     </Modal>
   </>
 }

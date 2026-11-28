@@ -862,7 +862,7 @@ public sealed class GateProxyService(
         var settings = await SettingsAsync(db, serverId, cancellationToken);
         if (db.ChangeTracker.HasChanges()) await db.SaveChangesAsync(cancellationToken);
         var backendIds = await db.GateBackends.Where(x => x.GateServerId == serverId).Select(x => x.BackendServerId).ToListAsync(cancellationToken);
-        var backends = await db.Servers.AsNoTracking().Where(x => backendIds.Contains(x.Id) && x.Kind != ServerKind.Gate).ToListAsync(cancellationToken);
+        var backends = await db.Servers.AsNoTracking().Where(x => backendIds.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
         var externalBackends = await db.GateExternalBackends.AsNoTracking().Where(x => x.GateServerId == serverId)
             .OrderBy(x => x.Name).ToListAsync(cancellationToken);
         var panel = await db.PanelSettings.AsNoTracking().SingleAsync(x => x.Id == 1, cancellationToken);
@@ -904,9 +904,9 @@ public sealed class GateProxyService(
         if (!Enum.IsDefined(request.Mode) || !Enum.IsDefined(request.ClassicForwardingMode))
             throw new PanelException(400, "GATE_CONFIG_INVALID", "Choose a valid Gate mode and forwarding mode.");
         var ids = request.BackendServerIds.Distinct().ToList();
-        var backends = await db.Servers.AsNoTracking().Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate).ToListAsync(token);
+        var backends = await db.Servers.AsNoTracking().Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(token);
         if (backends.Count != ids.Count)
-            throw new PanelException(400, "GATE_CONFIG_INVALID", "One or more selected backends do not exist or are Gate servers.");
+            throw new PanelException(400, "GATE_CONFIG_INVALID", "One or more selected backends do not exist or are proxy servers.");
         var proposed = new GateSettingsEntity
         {
             ServerId = serverId, Mode = request.Mode, ClassicForwardingMode = request.ClassicForwardingMode,
@@ -1105,7 +1105,7 @@ public sealed class GateProxyService(
         var gate = await RequireGateAsync(db, serverId, cancellationToken);
         var settings = await SettingsAsync(db, serverId, cancellationToken);
         var ids = await db.GateBackends.Where(x => x.GateServerId == serverId).Select(x => x.BackendServerId).ToListAsync(cancellationToken);
-        var backends = await db.Servers.AsNoTracking().Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate).ToListAsync(cancellationToken);
+        var backends = await db.Servers.AsNoTracking().Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
         var externalBackends = await db.GateExternalBackends.AsNoTracking().Where(x => x.GateServerId == serverId).ToListAsync(cancellationToken);
         var panel = await db.PanelSettings.AsNoTracking().SingleAsync(x => x.Id == 1, cancellationToken);
         var generated = await configuration.GenerateAsync(gate, settings, backends, panel.GlobalServerHost, cancellationToken, externalBackends);
@@ -1127,7 +1127,7 @@ public sealed class GateProxyService(
         var ids = await db.GateBackends.Where(x => x.GateServerId == serverId)
             .Select(x => x.BackendServerId).ToListAsync(cancellationToken);
         var backends = await db.Servers.AsNoTracking()
-            .Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate).ToListAsync(cancellationToken);
+            .Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
         var externalBackends = await db.GateExternalBackends.AsNoTracking().Where(x => x.GateServerId == serverId).ToListAsync(cancellationToken);
         var panel = await db.PanelSettings.AsNoTracking().SingleAsync(x => x.Id == 1, cancellationToken);
         _ = await configuration.GenerateAsync(gate, settings, backends, panel.GlobalServerHost, cancellationToken, externalBackends);
@@ -1253,7 +1253,7 @@ public sealed class GateProxyService(
         try
         {
             var ids = await db.GateBackends.Where(x => x.GateServerId == serverId).Select(x => x.BackendServerId).ToListAsync(cancellationToken);
-            var backends = await db.Servers.AsNoTracking().Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate).ToListAsync(cancellationToken);
+            var backends = await db.Servers.AsNoTracking().Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
             var externalBackends = await db.GateExternalBackends.AsNoTracking().Where(x => x.GateServerId == serverId).ToListAsync(cancellationToken);
             var panel = await db.PanelSettings.AsNoTracking().SingleAsync(x => x.Id == 1, cancellationToken);
             var generated = await configuration.GenerateAsync(gate, settings, backends, panel.GlobalServerHost, cancellationToken, externalBackends);
@@ -1295,7 +1295,7 @@ public sealed class GateProxyService(
             var gate = await RequireGateAsync(db, gateId, cancellationToken);
             var settings = await SettingsAsync(db, gateId, cancellationToken);
             var ids = await db.GateBackends.Where(x => x.GateServerId == gateId).Select(x => x.BackendServerId).ToListAsync(cancellationToken);
-            var backends = await db.Servers.Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate).ToListAsync(cancellationToken);
+            var backends = await db.Servers.Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
             var externalBackends = await db.GateExternalBackends.Where(x => x.GateServerId == gateId).ToListAsync(cancellationToken);
             await configuration.GenerateAsync(gate, settings, backends, panel.GlobalServerHost, cancellationToken, externalBackends);
         }

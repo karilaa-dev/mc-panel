@@ -33,6 +33,21 @@ describe("VelocityBackendsPage", () => {
     mockedApi.revealVelocitySecret.mockResolvedValue({ secret: "abc123" })
   })
 
+  it("refreshes the server and dashboard restart state after generating a secret", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(["server", proxy.id], proxy)
+    mockedApi.velocity.mockResolvedValue({ ...config, hasForwardingSecret: false })
+    mockedApi.generateVelocitySecret.mockResolvedValue({ secret: "test-fixture" })
+    renderPage(client)
+    const button = await screen.findByRole("button", { name: "Generate secret" })
+    const calls = mockedApi.servers.mock.calls.length
+    await userEvent.click(button)
+    await waitFor(() => {
+      expect(client.getQueryState(["server", proxy.id])?.isInvalidated).toBe(true)
+      expect(mockedApi.servers.mock.calls.length).toBeGreaterThan(calls)
+    })
+  })
+
   it("adds a panel server as the default backend and saves routing with forwarding", async () => {
     const user = userEvent.setup()
     renderPage()

@@ -531,11 +531,11 @@ public sealed partial class VelocityProxyService(
     /// <summary>
     /// Which files may hold this proxy's forwarding secret. With a readable, valid velocity.toml these are the
     /// default forwarding.secret plus the in-instance file named by forwarding-secret-file. When velocity.toml is
-    /// missing, oversized, linked, invalid, or names an absolute path that cannot be confined, the
+    /// missing, oversized, linked, invalid, or names a path that cannot be confined, the
     /// scope fails closed: every path except velocity.toml is protected. This never throws, so Files can still
     /// open, replace or upload velocity.toml to repair it.
     /// </summary>
-    public static VelocitySecretScope SecretScope(string instanceRoot)
+    public static VelocitySecretScope SecretScope(string instanceRoot, string? absolutePathRoot = null)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(instanceRoot));
         var secrets = new List<string> { Path.Combine(root, VelocityToml.DefaultSecretFile) };
@@ -543,25 +543,25 @@ public sealed partial class VelocityProxyService(
         string? configured;
         try { configured = VelocityToml.RootString(text, "forwarding-secret-file"); }
         catch (PanelException) { return new VelocitySecretScope(root, false, secrets); }
-        if (configured is not null && Path.IsPathRooted(configured))
+        if (string.IsNullOrWhiteSpace(configured)) configured = VelocityToml.DefaultSecretFile;
+        // Check the original path before normalization: a parent traversal can cross a symbolic link.
+        if (HasParentSegment(configured)) return new VelocitySecretScope(root, false, secrets);
+        try
         {
-            // Velocity accepts absolute paths. Classify them for protection only, using the Files confinement rules.
-            // A parent traversal can cross a symlink before normalization, so its target is ambiguous.
-            if (!Path.IsPathFullyQualified(configured) ||
-                configured.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]).Contains(".."))
-                return new VelocitySecretScope(root, false, secrets);
-            try
+            if (Path.IsPathRooted(configured))
             {
-                configured = Path.GetRelativePath(root, configured);
-                Resolver.Resolve(root, configured);
+                if (!Path.IsPathFullyQualified(configured)) return new VelocitySecretScope(root, false, secrets);
+                // Exports inspect staged files, but absolute paths refer to the instance location.
+                configured = Path.GetRelativePath(absolutePathRoot ?? root, configured);
             }
-            catch (Exception error) when (error is PanelException or ArgumentException or IOException or UnauthorizedAccessException)
-            {
-                return new VelocitySecretScope(root, false, secrets);
-            }
+            var candidate = Resolver.Resolve(root, configured);
+            if (InstanceSecretCandidate(root, configured) is not null && !secrets.Contains(candidate, StringComparer.Ordinal))
+                secrets.Add(candidate);
         }
-        if (configured is not null && InstanceSecretCandidate(root, configured) is { } candidate && !secrets.Contains(candidate, StringComparer.Ordinal))
-            secrets.Add(candidate);
+        catch (Exception error) when (error is PanelException or ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return new VelocitySecretScope(root, false, secrets);
+        }
         return new VelocitySecretScope(root, true, secrets);
     }
 
@@ -719,9 +719,12 @@ public sealed partial class VelocityProxyService(
         return path;
     }
 
+    private static bool HasParentSegment(string path) =>
+        path.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]).Contains("..");
+
     private static string? InstanceSecretCandidate(string root, string configured)
     {
-        if (string.IsNullOrWhiteSpace(configured) || configured.IndexOf('\0') >= 0 || Path.IsPathRooted(configured)) return null;
+        if (string.IsNullOrWhiteSpace(configured) || configured.IndexOf('\0') >= 0 || Path.IsPathRooted(configured) || HasParentSegment(configured)) return null;
         var candidate = Path.GetFullPath(Path.Combine(root, configured));
         if (!candidate.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return null;
         return candidate.Equals(Path.Combine(root, VelocityToml.FileName), StringComparison.Ordinal) ? null : candidate;
@@ -799,7 +802,7 @@ public sealed partial class VelocityProxyService(
 
 /// <summary>
 /// The forwarding-secret files of one Velocity instance, as seen by Files and permission normalization.
-/// <paramref name="ConfigTrusted"/> is false when the configuration or an absolute secret path cannot be classified safely. The
+/// <paramref name="ConfigTrusted"/> is false when the configuration or the secret path cannot be classified safely. The
 /// configured secret file is then unknown, so only velocity.toml is reachable from Files and every other
 /// regular file is kept without group access.
 /// </summary>

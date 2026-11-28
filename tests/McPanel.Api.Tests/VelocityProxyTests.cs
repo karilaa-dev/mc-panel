@@ -243,12 +243,19 @@ public sealed class VelocityProxyTests : IDisposable
         Assert.Equal([defaultSecret], VelocityProxyService.SecretScope(_root).SecretPaths);
         File.WriteAllText(config, "forwarding-secret-file = \"../outside.secret\"\nshow-max-players = 42\n");
         Assert.Equal([defaultSecret], VelocityProxyService.SecretScope(_root).SecretPaths);
-        Assert.True(VelocityProxyService.SecretScope(_root).ConfigTrusted);
+        Assert.False(VelocityProxyService.SecretScope(_root).ConfigTrusted);
         Assert.Equal(42, VelocityProxyService.ShowMaxPlayers(_root));
 
-        foreach (var absolute in new[] { Path.GetFullPath(Path.Combine(_root, "..", "outside.secret")), Path.Combine(_root, "secrets", "..", "proxy.secret") })
+        foreach (var path in new[] { Path.GetFullPath(Path.Combine(_root, "..", "outside.secret")), Path.Combine(_root, "secrets", "..", "proxy.secret"), "secrets/../proxy.secret" })
         {
-            File.WriteAllText(config, $"forwarding-secret-file = {VelocityToml.Quote(absolute)}");
+            File.WriteAllText(config, $"forwarding-secret-file = {VelocityToml.Quote(path)}");
+            Assert.False(VelocityProxyService.SecretScope(_root).ConfigTrusted);
+        }
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(Path.Combine(_root, "secrets"));
+            Directory.CreateSymbolicLink(Path.Combine(_root, "alias"), Path.Combine(_root, "secrets"));
+            File.WriteAllText(config, "forwarding-secret-file = \"alias/proxy.secret\"");
             Assert.False(VelocityProxyService.SecretScope(_root).ConfigTrusted);
         }
     }

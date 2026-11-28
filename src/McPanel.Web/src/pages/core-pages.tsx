@@ -651,7 +651,7 @@ export function ServerOverviewPage() {
       </Section>
       <Section title="Runtime details" actions={<LinkButton size="sm" variant="ghost" icon={Terminal2Icon} href={`/servers/${server.id}/console`}>Open console</LinkButton>}>
         <DetailList className="grid-cols-2" items={[
-          { label: "Game port", value: String(server.port) },
+          { label: server.kind === "Velocity" ? "Listener port" : "Game port", value: String(server.port) },
           { label: "Start on boot", value: server.startOnBoot ? "Enabled" : "Disabled" },
         ]} />
       </Section>
@@ -664,7 +664,7 @@ export function ServerOverviewPage() {
           onOpenChange={(open) => { setDeleteOpen(open); if (!open) setDeleteError(undefined) }}
           trigger={<Button variant="destructive" icon={TrashIcon}>Delete server</Button>}
           title={`Delete ${server.name}?`}
-          description="Its panel-managed files and backups are permanently removed. Gate instances also lose their private forwarding secrets."
+          description={server.kind === "Velocity" || server.kind === "Gate" ? "Its panel-managed proxy files, forwarding secrets, and backups are permanently removed." : "Its panel-managed files and backups are permanently removed."}
           confirmLabel={remove.isPending ? "Deleting…" : "Delete server"}
           tone="danger"
           pending={remove.isPending}

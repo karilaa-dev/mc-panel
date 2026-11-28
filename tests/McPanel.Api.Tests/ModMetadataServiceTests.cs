@@ -155,6 +155,20 @@ public sealed class ModMetadataServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Duplicate_yaml_keys_mark_only_the_malformed_plugin_invalid()
+    {
+        var (service, paths, serverId) = CreateService(ServerKind.Paper);
+        var directory = Path.Combine(paths.Instance(serverId), "plugins");
+        CreateJar(Path.Combine(directory, "duplicate.jar"), ("plugin.yml", "name: One\nname: Two\nversion: 1"));
+        CreateJar(Path.Combine(directory, "ok.jar"), ("plugin.yml", "name: Other\nversion: 1"));
+
+        var files = await service.ListPluginsAsync(serverId, CancellationToken.None);
+
+        Assert.Contains(files, file => file.FileName == "duplicate.jar" && file.Status == ModParseStatus.Invalid);
+        Assert.Contains(files, file => file.FileName == "ok.jar" && file.Status == ModParseStatus.Parsed);
+    }
+
+    [Fact]
     public async Task Rejects_plugin_inventory_for_non_paper_servers()
     {
         var (service, _, serverId) = CreateService(ServerKind.Fabric);

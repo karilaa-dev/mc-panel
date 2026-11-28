@@ -87,7 +87,7 @@ a directory, or `velocity.toml` itself makes **Backends** refuse to reveal or
 write the secret. Use a relative path from the proxy directory to manage it on
 **Backends**. An absolute path directly inside the instance still hides the
 secret from **Files** and plugin installers and keeps its permissions at 0600.
-If an absolute path leads outside the instance, passes through a symbolic link
+If a configured path leads outside the instance, passes through a symbolic link
 or contains a parent traversal, **Files** limits access to `velocity.toml`
 and plugin installs wait until you correct the path.
 

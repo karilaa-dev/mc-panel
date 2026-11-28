@@ -186,7 +186,7 @@ public sealed class ProcessSupervisor(
             ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
         var probed = await javaDiscovery.ProbeAsync(java.Path, java.IsCustom, cancellationToken);
         var required = server.RequiredJavaMajor > 0 ? server.RequiredJavaMajor : MinecraftJavaVersion.Required(server.Version);
-        if (probed.Major < required) throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Minecraft {server.Version} requires Java {required} or newer.");
+        if (probed.Major < required) throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{(server.Kind == ServerKind.Velocity ? "Velocity" : "Minecraft")} {server.Version} requires Java {required} or newer.");
         if (server.Kind == ServerKind.Forge && required == 8 && probed.Major != 8)
             throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
         var instance = paths.Instance(id);
@@ -473,7 +473,7 @@ public sealed class ProcessSupervisor(
         var probed = await javaDiscovery.ProbeAsync(runtime.Path, runtime.IsCustom, cancellationToken);
         var required = server.RequiredJavaMajor > 0 ? server.RequiredJavaMajor : MinecraftJavaVersion.Required(server.Version);
         if (probed.Major < required)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Minecraft {server.Version} requires Java {required} or newer.");
+            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{(server.Kind == ServerKind.Velocity ? "Velocity" : "Minecraft")} {server.Version} requires Java {required} or newer.");
         if (server.Kind == ServerKind.Forge && required == 8 && probed.Major != 8)
             throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
         var instance = paths.Instance(id);
