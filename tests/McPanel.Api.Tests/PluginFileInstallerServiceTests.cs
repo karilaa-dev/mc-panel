@@ -107,12 +107,15 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
         Assert.False(File.Exists(Path.Combine(fixture.Root, "plugins", "motd-2.jar")));
     }
 
-    [Fact]
-    public async Task Protects_the_velocity_secret_as_source_and_target_and_waits_for_a_repaired_config()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Protects_the_velocity_secret_as_source_and_target_and_waits_for_a_repaired_config(bool absolute)
     {
         var fixture = await CreateAsync(ServerKind.Velocity);
+        var secret = absolute ? Path.Combine(fixture.Root, "plugins", "secret.jar") : "plugins/secret.jar";
         await File.WriteAllTextAsync(Path.Combine(fixture.Root, "velocity.toml"),
-            "config-version = \"2.7\"\nforwarding-secret-file = \"plugins/secret.jar\"\n");
+            $"config-version = \"2.7\"\nforwarding-secret-file = {VelocityToml.Quote(secret)}\n");
         CreateJar(Path.Combine(fixture.Root, "forwarding.secret"), ("velocity-plugin.json", VelocityDescriptor));
 
         var source = await Assert.ThrowsAsync<PanelException>(() =>
@@ -124,6 +127,9 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
         Assert.False(File.Exists(Path.Combine(fixture.Root, "plugins", "secret.jar")));
 
         CreateJar(Path.Combine(fixture.Root, "plugins", "secret.jar"), ("velocity-plugin.json", VelocityDescriptor));
+        var hiddenSource = await Assert.ThrowsAsync<PanelException>(() =>
+            fixture.Installer.InstallFromFilesAsync(fixture.ServerId, "plugins/secret.jar", CancellationToken.None));
+        Assert.Equal(404, hiddenSource.StatusCode);
         CreateJar(Path.Combine(fixture.Root, "plugins", "visible.jar"), ("velocity-plugin.json", VelocityDescriptor));
         var visible = await fixture.Metadata.ListPluginsAsync(fixture.ServerId, CancellationToken.None);
         Assert.Equal("visible.jar", Assert.Single(visible).FileName);

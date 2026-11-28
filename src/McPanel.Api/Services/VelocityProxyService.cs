@@ -531,7 +531,7 @@ public sealed partial class VelocityProxyService(
     /// <summary>
     /// Which files may hold this proxy's forwarding secret. With a readable, valid velocity.toml these are the
     /// default forwarding.secret plus the in-instance file named by forwarding-secret-file. When velocity.toml is
-    /// missing, oversized, linked, not UTF-8 or not valid TOML, the configured name cannot be trusted, so the
+    /// missing, oversized, linked, invalid, or names an absolute path that cannot be confined, the
     /// scope fails closed: every path except velocity.toml is protected. This never throws, so Files can still
     /// open, replace or upload velocity.toml to repair it.
     /// </summary>
@@ -543,6 +543,23 @@ public sealed partial class VelocityProxyService(
         string? configured;
         try { configured = VelocityToml.RootString(text, "forwarding-secret-file"); }
         catch (PanelException) { return new VelocitySecretScope(root, false, secrets); }
+        if (configured is not null && Path.IsPathRooted(configured))
+        {
+            // Velocity accepts absolute paths. Classify them for protection only, using the Files confinement rules.
+            // A parent traversal can cross a symlink before normalization, so its target is ambiguous.
+            if (!Path.IsPathFullyQualified(configured) ||
+                configured.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]).Contains(".."))
+                return new VelocitySecretScope(root, false, secrets);
+            try
+            {
+                configured = Path.GetRelativePath(root, configured);
+                Resolver.Resolve(root, configured);
+            }
+            catch (Exception error) when (error is PanelException or ArgumentException or IOException or UnauthorizedAccessException)
+            {
+                return new VelocitySecretScope(root, false, secrets);
+            }
+        }
         if (configured is not null && InstanceSecretCandidate(root, configured) is { } candidate && !secrets.Contains(candidate, StringComparer.Ordinal))
             secrets.Add(candidate);
         return new VelocitySecretScope(root, true, secrets);
@@ -606,7 +623,7 @@ public sealed partial class VelocityProxyService(
         var hasSecret = false;
         try { hasSecret = HasSecret(ResolveSecret(paths.Instance(server.Id), text)); }
         catch (PanelException exception) when (exception.Code == "VELOCITY_CONFIG_UNSUPPORTED")
-        { warnings.Add("forwarding-secret-file points outside the proxy directory or through a link, so MC Panel cannot manage the secret."); }
+        { warnings.Add("To manage the forwarding secret, set forwarding-secret-file to a relative file path inside the proxy directory with no symbolic links."); }
         if (routing.Servers.Count == 0) warnings.Add("Add at least one backend so players have a server to join.");
         else if (routing.Try.Count == 0 && routing.ForcedHosts.Count == 0) warnings.Add("Choose a default backend or a forced host, or Velocity has nowhere to send players.");
         warnings.Add(ForwardingGuidance(mode, onlineMode));
@@ -782,7 +799,7 @@ public sealed partial class VelocityProxyService(
 
 /// <summary>
 /// The forwarding-secret files of one Velocity instance, as seen by Files and permission normalization.
-/// <paramref name="ConfigTrusted"/> is false when velocity.toml could not be fully read and parsed; the
+/// <paramref name="ConfigTrusted"/> is false when the configuration or an absolute secret path cannot be classified safely. The
 /// configured secret file is then unknown, so only velocity.toml is reachable from Files and every other
 /// regular file is kept without group access.
 /// </summary>

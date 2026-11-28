@@ -85,8 +85,9 @@ returns `409 CONFIGURATION_CHANGED` when the file changed, or
 `409 VELOCITY_CONFIG_UNSUPPORTED` when its layout cannot be edited safely.
 `POST /servers/{id}/velocity/secret/reveal` and `/secret/generate` return the
 forwarding secret with `Cache-Control: no-store`, or
-`409 VELOCITY_CONFIG_UNSUPPORTED` when `forwarding-secret-file` leaves the
-instance, passes through a link or names a directory or `velocity.toml`. The
+`409 VELOCITY_CONFIG_UNSUPPORTED` when `forwarding-secret-file` is absolute, leaves
+the instance, passes through a link or names a directory or `velocity.toml`. An
+absolute path inside the instance is still protected from Files and plugin installs. The
 secret file is hidden from `/files`, which keeps working when `velocity.toml`
 is invalid. `server.properties` endpoints return `404 VELOCITY_PAGE_UNAVAILABLE`.
 Software changes cannot convert between Velocity and Minecraft cores. See

@@ -280,5 +280,5 @@ internal static class ExtensionDirectory
 
     public static PanelException VelocityRepairRequired() =>
         PanelProblems.Conflict("VELOCITY_CONFIG_REPAIR_REQUIRED",
-            "velocity.toml is missing or cannot be read as valid TOML, so plugins cannot be installed until it is repaired or replaced.");
+            "The panel must be able to identify the forwarding secret before installing plugins. Check velocity.toml and its forwarding-secret-file path.");
 }

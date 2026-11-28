@@ -84,7 +84,12 @@ updates; the installer never changes permissions inside instance directories.
 `forwarding-secret-file` must name a file inside the proxy directory. An
 absolute path, a path outside the directory, a path through a symbolic link,
 a directory, or `velocity.toml` itself makes **Backends** refuse to reveal or
-write the secret. Point it back inside the directory from **Files**.
+write the secret. Use a relative path from the proxy directory to manage it on
+**Backends**. An absolute path directly inside the instance still hides the
+secret from **Files** and plugin installers and keeps its permissions at 0600.
+If an absolute path leads outside the instance, passes through a symbolic link
+or contains a parent traversal, **Files** limits access to `velocity.toml`
+and plugin installs wait until you correct the path.
 
 If `velocity.toml` is missing, larger than 1 MiB, a symbolic link, unreadable,
 not UTF-8 or not valid TOML, the panel cannot tell which file holds the

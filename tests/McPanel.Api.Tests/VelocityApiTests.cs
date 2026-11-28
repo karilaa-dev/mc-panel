@@ -258,6 +258,37 @@ public sealed partial class ApiValidationRegressionTests
     }
 
     [Fact]
+    public async Task Absolute_in_instance_forwarding_secret_is_hidden_and_owner_only_after_a_Files_save()
+    {
+        await ConvertToVelocityAsync();
+        var root = _paths!.Instance(_serverId);
+        var folder = Directory.CreateDirectory(Path.Combine(root, "secrets"));
+        var protectedFile = Path.Combine(folder.FullName, "proxy.key");
+        await File.WriteAllTextAsync(protectedFile, "test fixture");
+        await File.WriteAllTextAsync(Path.Combine(folder.FullName, "visible.txt"), "ordinary file");
+
+        var endpoint = $"/api/v1/servers/{_serverId}/files";
+        var client = _client!;
+        var snapshot = (await client.GetFromJsonAsync<FileContentDto>(endpoint + "/content?path=velocity.toml"))!;
+        var edited = snapshot.Content.Replace("\"forwarding.secret\"", VelocityToml.Quote(protectedFile), StringComparison.Ordinal);
+        using var saved = await SendJsonAsync(HttpMethod.Put, endpoint + "/content?path=velocity.toml",
+            JsonSerializer.Serialize(new SaveFileRequest(edited, snapshot.Revision), JsonSerializerOptions.Web));
+        saved.EnsureSuccessStatusCode();
+
+        var files = await client.GetFromJsonAsync<FileEntryDto[]>(endpoint + "?path=secrets");
+        Assert.Equal("visible.txt", Assert.Single(files!).Name);
+        using var read = await client.GetAsync(endpoint + "/content?path=secrets/proxy.key");
+        Assert.Equal(HttpStatusCode.NotFound, read.StatusCode);
+        using var remove = await SendJsonAsync(HttpMethod.Delete, endpoint + "?path=secrets", "{}");
+        Assert.Equal(HttpStatusCode.NotFound, remove.StatusCode);
+        Assert.True(File.Exists(protectedFile));
+        if (!OperatingSystem.IsWindows())
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(protectedFile));
+        using var reveal = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/velocity/secret/reveal", "{}");
+        await AssertProblemAsync(reveal, HttpStatusCode.Conflict, "VELOCITY_CONFIG_UNSUPPORTED");
+    }
+
+    [Fact]
     public async Task Velocity_secret_stays_owner_only_through_instance_permission_normalization()
     {
         if (OperatingSystem.IsWindows()) return;

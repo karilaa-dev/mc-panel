@@ -245,6 +245,12 @@ public sealed class VelocityProxyTests : IDisposable
         Assert.Equal([defaultSecret], VelocityProxyService.SecretScope(_root).SecretPaths);
         Assert.True(VelocityProxyService.SecretScope(_root).ConfigTrusted);
         Assert.Equal(42, VelocityProxyService.ShowMaxPlayers(_root));
+
+        foreach (var absolute in new[] { Path.GetFullPath(Path.Combine(_root, "..", "outside.secret")), Path.Combine(_root, "secrets", "..", "proxy.secret") })
+        {
+            File.WriteAllText(config, $"forwarding-secret-file = {VelocityToml.Quote(absolute)}");
+            Assert.False(VelocityProxyService.SecretScope(_root).ConfigTrusted);
+        }
     }
 
     [Theory]

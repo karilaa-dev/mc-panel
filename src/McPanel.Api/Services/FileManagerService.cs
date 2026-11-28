@@ -383,7 +383,7 @@ public sealed class FileManagerService(
     // The same error covers every other path, so it reveals nothing about which file holds the secret.
     private static PanelException VelocityRepairRequired() =>
         PanelProblems.Conflict("VELOCITY_CONFIG_REPAIR_REQUIRED",
-            "velocity.toml is missing or cannot be read as valid TOML, so Files only allows velocity.toml until it is repaired or replaced.");
+            "Files can only open velocity.toml until the panel can identify the forwarding secret safely. Check the TOML and its forwarding-secret-file path.");
 
     // Gate keeps secrets under keys/. Velocity reads its forwarding secret from a single file;
     // the Backends page reveals and replaces it, so the file browser never exposes it.
