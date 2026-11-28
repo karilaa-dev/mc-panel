@@ -9,6 +9,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Tomlyn;
 using Tomlyn.Model;
+using YamlDotNet.Core;
+using YamlDotNet.RepresentationModel;
 
 namespace McPanel.Api.Services;
 
@@ -95,16 +97,11 @@ public sealed class ModMetadataService(
             }
             var descriptor = FindEntry(archive, "paper-plugin.yml") ?? FindEntry(archive, "plugin.yml");
             if (descriptor is null) return Unrecognized(info, "No Paper or Bukkit plugin descriptor was found.");
-            var values = ParsePluginDescriptor(await ReadTextAsync(descriptor, cancellationToken));
-            var name = Value(values, "name");
-            var version = Value(values, "version");
-            var description = Value(values, "description");
-            var authors = Values(values, "authors", "author");
-            var declaration = new ModDeclarationDto(name, name, version, description, authors);
+            var declaration = ParsePluginDescriptor(await ReadTextAsync(descriptor, cancellationToken));
             return Parsed(info, descriptor.FullName, null, [declaration]);
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException or JsonException or YamlException or DecoderFallbackException)
         {
             return Invalid(info, CleanMessage(exception.Message));
         }
@@ -297,53 +294,25 @@ public sealed class ModMetadataService(
         ? []
         : value.Split([',', ';'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
 
-    private static IReadOnlyDictionary<string, IReadOnlyList<string>> ParsePluginDescriptor(string text)
+    private static ModDeclarationDto ParsePluginDescriptor(string text)
     {
-        var values = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        string? listKey = null;
-        foreach (var sourceLine in text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(text));
+        if (yaml.Documents.Count != 1 || yaml.Documents[0].RootNode is not YamlMappingNode fields)
+            throw new InvalidDataException("A Paper plugin descriptor must contain one YAML mapping.");
+
+        YamlNode? Field(string key) => fields.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value : null;
+        string? Scalar(string key) => (Field(key) as YamlScalarNode)?.Value;
+
+        var name = Scalar("name");
+        var authors = (Field("authors") ?? Field("author")) switch
         {
-            var line = sourceLine.TrimEnd();
-            var trimmed = line.TrimStart();
-            if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
-            if (line.Length != trimmed.Length)
-            {
-                if (listKey is not null && trimmed.StartsWith("- ", StringComparison.Ordinal))
-                    values[listKey].Add(Unquote(trimmed[2..].Trim()));
-                continue;
-            }
-            var separator = line.IndexOf(':');
-            if (separator <= 0) { listKey = null; continue; }
-            var key = line[..separator].Trim();
-            var raw = line[(separator + 1)..].Trim();
-            if (!values.TryGetValue(key, out var items)) values[key] = items = [];
-            items.Clear();
-            if (raw.Length == 0) { listKey = key; continue; }
-            listKey = null;
-            if (raw.StartsWith('[') && raw.EndsWith(']'))
-                items.AddRange(raw[1..^1].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(Unquote));
-            else items.Add(Unquote(raw));
-        }
-        return values.ToDictionary(x => x.Key, x => (IReadOnlyList<string>)x.Value, StringComparer.OrdinalIgnoreCase);
-    }
-
-    private static string? Value(IReadOnlyDictionary<string, IReadOnlyList<string>> values, string key) =>
-        values.TryGetValue(key, out var items) ? items.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) : null;
-
-    private static IReadOnlyList<string> Values(
-        IReadOnlyDictionary<string, IReadOnlyList<string>> values, params string[] keys)
-    {
-        foreach (var key in keys)
-            if (values.TryGetValue(key, out var items) && items.Count > 0)
-                return items.Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
-        return [];
-    }
-
-    private static string Unquote(string value)
-    {
-        value = value.Trim();
-        return value.Length >= 2 && ((value[0] == '"' && value[^1] == '"') || (value[0] == '\'' && value[^1] == '\''))
-            ? value[1..^1] : value;
+            YamlSequenceNode list => list.Children.OfType<YamlScalarNode>().Select(node => node.Value)
+                .OfType<string>().Where(value => !string.IsNullOrWhiteSpace(value)).ToArray(),
+            YamlScalarNode { Value: { Length: > 0 } author } => [author],
+            _ => Array.Empty<string>()
+        };
+        return new ModDeclarationDto(name, name, Scalar("version"), Scalar("description"), authors);
     }
 
     private static string? ReadJsonStringOrArray(JsonElement root, string name)

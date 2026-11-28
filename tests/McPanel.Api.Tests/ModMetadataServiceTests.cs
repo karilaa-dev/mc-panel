@@ -137,7 +137,7 @@ public sealed class ModMetadataServiceTests : IDisposable
             ("paper-plugin.yml", """
                 name: ExamplePlugin
                 version: "2.3.4"
-                description: A Paper fixture
+                description: "A Paper fixture #1" # package note
                 authors:
                   - Ada
                   - Grace
@@ -150,6 +150,7 @@ public sealed class ModMetadataServiceTests : IDisposable
         var plugin = Assert.Single(file.Mods);
         Assert.Equal("ExamplePlugin", plugin.Name);
         Assert.Equal("2.3.4", plugin.Version);
+        Assert.Equal("A Paper fixture #1", plugin.Description);
         Assert.Equal(["Ada", "Grace"], plugin.Authors);
     }
 

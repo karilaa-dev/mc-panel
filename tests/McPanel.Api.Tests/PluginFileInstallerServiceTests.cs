@@ -102,7 +102,7 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
         Assert.Equal("PLUGIN_FILE_EXISTS", differentName.Code);
 
         var duplicateId = await Assert.ThrowsAsync<PanelException>(() => fixture.Installer.InstallUploadAsync(fixture.ServerId,
-            FormFile("motd-2.jar", ("plugin.yml", "name: MOTD\nversion: 2.0\nmain: example.Motd\n")), CancellationToken.None));
+            FormFile("motd-2.jar", ("plugin.yml", "name: MOTD # bundled build\nversion: 2.0\nmain: example.Motd\n")), CancellationToken.None));
         Assert.Equal("PLUGIN_ALREADY_INSTALLED", duplicateId.Code);
         Assert.False(File.Exists(Path.Combine(fixture.Root, "plugins", "motd-2.jar")));
     }
