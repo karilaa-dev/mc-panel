@@ -15,8 +15,9 @@ public sealed class InstancePermissionService(
         var kind = await KindAsync(serverId, cancellationToken);
         if (kind is null) return;
         var root = paths.Instance(serverId);
-        NormalizeTree(root, kind == ServerKind.Gate, ownerOnly: OwnerOnlyFiles(kind.Value, root));
-        if (kind == ServerKind.Velocity) ProtectVelocitySecret(root);
+        var velocity = kind == ServerKind.Velocity ? VelocityProxyService.SecretScope(root) : null;
+        NormalizeTree(root, kind == ServerKind.Gate, velocity: velocity);
+        if (velocity is not null) ProtectVelocitySecret(velocity);
     }
 
     public Task NormalizeMutationAsync(
@@ -45,31 +46,37 @@ public sealed class InstancePermissionService(
         var kind = await KindAsync(serverId, cancellationToken);
         if (kind is null) return;
         var privateInstance = kind == ServerKind.Gate;
-        var ownerOnly = OwnerOnlyFiles(kind.Value, root);
+        var velocity = kind == ServerKind.Velocity ? VelocityProxyService.SecretScope(root) : null;
+        if (velocity is not null && (!velocity.ConfigTrusted || mutations.Contains(velocity.ConfigPath, StringComparerFrom(comparison))))
+        {
+            // velocity.toml decides which files hold the secret. When it changes, or cannot be trusted, the whole
+            // instance is re-normalized against what it now says, so entering an untrusted state removes group access
+            // from every file and repairing it restores group access everywhere except the secret files.
+            NormalizeTree(root, privateInstance, tolerateMissing: true, velocity: velocity);
+            ProtectVelocitySecret(velocity);
+            return;
+        }
         foreach (var mutation in mutations)
         {
             cancellationToken.ThrowIfCancellationRequested();
             NormalizeAncestors(root, mutation, privateInstance);
-            NormalizeEntry(mutation, privateInstance, ownerOnly: ownerOnly?.Contains(mutation) == true);
+            NormalizeEntry(mutation, velocity is null ? Level(privateInstance) : Level(velocity, mutation, privateInstance));
         }
-        if (kind == ServerKind.Velocity) ProtectVelocitySecret(root);
+        if (velocity is not null) ProtectVelocitySecret(velocity);
     }
 
     // Velocity runs as the panel user, so its forwarding secret never needs group access. Files that hold it are
     // never widened to group access, even briefly, and are then forced back to 0600.
-    private static HashSet<string>? OwnerOnlyFiles(ServerKind kind, string root) =>
-        kind == ServerKind.Velocity ? new HashSet<string>(VelocityProxyService.ProtectedSecretPaths(root), StringComparer.Ordinal) : null;
-
-    private static void ProtectVelocitySecret(string root)
+    private static void ProtectVelocitySecret(VelocitySecretScope velocity)
     {
         if (OperatingSystem.IsWindows()) return;
         var resolver = new SafePathResolver();
-        foreach (var secret in VelocityProxyService.ProtectedSecretPaths(root))
+        foreach (var secret in velocity.SecretPaths)
         {
             try
             {
                 // Same confinement as Files: never follow a link at the secret or any of its parent directories.
-                var path = resolver.Resolve(root, Path.GetRelativePath(Path.GetFullPath(root), secret));
+                var path = resolver.Resolve(velocity.Root, Path.GetRelativePath(velocity.Root, secret));
                 if (File.Exists(path) && (File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
                     File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
@@ -85,7 +92,7 @@ public sealed class InstancePermissionService(
     }
 
 #pragma warning disable CA1416 // Guarded by the public non-Windows entry points and import call site.
-    internal static void NormalizeTree(string root, bool privateInstance, bool tolerateMissing = false, IReadOnlySet<string>? ownerOnly = null)
+    internal static void NormalizeTree(string root, bool privateInstance, bool tolerateMissing = false, VelocitySecretScope? velocity = null)
     {
         if (!Directory.Exists(root)) return;
         var enumeration = new EnumerationOptions
@@ -103,8 +110,9 @@ public sealed class InstancePermissionService(
         }
         catch (Exception exception) when (tolerateMissing && exception is FileNotFoundException or DirectoryNotFoundException)
         { return; }
-        foreach (var file in files) NormalizeEntry(file, privateInstance, tolerateMissing, ownerOnly?.Contains(Path.GetFullPath(file)) == true);
-        foreach (var directory in directories) NormalizeEntry(directory, privateInstance, tolerateMissing);
+        foreach (var file in files)
+            NormalizeEntry(file, velocity is null ? Level(privateInstance) : Level(velocity, file, privateInstance), tolerateMissing);
+        foreach (var directory in directories) NormalizeEntry(directory, Level(privateInstance), tolerateMissing);
     }
 
     private static void NormalizeAncestors(string root, string path, bool privateInstance)
@@ -115,14 +123,15 @@ public sealed class InstancePermissionService(
             var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
             if (normalized != root && !normalized.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal))
                 return;
-            NormalizeEntry(directory, privateInstance, tolerateMissing: true);
+            NormalizeEntry(directory, Level(privateInstance), tolerateMissing: true);
             if (normalized == root) return;
             directory = Path.GetDirectoryName(directory);
         }
     }
 
-    private static void NormalizeEntry(string path, bool privateInstance, bool tolerateMissing = true, bool ownerOnly = false)
+    private static void NormalizeEntry(string path, FileAccessLevel access, bool tolerateMissing = true)
     {
+        var privateInstance = access != FileAccessLevel.Shared;
         try
         {
             var attributes = File.GetAttributes(path);
@@ -139,13 +148,13 @@ public sealed class InstancePermissionService(
             var current = File.GetUnixFileMode(path);
             var executable = (current & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute)) != 0;
             var fileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            if (ownerOnly)
+            if (access == FileAccessLevel.Secret)
             {
                 File.SetUnixFileMode(path, fileMode);
                 return;
             }
             if (executable) fileMode |= UnixFileMode.UserExecute;
-            if (!privateInstance)
+            if (access == FileAccessLevel.Shared)
             {
                 fileMode |= UnixFileMode.GroupRead | UnixFileMode.GroupWrite;
                 if (executable) fileMode |= UnixFileMode.GroupExecute;
@@ -156,7 +165,27 @@ public sealed class InstancePermissionService(
         { }
     }
 
+    private static FileAccessLevel Level(bool privateInstance) => privateInstance ? FileAccessLevel.Private : FileAccessLevel.Shared;
+
+    // Secret files are exactly 0600. Without a trustworthy velocity.toml any file might be the configured secret,
+    // so every regular file loses group access until velocity.toml is repaired.
+    private static FileAccessLevel Level(VelocitySecretScope velocity, string file, bool privateInstance) =>
+        velocity.IsSecretFile(file) ? FileAccessLevel.Secret
+        : !velocity.ConfigTrusted ? FileAccessLevel.Private
+        : Level(privateInstance);
+
     private static StringComparer StringComparerFrom(StringComparison comparison) =>
         comparison == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 #pragma warning restore CA1416
+}
+
+/// <summary>How much access a normalized instance entry gets.</summary>
+internal enum FileAccessLevel
+{
+    /// <summary>Owner and the mcpanel group, keeping executable bits.</summary>
+    Shared,
+    /// <summary>Owner only, keeping the owner executable bit (Gate instances, untrusted Velocity files).</summary>
+    Private,
+    /// <summary>Exactly owner read/write (Velocity forwarding secrets).</summary>
+    Secret,
 }

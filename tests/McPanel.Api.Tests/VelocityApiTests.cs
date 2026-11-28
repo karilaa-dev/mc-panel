@@ -5,6 +5,7 @@ using McPanel.Api.Contracts;
 using McPanel.Api.Data;
 using McPanel.Api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace McPanel.Api.Tests;
@@ -172,10 +173,27 @@ public sealed partial class ApiValidationRegressionTests
         var config = await ConvertToVelocityAsync();
         var instance = _paths!.Instance(_serverId);
         var valid = await File.ReadAllTextAsync(config);
-        var broken = valid.Replace("forwarding-secret-file = \"forwarding.secret\"", "forwarding-secret-file = \"secrets/proxy.secret\"\n[broken", StringComparison.Ordinal);
+        // The escaped name would be misread by a line scan, so nothing short of a full parse can be trusted.
+        var named = valid.Replace("forwarding-secret-file = \"forwarding.secret\"", "forwarding-secret-file = \"secr\\u0065ts/proxy.secret\"", StringComparison.Ordinal);
+        var broken = named + "\n[broken";
         Directory.CreateDirectory(Path.Combine(instance, "secrets"));
-        await File.WriteAllTextAsync(Path.Combine(instance, "secrets", "proxy.secret"), "custom-secret");
+        Directory.CreateDirectory(Path.Combine(instance, "plugins"));
+        var customSecret = Path.Combine(instance, "secrets", "proxy.secret");
+        var plugin = Path.Combine(instance, "plugins", "plugin.jar");
+        await File.WriteAllTextAsync(customSecret, "custom-secret");
+        await File.WriteAllTextAsync(plugin, "jar");
         await File.WriteAllTextAsync(config, broken);
+        var permissions = _factory!.Services.GetRequiredService<InstancePermissionService>();
+        var groupReadable = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.GroupWrite;
+        var ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(customSecret, ownerOnly);
+            // A backup restore normalizes the whole instance; it must not widen the unknown custom secret.
+            await permissions.NormalizeInstanceAsync(_serverId);
+            Assert.Equal(ownerOnly, File.GetUnixFileMode(customSecret));
+            Assert.Equal(ownerOnly, File.GetUnixFileMode(plugin));
+        }
 
         using (var page = await _client!.GetAsync($"/api/v1/servers/{_serverId}/velocity"))
             await AssertProblemAsync(page, HttpStatusCode.Conflict, "VELOCITY_CONFIG_UNSUPPORTED");
@@ -183,25 +201,38 @@ public sealed partial class ApiValidationRegressionTests
         using (var summary = JsonDocument.Parse(await _client.GetStringAsync($"/api/v1/servers/{_serverId}")))
             Assert.Equal(500, summary.RootElement.GetProperty("maxPlayers").GetInt32());
 
-        var listing = await _client.GetStringAsync($"/api/v1/servers/{_serverId}/files?path=");
-        Assert.DoesNotContain(VelocityToml.DefaultSecretFile, listing);
-        Assert.DoesNotContain("proxy.secret", await _client.GetStringAsync($"/api/v1/servers/{_serverId}/files?path=secrets"));
-        foreach (var secret in new[] { VelocityToml.DefaultSecretFile, "secrets/proxy.secret" })
-            using (var read = await _client.GetAsync($"/api/v1/servers/{_serverId}/files/content?path={secret}"))
-                Assert.Equal(HttpStatusCode.NotFound, read.StatusCode);
-        // Moving or deleting the directory that holds the configured secret would expose it under another name.
+        // Only velocity.toml stays reachable from Files until it parses again.
+        using (var listing = JsonDocument.Parse(await _client.GetStringAsync($"/api/v1/servers/{_serverId}/files?path=")))
+            Assert.Equal([VelocityToml.FileName], listing.RootElement.EnumerateArray().Select(x => x.GetProperty("name").GetString()));
+        using (var nested = await _client.GetAsync($"/api/v1/servers/{_serverId}/files?path=secrets"))
+            await AssertProblemAsync(nested, HttpStatusCode.Conflict, "VELOCITY_CONFIG_REPAIR_REQUIRED");
+        foreach (var path in new[] { VelocityToml.DefaultSecretFile, "secrets/proxy.secret", "plugins/plugin.jar" })
+            using (var read = await _client.GetAsync($"/api/v1/servers/{_serverId}/files/content?path={path}"))
+                await AssertProblemAsync(read, HttpStatusCode.Conflict, "VELOCITY_CONFIG_REPAIR_REQUIRED");
         using (var move = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/files/move", "{\"source\":\"secrets\",\"destination\":\"exposed\"}"))
-            Assert.Equal(HttpStatusCode.NotFound, move.StatusCode);
+            await AssertProblemAsync(move, HttpStatusCode.Conflict, "VELOCITY_CONFIG_REPAIR_REQUIRED");
         using (var delete = await SendJsonAsync(HttpMethod.Delete, $"/api/v1/servers/{_serverId}/files?path=secrets", "{}"))
-            Assert.Equal(HttpStatusCode.NotFound, delete.StatusCode);
+            await AssertProblemAsync(delete, HttpStatusCode.Conflict, "VELOCITY_CONFIG_REPAIR_REQUIRED");
+        Assert.Equal("custom-secret", await File.ReadAllTextAsync(customSecret));
 
         var snapshot = await _client.GetFromJsonAsync<FileContentDto>($"/api/v1/servers/{_serverId}/files/content?path={VelocityToml.FileName}");
         Assert.Equal(broken, snapshot!.Content);
         using (var repaired = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/files/content?path={VelocityToml.FileName}",
-                   JsonSerializer.Serialize(new SaveFileRequest(valid, snapshot.Revision), JsonSerializerOptions.Web)))
+                   JsonSerializer.Serialize(new SaveFileRequest(named, snapshot.Revision), JsonSerializerOptions.Web)))
             Assert.Equal(HttpStatusCode.NoContent, repaired.StatusCode);
         if (!OperatingSystem.IsWindows())
-            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(instance, VelocityToml.DefaultSecretFile)));
+        {
+            // Repairing re-normalizes against the parsed name: secrets stay 0600 and other files get group access back.
+            Assert.Equal(ownerOnly, File.GetUnixFileMode(Path.Combine(instance, VelocityToml.DefaultSecretFile)));
+            Assert.Equal(ownerOnly, File.GetUnixFileMode(customSecret));
+            Assert.Equal(groupReadable, File.GetUnixFileMode(plugin));
+        }
+        var repairedListing = await _client.GetStringAsync($"/api/v1/servers/{_serverId}/files?path=");
+        Assert.Contains("plugins", repairedListing);
+        Assert.DoesNotContain(VelocityToml.DefaultSecretFile, repairedListing);
+        Assert.DoesNotContain("proxy.secret", await _client.GetStringAsync($"/api/v1/servers/{_serverId}/files?path=secrets"));
+        using (var read = await _client.GetAsync($"/api/v1/servers/{_serverId}/files/content?path=secrets/proxy.secret"))
+            Assert.Equal(HttpStatusCode.NotFound, read.StatusCode);
 
         var page2 = await _client.GetFromJsonAsync<VelocityConfigurationDto>($"/api/v1/servers/{_serverId}/velocity");
         Assert.True(page2!.HasForwardingSecret);
@@ -250,5 +281,79 @@ public sealed partial class ApiValidationRegressionTests
                 await AssertProblemAsync(reveal, HttpStatusCode.Conflict, "VELOCITY_CONFIG_UNSUPPORTED");
         }
         finally { Directory.Delete(outside, true); }
+    }
+
+    private VelocityProxyService VelocityServiceWith(SaveChangesInterceptor interceptor) =>
+        ActivatorUtilities.CreateInstance<VelocityProxyService>(_factory!.Services, (IDbContextFactory<StateDbContext>)new InterceptedStateFactory(
+            new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={_paths!.StateDatabase};Pooling=False").AddInterceptors(interceptor).Options));
+
+    private async Task<int> StoredPortAsync()
+    {
+        await using var db = await _factory!.Services.GetRequiredService<IDbContextFactory<StateDbContext>>().CreateDbContextAsync();
+        return await db.Servers.AsNoTracking().Where(x => x.Id == _serverId).Select(x => x.Port).SingleAsync();
+    }
+
+    [Fact]
+    public async Task Velocity_save_restores_the_previous_file_and_secret_when_the_database_commit_fails()
+    {
+        var config = await ConvertToVelocityAsync();
+        var instance = _paths!.Instance(_serverId);
+        var secret = Path.Combine(instance, VelocityToml.DefaultSecretFile);
+        File.Delete(secret);
+        var customMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(config, customMode);
+        var before = await File.ReadAllBytesAsync(config);
+        var port = await StoredPortAsync();
+        var service = VelocityServiceWith(new FailingSave());
+        var loaded = await service.GetAsync(_serverId, default);
+
+        var request = new UpdateVelocityConfigurationRequest(loaded.Revision, 32_177, [new("lobby", "127.0.0.1:32200")], ["lobby"], [], "MODERN", true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.UpdateAsync(_serverId, request, default));
+
+        Assert.Equal(before, await File.ReadAllBytesAsync(config));
+        if (!OperatingSystem.IsWindows()) Assert.Equal(customMode, File.GetUnixFileMode(config));
+        Assert.False(File.Exists(secret));
+        Assert.Equal(port, await StoredPortAsync());
+        Assert.DoesNotContain(Directory.EnumerateFiles(instance), x => Path.GetFileName(x).StartsWith(".velocity.toml.", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Velocity_save_completes_the_file_and_database_pair_once_the_file_is_activated()
+    {
+        var config = await ConvertToVelocityAsync();
+        using var cancellation = new CancellationTokenSource();
+        var service = VelocityServiceWith(new CancellingSave(cancellation));
+        var loaded = await service.GetAsync(_serverId, default);
+
+        var request = new UpdateVelocityConfigurationRequest(loaded.Revision, 32_178, [], [], [], "NONE", true);
+        var saved = await service.UpdateAsync(_serverId, request, cancellation.Token);
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.Equal(32_178, saved.Port);
+        Assert.Equal(32_178, VelocityToml.BindPort(await File.ReadAllTextAsync(config)));
+        Assert.Equal(32_178, await StoredPortAsync());
+    }
+
+    private sealed class InterceptedStateFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
+    {
+        public StateDbContext CreateDbContext() => new(options);
+    }
+
+    private sealed class FailingSave : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("Simulated database failure.");
+    }
+
+    // Cancels the request at the database commit, after velocity.toml was already replaced.
+    private sealed class CancellingSave(CancellationTokenSource cancellation) : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            cancellation.Cancel();
+            return ValueTask.FromResult(result);
+        }
     }
 }

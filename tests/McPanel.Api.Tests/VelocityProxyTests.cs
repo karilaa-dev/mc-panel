@@ -198,21 +198,52 @@ public sealed class VelocityProxyTests : IDisposable
     }
 
     [Fact]
-    public void Protected_secret_paths_survive_invalid_configuration()
+    public void Secret_scope_fails_closed_when_velocity_toml_cannot_be_trusted()
     {
         Directory.CreateDirectory(_root);
-        Assert.Equal([Path.Combine(_root, VelocityToml.DefaultSecretFile)], VelocityProxyService.ProtectedSecretPaths(_root));
+        var config = Path.Combine(_root, VelocityToml.FileName);
+        var defaultSecret = Path.Combine(_root, VelocityToml.DefaultSecretFile);
+        var custom = Path.Combine(_root, "secrets", "proxy.secret");
 
-        File.WriteAllText(Path.Combine(_root, VelocityToml.FileName), "forwarding-secret-file = 'keys/proxy.secret'\n[broken");
-        Assert.Equal([Path.Combine(_root, VelocityToml.DefaultSecretFile), Path.Combine(_root, "keys", "proxy.secret")],
-            VelocityProxyService.ProtectedSecretPaths(_root));
+        // Missing, malformed (even with an escaped name a line scan would misread), non-UTF-8 and oversized files
+        // leave the configured secret unknown, so only velocity.toml and the instance root stay reachable.
+        foreach (var write in new Action[]
+                 {
+                     () => { },
+                     () => File.WriteAllText(config, "forwarding-secret-file = \"secr\\u0065ts/proxy.secret\"\n[broken"),
+                     () => File.WriteAllBytes(config, [0x66, 0x3d, 0xff, 0xfe]),
+                     () => File.WriteAllText(config, "forwarding-secret-file = \"secrets/proxy.secret\"\n" + new string('#', 1024 * 1024 + 1)),
+                 })
+        {
+            if (File.Exists(config)) File.Delete(config);
+            write();
+            var scope = VelocityProxyService.SecretScope(_root);
+            Assert.False(scope.ConfigTrusted);
+            Assert.Equal([defaultSecret], scope.SecretPaths);
+            Assert.False(scope.IsProtected(_root));
+            Assert.False(scope.IsProtected(config));
+            Assert.True(scope.IsProtected(custom));
+            Assert.True(scope.IsProtected(Path.Combine(_root, "plugins")));
+            Assert.True(scope.ContainsProtected(_root));
+        }
         Assert.Null(VelocityProxyService.ShowMaxPlayers(_root));
 
+        // A valid file is decoded by the TOML parser, so escapes name the real file.
+        File.WriteAllText(config, "forwarding-secret-file = \"secr\\u0065ts/proxy.secret\"\n");
+        var trusted = VelocityProxyService.SecretScope(_root);
+        Assert.True(trusted.ConfigTrusted);
+        Assert.Equal([defaultSecret, custom], trusted.SecretPaths);
+        Assert.True(trusted.IsProtected(custom));
+        Assert.True(trusted.ContainsProtected(Path.Combine(_root, "secrets")));
+        Assert.False(trusted.ContainsProtected(Path.Combine(_root, "plugins")));
+        Assert.False(trusted.IsProtected(Path.Combine(_root, "plugins")));
+
         // velocity.toml itself and outside paths are never hidden; Velocity's default secret always is.
-        File.WriteAllText(Path.Combine(_root, VelocityToml.FileName), "forwarding-secret-file = \"velocity.toml\"\n");
-        Assert.Equal([Path.Combine(_root, VelocityToml.DefaultSecretFile)], VelocityProxyService.ProtectedSecretPaths(_root));
-        File.WriteAllText(Path.Combine(_root, VelocityToml.FileName), "forwarding-secret-file = \"../outside.secret\"\nshow-max-players = 42\n");
-        Assert.Equal([Path.Combine(_root, VelocityToml.DefaultSecretFile)], VelocityProxyService.ProtectedSecretPaths(_root));
+        File.WriteAllText(config, "forwarding-secret-file = \"velocity.toml\"\n");
+        Assert.Equal([defaultSecret], VelocityProxyService.SecretScope(_root).SecretPaths);
+        File.WriteAllText(config, "forwarding-secret-file = \"../outside.secret\"\nshow-max-players = 42\n");
+        Assert.Equal([defaultSecret], VelocityProxyService.SecretScope(_root).SecretPaths);
+        Assert.True(VelocityProxyService.SecretScope(_root).ConfigTrusted);
         Assert.Equal(42, VelocityProxyService.ShowMaxPlayers(_root));
     }
 

@@ -413,26 +413,85 @@ public sealed partial class VelocityProxyService(
 
         var text = Decode(original);
         var updated = VelocityToml.ApplyManaged(text, routing, mode, request.OnlineMode, request.Port);
-        var changed = !string.Equals(text, updated, StringComparison.Ordinal);
+        var configChanged = !string.Equals(text, updated, StringComparison.Ordinal);
         var portChanged = server.Port != request.Port;
         var root = paths.Instance(serverId);
-        if (mode is "MODERN" or "BUNGEEGUARD")
+        // Resolved before anything is written, so an unsafe forwarding-secret-file rejects the whole save.
+        var secret = mode is "MODERN" or "BUNGEEGUARD" && ResolveSecret(root, updated) is { } resolved && !HasSecret(resolved) ? resolved : null;
+        await CommitAsync(db, serverId, configChanged ? updated : null, secret, () =>
         {
-            // Resolved before anything is written, so an unsafe forwarding-secret-file rejects the whole save.
-            var secret = ResolveSecret(root, updated);
-            if (!HasSecret(secret))
+            server.Port = request.Port;
+            server.RestartRequired |= server.State == ServerState.Running && (configChanged || secret is not null || portChanged);
+            server.UpdatedAt = DateTimeOffset.UtcNow;
+        }, cancellationToken);
+        var savedBytes = configChanged ? Encoding.UTF8.GetBytes(updated) : original;
+        return await ToDtoAsync(db, server, savedBytes, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Writes velocity.toml (and a missing forwarding secret) together with the matching database update.
+    /// Cancellation is honoured until the new file is activated; after that the permission normalization and
+    /// database commit always run to completion. If either fails, the previous velocity.toml inode, with its
+    /// original bytes and mode, is put back and a newly written secret is removed.
+    /// </summary>
+    private async Task CommitAsync(StateDbContext db, Guid serverId, string? config, string? secret, Action applyEntity, CancellationToken cancellationToken)
+    {
+        var root = paths.Instance(serverId);
+        var file = ConfigPath(serverId);
+        var nonce = Guid.NewGuid().ToString("N");
+        var temporary = Path.Combine(root, $".velocity.toml.{nonce}.tmp");
+        var rollback = Path.Combine(root, $".velocity.toml.{nonce}.rollback");
+        // Normalization may run over the whole instance, including the rollback copy, so its mode is restored explicitly.
+        UnixFileMode? priorMode = config is not null && !OperatingSystem.IsWindows() ? File.GetUnixFileMode(file) : null;
+        byte[]? priorSecret = null;
+        var secretWritten = false;
+        var activated = false;
+        var committed = false;
+        try
+        {
+            if (config is not null) await File.WriteAllTextAsync(temporary, config, new UTF8Encoding(false), cancellationToken);
+            if (secret is not null)
             {
+                // HasSecret was false, so an existing file here is empty; keep its bytes to put it back.
+                priorSecret = File.Exists(secret) ? await File.ReadAllBytesAsync(secret, cancellationToken) : null;
+                secretWritten = true;
                 await WriteSecretAsync(root, secret, cancellationToken);
-                changed = true;
             }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (config is not null)
+            {
+                File.Replace(temporary, file, rollback);
+                activated = true;
+            }
+
+            // The new files are live. Finish the matching permission and database updates even if the request is cancelled.
+            var changed = new List<string>();
+            if (config is not null) changed.Add(file);
+            if (secret is not null) changed.Add(secret);
+            if (changed.Count > 0) await permissions.NormalizeMutationsAsync(serverId, changed, CancellationToken.None);
+            applyEntity();
+            await db.SaveChangesAsync(CancellationToken.None);
+            committed = true;
         }
-        if (changed) await AtomicWriteAsync(serverId, updated, cancellationToken);
-        server.Port = request.Port;
-        server.RestartRequired |= server.State == ServerState.Running && (changed || portChanged);
-        server.UpdatedAt = DateTimeOffset.UtcNow;
-        await db.SaveChangesAsync(cancellationToken);
-        var savedBytes = changed ? Encoding.UTF8.GetBytes(updated) : original;
-        return await ToDtoAsync(db, server, savedBytes, cancellationToken);
+        finally
+        {
+            if (!committed)
+            {
+                if (activated)
+                {
+                    if (!File.Exists(rollback)) throw new IOException("The prior velocity.toml rollback file is missing.");
+                    File.Replace(rollback, file, null);
+                    if (priorMode is { } mode && !OperatingSystem.IsWindows()) File.SetUnixFileMode(file, mode);
+                }
+                if (secretWritten)
+                {
+                    if (priorSecret is null) { if (File.Exists(secret!)) File.Delete(secret!); }
+                    else await File.WriteAllBytesAsync(secret!, priorSecret, CancellationToken.None);
+                }
+            }
+            if (File.Exists(temporary)) File.Delete(temporary);
+            if (File.Exists(rollback)) File.Delete(rollback);
+        }
     }
 
     public async Task<VelocitySecretDto> RevealSecretAsync(Guid serverId, CancellationToken cancellationToken)
@@ -463,23 +522,23 @@ public sealed partial class VelocityProxyService(
     }
 
     /// <summary>
-    /// Every file that may hold this proxy's forwarding secret: the default forwarding.secret plus the in-instance
-    /// file named by forwarding-secret-file. Files hides these and permissions keep them owner-only.
-    /// This never throws: when velocity.toml is missing, oversized, linked or not valid TOML, the configured
-    /// name is recovered with a lenient line scan, so Files stays usable for repairing the file.
+    /// Which files may hold this proxy's forwarding secret. With a readable, valid velocity.toml these are the
+    /// default forwarding.secret plus the in-instance file named by forwarding-secret-file. When velocity.toml is
+    /// missing, oversized, linked, not UTF-8 or not valid TOML, the configured name cannot be trusted, so the
+    /// scope fails closed: every path except velocity.toml is protected. This never throws, so Files can still
+    /// open, replace or upload velocity.toml to repair it.
     /// </summary>
-    public static IReadOnlyList<string> ProtectedSecretPaths(string instanceRoot)
+    public static VelocitySecretScope SecretScope(string instanceRoot)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(instanceRoot));
-        var protectedPaths = new List<string> { Path.Combine(root, VelocityToml.DefaultSecretFile) };
-        if (TryReadConfigText(root) is not { } text) return protectedPaths;
-        IEnumerable<string> configured;
-        try { configured = VelocityToml.RootString(text, "forwarding-secret-file") is { } value ? [value] : []; }
-        catch (PanelException) { configured = SecretFileAssignmentRegex().Matches(text).Select(x => x.Groups["value"].Value); }
-        foreach (var value in configured)
-            if (InstanceSecretCandidate(root, value) is { } candidate && !protectedPaths.Contains(candidate, StringComparer.Ordinal))
-                protectedPaths.Add(candidate);
-        return protectedPaths;
+        var secrets = new List<string> { Path.Combine(root, VelocityToml.DefaultSecretFile) };
+        if (TryReadConfigText(root) is not { } text) return new VelocitySecretScope(root, false, secrets);
+        string? configured;
+        try { configured = VelocityToml.RootString(text, "forwarding-secret-file"); }
+        catch (PanelException) { return new VelocitySecretScope(root, false, secrets); }
+        if (configured is not null && InstanceSecretCandidate(root, configured) is { } candidate && !secrets.Contains(candidate, StringComparer.Ordinal))
+            secrets.Add(candidate);
+        return new VelocitySecretScope(root, true, secrets);
     }
 
     /// <summary>The proxy's show-max-players, or null when velocity.toml is unreadable, invalid or out of range.</summary>
@@ -693,19 +752,6 @@ public sealed partial class VelocityProxyService(
         return await File.ReadAllBytesAsync(file, cancellationToken);
     }
 
-    private async Task AtomicWriteAsync(Guid serverId, string text, CancellationToken cancellationToken)
-    {
-        var file = ConfigPath(serverId);
-        var temporary = Path.Combine(paths.Instance(serverId), $".velocity.toml.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            await File.WriteAllTextAsync(temporary, text, new UTF8Encoding(false), cancellationToken);
-            File.Move(temporary, file, true);
-        }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
-        await permissions.NormalizeMutationAsync(serverId, file, cancellationToken);
-    }
-
     private static string Decode(byte[] bytes)
     {
         try { return new UTF8Encoding(false, true).GetString(bytes).TrimStart('﻿'); }
@@ -725,6 +771,37 @@ public sealed partial class VelocityProxyService(
 
     [GeneratedRegex("^[A-Za-z0-9_.-]{1,64}$")]
     private static partial Regex ServerNameRegex();
-    [GeneratedRegex(@"^\s*(?:forwarding-secret-file|""forwarding-secret-file""|'forwarding-secret-file')\s*=\s*(?:""(?<value>[^""\r\n]*)""|'(?<value>[^'\r\n]*)')", RegexOptions.Multiline)]
-    private static partial Regex SecretFileAssignmentRegex();
+}
+
+/// <summary>
+/// The forwarding-secret files of one Velocity instance, as seen by Files and permission normalization.
+/// <paramref name="ConfigTrusted"/> is false when velocity.toml could not be fully read and parsed; the
+/// configured secret file is then unknown, so only velocity.toml is reachable from Files and every other
+/// regular file is kept without group access.
+/// </summary>
+public sealed record VelocitySecretScope(string Root, bool ConfigTrusted, IReadOnlyList<string> SecretPaths)
+{
+    private static StringComparison Comparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    public string ConfigPath => Path.Combine(Root, VelocityToml.FileName);
+
+    /// <summary>Whether Files must refuse <paramref name="path"/>.</summary>
+    public bool IsProtected(string path)
+    {
+        var candidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (ConfigTrusted) return SecretPaths.Any(secret => candidate.Equals(secret, Comparison));
+        return !candidate.Equals(Root, Comparison) && !candidate.Equals(ConfigPath, Comparison);
+    }
+
+    /// <summary>Whether moving or deleting <paramref name="path"/> would move or delete a protected file with it.</summary>
+    public bool ContainsProtected(string path)
+    {
+        var candidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (!ConfigTrusted && candidate.Equals(Root, Comparison)) return true;
+        var prefix = candidate + Path.DirectorySeparatorChar;
+        return SecretPaths.Any(secret => secret.StartsWith(prefix, Comparison));
+    }
+
+    /// <summary>Whether a regular file must be exactly owner read/write.</summary>
+    public bool IsSecretFile(string path) => SecretPaths.Contains(Path.GetFullPath(path), StringComparer.FromComparison(Comparison));
 }

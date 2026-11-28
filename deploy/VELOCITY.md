@@ -45,7 +45,8 @@ default), and the maximum shown is `show-max-players`.
 
 - `[servers]`: each backend's name and address. Adding a panel server fills
   in `127.0.0.1:<its port>` and a name derived from the server name.
-- `try`: the connection order. The first entry is the default.
+- `try`: the connection order. The first entry is the default. Velocity reserves
+  this name, so choose a different name for each backend.
 - `[forced-hosts]`: hostnames that send players straight to a backend.
 - `player-info-forwarding-mode`, `online-mode` and the listener port.
 
@@ -61,8 +62,10 @@ comments. Inside the managed parts, comments are kept only in these places:
   `player-info-forwarding-mode`) is replaced whole, which drops a comment at
   the end of that line.
 
-Saves use a revision of the file, so an edit made in **Files** in the
-meantime causes a conflict instead of being overwritten. Before anything is
+The editor keeps your draft if a refresh fails. If another operator saves
+changes, your draft stays visible and saving is disabled. **Reload saved
+configuration** discards the draft and opens the latest routes. Each save
+also checks the file revision to catch edits made between refreshes. Before anything is
 written, the panel parses the original and the edited file with a full TOML
 parser. The managed values must read back as requested, and every other
 value, including `[[array-of-tables]]` entries and multi-line strings that
@@ -83,13 +86,25 @@ absolute path, a path outside the directory, a path through a symbolic link,
 a directory, or `velocity.toml` itself makes **Backends** refuse to reveal or
 write the secret. Point it back inside the directory from **Files**.
 
-If `velocity.toml` is not valid TOML, **Backends** shows an error and **Files**
-still opens and saves the file so it can be repaired. The secret stays hidden:
-the default `forwarding.secret` always, and the configured file when its name
-can still be read from the broken file. If you rename `forwarding-secret-file`,
-the previous secret file is no longer hidden; delete it from **Files** when it
-is no longer used. Player limits shown in the panel fall back to 500 while the
+If `velocity.toml` is missing, larger than 1 MiB, a symbolic link, unreadable,
+not UTF-8 or not valid TOML, the panel cannot tell which file holds the
+secret. **Backends** shows an error, and **Files** shows only `velocity.toml`:
+you can open, save, upload or delete it to repair it (a linked `velocity.toml`
+must be replaced outside the panel), and every other path
+returns `VELOCITY_CONFIG_REPAIR_REQUIRED`. Until then, permission
+normalization after file edits, backup restores and panel updates removes
+group access from every file in the proxy directory. Once `velocity.toml`
+parses again, saving it re-applies normal permissions across the directory,
+and the secret files stay 0600. If you rename `forwarding-secret-file`, the
+previous secret file is no longer hidden; delete it from **Files** when it is
+no longer used. Player limits shown in the panel fall back to 500 while the
 file is invalid.
+
+A **Backends** save writes `velocity.toml`, any new secret and the panel's
+port and **Restart required** state together. If the permission update or the
+database commit fails, the previous `velocity.toml`, with its contents and
+mode, is restored and a newly created secret is removed. Once the new file is
+in place, a cancelled request still finishes the save.
 
 MC Panel does not change backend servers. For Modern forwarding, configure
 each Paper backend by hand:
