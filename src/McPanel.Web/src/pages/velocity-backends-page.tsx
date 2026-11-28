@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react"
+import { useState, type FormEvent, type ReactNode } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useParams } from "react-router-dom"
 import { Badge, Banner, Button, Input, Select, Tabs } from "@cloudflare/kumo"
@@ -8,7 +8,7 @@ import { serverKindLabel } from "@/lib/server-kind"
 import { toast } from "@/lib/toast"
 import type { ServerSummaryDto, UpdateVelocityConfigurationRequest, VelocityConfigurationDto, VelocityForwardingMode } from "@/lib/contracts"
 import { SwitchField } from "@/components/controls"
-import { EmptyState, ErrorBanner, SectionSkeleton } from "@/components/feedback"
+import { EmptyState, ErrorBanner, QueryFeedback, SectionSkeleton } from "@/components/feedback"
 import { ConfirmDialog } from "@/components/modal"
 import { Page } from "@/components/page"
 import { Section } from "@/components/section"
@@ -36,14 +36,16 @@ export function VelocityBackendsPage() {
   const velocity = useQuery({ queryKey: ["velocity", serverId], queryFn: () => api.velocity(serverId), refetchInterval: 10_000 })
   const servers = useQuery({ queryKey: ["servers"], queryFn: api.servers })
   if (velocity.isLoading || servers.isLoading) return <Page title="Backends" size="narrow"><SectionSkeleton rows={4} /><SectionSkeleton rows={3} /></Page>
-  if (velocity.isError) return <Page title="Backends" size="narrow"><ErrorBanner title="velocity.toml could not be read" description={velocity.error.message} onRetry={() => void velocity.refetch()} /></Page>
+  if (velocity.isError && !velocity.data) return <Page title="Backends" size="narrow"><ErrorBanner title="velocity.toml could not be read" description={velocity.error.message} onRetry={() => void velocity.refetch()} /></Page>
   if (!velocity.data) return <Page title="Backends" size="narrow"><EmptyState icon={<SignRightIcon />} title="Velocity is unavailable" description="This proxy could not be loaded." /></Page>
   // Only Minecraft servers can be backends; proxies never route to each other here.
   const candidates = (servers.data ?? []).filter((server) => server.kind !== "Gate" && server.kind !== "Velocity")
-  return <VelocityBackendsEditor key={velocity.data.revision} config={velocity.data} servers={candidates} />
+  return <VelocityBackendsEditor key={velocity.data.revision} config={velocity.data} servers={candidates}>
+    <QueryFeedback query={velocity} title="Could not refresh the proxy configuration" />
+  </VelocityBackendsEditor>
 }
 
-function VelocityBackendsEditor({ config, servers }: { config: VelocityConfigurationDto; servers: ServerSummaryDto[] }) {
+function VelocityBackendsEditor({ config, servers, children }: { config: VelocityConfigurationDto; servers: ServerSummaryDto[]; children: ReactNode }) {
   const queryClient = useQueryClient()
   const [draft, setDraft] = useState<Draft>({
     port: config.port,
@@ -156,6 +158,7 @@ function VelocityBackendsEditor({ config, servers }: { config: VelocityConfigura
       description="The servers players reach through Velocity, the order it tries them, and how it forwards player identity."
       actions={<Button variant="primary" loading={save.isPending} disabled={!canSave} onClick={() => save.mutate()}>Save configuration</Button>}
     >
+      {children}
       {config.restartRequired && <Banner variant="alert" icon={<AlertTriangleFilledIcon />} title="Restart required" description="The running proxy still uses its previous configuration. Restart it from the overview to apply saved changes." />}
 
       <Section

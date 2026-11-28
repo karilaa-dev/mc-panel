@@ -19,8 +19,8 @@ const config: VelocityConfigurationDto = {
   warnings: ["Add at least one backend so players have a server to join."],
 }
 
-function renderPage() {
-  return render(<MemoryRouter initialEntries={["/servers/proxy-1/velocity"]}><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+function renderPage(client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
+  return render(<MemoryRouter initialEntries={["/servers/proxy-1/velocity"]}><QueryClientProvider client={client}>
     <Routes><Route path="/servers/:serverId/velocity" element={<VelocityBackendsPage />} /></Routes>
   </QueryClientProvider></MemoryRouter>)
 }
@@ -58,6 +58,24 @@ describe("VelocityBackendsPage", () => {
       servers: [{ name: "survival-world", address: "127.0.0.1:25566" }], try: ["survival-world"],
       forcedHosts: [{ hostname: "play.example.com", servers: ["survival-world"] }],
     }))
+  })
+
+  it("keeps unsaved edits through a failed refresh and retry", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const user = userEvent.setup()
+    renderPage(client)
+    const port = await screen.findByRole("spinbutton", { name: "Listener port" })
+    await user.clear(port)
+    await user.type(port, "25570")
+
+    mockedApi.velocity.mockRejectedValueOnce(new Error("Connection lost"))
+    await client.invalidateQueries({ queryKey: ["velocity", config.serverId] })
+    await screen.findByRole("alert")
+    expect(screen.getByRole("spinbutton", { name: "Listener port" })).toHaveValue(25570)
+    await user.click(screen.getByRole("button", { name: "Retry" }))
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument())
+    expect(port).toHaveValue(25570)
+    expect(port).toBeInTheDocument()
   })
 
   it("renames and removes backends everywhere they are referenced", async () => {
