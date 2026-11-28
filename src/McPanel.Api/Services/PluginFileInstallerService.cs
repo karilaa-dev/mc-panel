@@ -129,9 +129,8 @@ public sealed class PluginFileInstallerService(
             if (activated) { try { File.Delete(target); } catch { } }
             throw;
         }
-        await console.AppendAsync(serverId, "system",
-            $"Installed plugin {displayName}{(plugin.Mods[0].Version is { } version ? $" ({version})" : "")} from {origin} as plugins/{fileName}.",
-            CancellationToken.None);
+        await console.LogInstallAsync(serverId,
+            $"Installed plugin {displayName}{(plugin.Mods[0].Version is { } version ? $" ({version})" : "")} from {origin} as plugins/{fileName}.");
         return new PluginInstallResultDto(fileName, false, server.RestartRequired, plugin);
     }
 

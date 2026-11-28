@@ -43,6 +43,13 @@ public sealed partial class ConsoleService(
         return dto;
     }
 
+    // The install has committed before this informational event is written.
+    internal async Task LogInstallAsync(Guid serverId, string message)
+    {
+        try { await AppendAsync(serverId, "system", message, CancellationToken.None); }
+        catch (Exception error) { logger.LogWarning(error, "Could not log a completed install for {ServerId}", serverId); }
+    }
+
     public async Task<IReadOnlyList<ConsoleEventDto>> ReadAsync(Guid serverId, long after, int limit, CancellationToken cancellationToken)
     {
         limit = Math.Clamp(limit, 1, 2_000);

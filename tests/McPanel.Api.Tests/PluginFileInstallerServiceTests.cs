@@ -45,6 +45,19 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Completed_install_returns_success_when_console_logging_is_unavailable()
+    {
+        var fixture = await CreateAsync(ServerKind.Velocity, ServerState.Running, running: true);
+        await using var db = await fixture.ConsoleDb.CreateDbContextAsync();
+        await db.Database.ExecuteSqlRawAsync("CREATE TRIGGER unavailable BEFORE INSERT ON Lines BEGIN SELECT RAISE(FAIL, 'fixture'); END");
+        var result = await fixture.Installer.InstallUploadAsync(fixture.ServerId,
+            FormFile("plugin.jar", ("velocity-plugin.json", VelocityDescriptor)), CancellationToken.None);
+        Assert.False(result.AlreadyInstalled);
+        Assert.True(result.RestartRequired);
+        Assert.Equal("plugin.jar", Assert.Single(await fixture.Metadata.ListPluginsAsync(fixture.ServerId, default)).FileName);
+    }
+
+    [Fact]
     public async Task Upload_accepts_version_optional_and_multi_platform_jars_and_normalizes_the_extension()
     {
         var velocity = await CreateAsync(ServerKind.Velocity);
@@ -80,8 +93,8 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
         await Assert.ThrowsAsync<PanelException>(() => paper.Installer.InstallUploadAsync(paper.ServerId, notZip, CancellationToken.None));
         await Assert.ThrowsAsync<PanelException>(() => paper.Installer.InstallUploadAsync(
             paper.ServerId, FormFile("plugin.zip", ("plugin.yml", PaperDescriptor)), CancellationToken.None));
-        Assert.False(Directory.Exists(Path.Combine(paper.Root, "plugins")) &&
-                     Directory.EnumerateFileSystemEntries(Path.Combine(paper.Root, "plugins")).Any());
+        var plugins = Path.Combine(paper.Root, "plugins");
+        if (Directory.Exists(plugins)) Assert.Empty(Directory.EnumerateFileSystemEntries(plugins));
 
         var vanilla = await CreateAsync(ServerKind.Vanilla);
         await Assert.ThrowsAsync<PanelException>(() => vanilla.Installer.InstallUploadAsync(
@@ -237,7 +250,7 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
         var metadata = new ModMetadataService(paths, state_, Options.Create(options));
         var installer = new PluginFileInstallerService(paths, new SafePathResolver(), Options.Create(options), state_,
             new AsyncKeyedLock(), new FixedProcessStatus(running), metadata, console);
-        return new Fixture(installer, metadata, state_, serverId, root);
+        return new Fixture(installer, metadata, state_, consoleFactory, serverId, root);
     }
 
     private static FormFile FormFile(string name, params (string Path, string Content)[] entries)
@@ -265,7 +278,7 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
     }
 
     private sealed record Fixture(
-        PluginFileInstallerService Installer, ModMetadataService Metadata, IDbContextFactory<StateDbContext> State,
+        PluginFileInstallerService Installer, ModMetadataService Metadata, IDbContextFactory<StateDbContext> State, IDbContextFactory<ConsoleDbContext> ConsoleDb,
         Guid ServerId, string Root);
 
     private sealed class Factory<T>(DbContextOptions<T> options, Func<DbContextOptions<T>, T> create) : IDbContextFactory<T>

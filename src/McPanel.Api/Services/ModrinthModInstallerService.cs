@@ -263,9 +263,8 @@ public sealed class ModrinthModInstallerService(
                   (alreadyInstalledDependencyCount == 0
                       ? ""
                       : $" ({alreadyInstalledDependencyCount} already installed)");
-            await console.AppendAsync(serverId, "system",
-                $"Installed {version.Name} ({version.Number}) from Modrinth as a {artifact}{dependencyMessage}.",
-                cancellationToken);
+            await console.LogInstallAsync(serverId,
+                $"Installed {version.Name} ({version.Number}) from Modrinth as a {artifact}{dependencyMessage}.");
             var completedLabel = dependencies.Count == 0
                 ? $"{char.ToUpperInvariant(artifact[0]) + artifact[1..]} installed"
                 : $"{char.ToUpperInvariant(artifact[0]) + artifact[1..]} and selected dependencies installed";
