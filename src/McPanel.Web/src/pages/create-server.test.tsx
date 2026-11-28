@@ -115,7 +115,10 @@ describe("CreateServerPage", () => {
     // Fill reports Java 21 for 3.5.1, which the Java 21 runtime satisfies.
     expect(await screen.findByRole("combobox", { name: "Java runtime" })).toHaveTextContent("Java 21")
     expect(screen.getByText("RAM: 1.0 GiB")).toBeInTheDocument()
-    await user.click(screen.getByRole("button", { name: /continue/i }))
+    const advance = screen.getByRole("button", { name: /continue/i })
+    await user.click(advance)
+    expect(advance).not.toBeInTheDocument()
+    expect(mockedApi.createServer).not.toHaveBeenCalled()
     expect(screen.queryByRole("checkbox", { name: /Minecraft EULA/i })).not.toBeInTheDocument()
     expect(screen.getByLabelText("Listener port")).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: "Create proxy" }))

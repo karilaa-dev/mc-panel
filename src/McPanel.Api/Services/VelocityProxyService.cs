@@ -431,7 +431,8 @@ public sealed partial class VelocityProxyService(
         server.RestartRequired |= server.State == ServerState.Running && (changed || portChanged);
         server.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(cancellationToken);
-        return await ToDtoAsync(db, server, new UTF8Encoding(false).GetBytes(updated), cancellationToken);
+        var savedBytes = changed ? Encoding.UTF8.GetBytes(updated) : original;
+        return await ToDtoAsync(db, server, savedBytes, cancellationToken);
     }
 
     public async Task<VelocitySecretDto> RevealSecretAsync(Guid serverId, CancellationToken cancellationToken)

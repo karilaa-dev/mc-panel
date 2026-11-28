@@ -84,6 +84,25 @@ public sealed partial class ApiValidationRegressionTests
     }
 
     [Fact]
+    public async Task Velocity_no_op_save_returns_the_revision_of_the_BOM_encoded_file()
+    {
+        var path = await ConvertToVelocityAsync();
+        var endpoint = $"/api/v1/servers/{_serverId}/velocity";
+        var client = _client!;
+        var initial = (await client.GetFromJsonAsync<VelocityConfigurationDto>(endpoint))!;
+        var request = new UpdateVelocityConfigurationRequest(initial.Revision, initial.Port, [], [], [], "NONE", true);
+        using var first = await SendJsonAsync(HttpMethod.Put, endpoint, JsonSerializer.Serialize(request, JsonSerializerOptions.Web));
+        first.EnsureSuccessStatusCode();
+
+        await File.WriteAllTextAsync(path, await File.ReadAllTextAsync(path), new System.Text.UTF8Encoding(true));
+        var withBom = (await client.GetFromJsonAsync<VelocityConfigurationDto>(endpoint))!;
+        using var saved = await SendJsonAsync(HttpMethod.Put, endpoint,
+            JsonSerializer.Serialize(request with { ExpectedRevision = withBom.Revision }, JsonSerializerOptions.Web));
+        saved.EnsureSuccessStatusCode();
+        Assert.Equal(withBom.Revision, (await saved.Content.ReadFromJsonAsync<VelocityConfigurationDto>())!.Revision);
+    }
+
+    [Fact]
     public async Task Velocity_secret_is_hidden_from_files_and_revealed_only_through_its_endpoint()
     {
         await ConvertToVelocityAsync();

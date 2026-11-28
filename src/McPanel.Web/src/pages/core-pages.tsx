@@ -383,7 +383,7 @@ export function CreateServerPage() {
 
   const footer = <>
     <Button disabled={!previous || isSubmitting || gateSubmitting} onClick={() => previous && setStep(previous)}>Back</Button>
-    {next ? <Button variant="primary" disabled={!canAdvance} onClick={() => setStep(next)}>Continue<ArrowRightIcon size={18} /></Button>
+    {next ? <Button key="continue" type="button" variant="primary" disabled={!canAdvance} onClick={() => setStep(next)}>Continue<ArrowRightIcon size={18} /></Button>
       : isGate ? <Button variant="primary" loading={gateSubmitting} disabled={!selectedGateVersion || gateVersions.isError} onClick={() => void submitGate()}>Create Gate server</Button>
         : <Button variant="primary" form="create-form" type="submit" loading={isSubmitting} disabled={!eula && !velocity}>{velocity ? "Create proxy" : "Create server"}</Button>}
   </>

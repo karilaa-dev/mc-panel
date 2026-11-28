@@ -310,7 +310,7 @@ function ForwardingSecret({ serverId, hasSecret }: { serverId: string; hasSecret
     <div className="flex flex-col gap-3 rounded-lg bg-kumo-elevated px-4 py-3.5 ring ring-kumo-hairline">
       <div className="flex flex-col gap-1">
         <p className="font-medium text-kumo-default">Forwarding secret</p>
-        <p className="text-sm text-kumo-subtle">Modern and BungeeGuard forwarding prove player identity with this secret. Copy it into each backend’s proxies.velocity.secret, and update every backend after replacing it.</p>
+        <p className="text-sm text-kumo-subtle">Modern and BungeeGuard forwarding use a shared secret. If you replace it here, update the secret on each backend.</p>
       </div>
       {present && <Input aria-label="Forwarding secret value" className="font-mono" type={secret ? "text" : "password"} readOnly value={secret ?? "Secret is hidden"} />}
       <div className="flex flex-wrap gap-2">
