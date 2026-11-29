@@ -426,7 +426,7 @@ public sealed class ModrinthModInstallerService(
 
     /// <summary>
     /// How the new version relates to the installed copies of its project. The browser uses the same
-    /// rule (installAction in modrinth-browser.tsx) so the button names what the job does: no copy is
+    /// rule (installAction in install-action.ts) so the button names what the job does: no copy is
     /// an install, only the same version a reinstall; otherwise the copies of other versions decide by
     /// release date. Newer than all of them is an update, older than all of them a downgrade. A tie, a
     /// mix of older and newer copies, or a missing date has no direction and is a plain replacement.
@@ -437,9 +437,10 @@ public sealed class ModrinthModInstallerService(
         var others = installed.Where(x => !x.VersionId.Equals(version.Id, StringComparison.Ordinal)).ToList();
         if (others.Count == 0) return ReplacementKind.Reinstall;
         if (others.Any(x => x.PublishedAt is null)) return ReplacementKind.Replace;
-        var dates = others.Select(x => x.PublishedAt!.Value).ToList();
-        if (version.PublishedAt > dates.Max()) return ReplacementKind.Update;
-        if (version.PublishedAt < dates.Min()) return ReplacementKind.Downgrade;
+        var chosen = version.PublishedAt.ToUnixTimeMilliseconds();
+        var dates = others.Select(x => x.PublishedAt!.Value.ToUnixTimeMilliseconds()).ToList();
+        if (chosen > dates.Max()) return ReplacementKind.Update;
+        if (chosen < dates.Min()) return ReplacementKind.Downgrade;
         return ReplacementKind.Replace;
     }
 

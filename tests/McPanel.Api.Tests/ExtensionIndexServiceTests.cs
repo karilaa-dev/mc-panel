@@ -552,6 +552,7 @@ public sealed class ExtensionIndexServiceTests : IDisposable
     [InlineData("v2", "2026-02-01", "v1@2026-01-01,v2@2026-02-01", "Update")]
     // No direction: a tie, copies on both sides, or a missing date.
     [InlineData("v2", "2026-02-01", "v1@2026-02-01", "Replace")]
+    [InlineData("v2", "2026-02-01T12:00:00.123456Z", "v1@2026-02-01T12:00:00.123Z", "Replace")]
     [InlineData("v2", "2026-02-01", "v1@2026-01-01,v3@2026-03-01", "Replace")]
     [InlineData("v2", "2026-02-01", "v1@", "Replace")]
     [InlineData("v2", "2026-02-01", "v1@2026-01-01,v0@", "Replace")]
