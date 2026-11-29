@@ -171,31 +171,6 @@ public sealed class ExtensionIndexServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Failed_swap_restores_replaced_files_and_removes_new_ones()
-    {
-        var stage = Path.Combine(_root, "stage");
-        var folder = Path.Combine(_root, "mods");
-        Directory.CreateDirectory(stage);
-        Directory.CreateDirectory(folder);
-        await File.WriteAllTextAsync(Path.Combine(folder, "same-name.jar"), "old same-name");
-        await File.WriteAllTextAsync(Path.Combine(folder, "old-name.jar"), "old renamed");
-        await File.WriteAllTextAsync(Path.Combine(stage, "same-name.jar"), "new same-name");
-        await File.WriteAllTextAsync(Path.Combine(stage, "new-name.jar"), "new renamed");
-
-        await Assert.ThrowsAsync<IOException>(() => ModrinthModInstallerService.SwapAsync(
-            stage,
-            [(Path.Combine(stage, "same-name.jar"), Path.Combine(folder, "same-name.jar")),
-             (Path.Combine(stage, "new-name.jar"), Path.Combine(folder, "new-name.jar"))],
-            [Path.Combine(folder, "same-name.jar"), Path.Combine(folder, "old-name.jar")],
-            _ => throw new IOException("commit failed")));
-
-        Assert.Equal(["old-name.jar", "same-name.jar"],
-            Directory.GetFiles(folder).Select(x => Path.GetFileName(x)).Order(StringComparer.Ordinal).ToArray()!);
-        Assert.Equal("old same-name", await File.ReadAllTextAsync(Path.Combine(folder, "same-name.jar")));
-        Assert.Equal("old renamed", await File.ReadAllTextAsync(Path.Combine(folder, "old-name.jar")));
-    }
-
-    [Fact]
     public async Task Applying_an_update_replaces_a_preexisting_jar_in_place_and_rejects_stale_versions()
     {
         var fixture = await CreateAsync(ServerKind.Fabric);

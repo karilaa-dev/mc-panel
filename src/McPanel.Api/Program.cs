@@ -253,6 +253,11 @@ static async Task InitializeAsync(IServiceProvider services)
             .RecoverInterruptedRestoresAsync(state, CancellationToken.None);
         var unrecoveredActivations = await scope.ServiceProvider.GetRequiredService<SoftwareActivationService>()
             .RecoverInterruptedAsync(state, CancellationToken.None);
+        await ExtensionReplacement.RecoverInterruptedAsync(
+            scope.ServiceProvider.GetRequiredService<PanelPaths>(), state,
+            scope.ServiceProvider.GetService<InstancePermissionService>(),
+            scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger<ModrinthModInstallerService>(),
+            CancellationToken.None);
         var staleJobs = await state.Jobs.Where(JobLifecycle.Active).ToListAsync();
         foreach (var job in staleJobs) { job.State = JobState.Interrupted; job.Progress = 100; job.Message = "Interrupted"; job.Error = "The panel restarted before this operation completed."; }
         var interruptedUpdates = await state.Servers.Where(x => x.State == ServerState.Updating).ToListAsync();

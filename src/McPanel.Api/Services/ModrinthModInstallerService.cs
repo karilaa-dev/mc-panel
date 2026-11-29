@@ -251,6 +251,9 @@ public sealed class ModrinthModInstallerService(
             if (installables.Values.Any(item => !ModrinthService.Compatible(server, item.Version, plugin)))
                 throw PanelProblems.Validation("The selected Modrinth version is not compatible with this server.");
 
+            // An earlier replacement that could not be undone owns these files until recovery finishes.
+            if (ExtensionReplacement.HasPending(paths.Staging, serverId))
+                throw PanelProblems.Conflict("RECOVERY_REQUIRED", "An interrupted mod or plugin replacement must be recovered first.");
             // Same destination rules as the local plugin installer: confined, link-free, never the Velocity secret.
             var root = paths.Instance(serverId);
             var velocity = server.Kind == ServerKind.Velocity ? VelocityProxyService.SecretScope(root) : null;
@@ -326,7 +329,8 @@ public sealed class ModrinthModInstallerService(
                         ? $"Activating verified {artifact}"
                         : $"Activating verified {artifact} and selected dependencies",
                 cancellationToken);
-            await ActivateAsync(serverId, db, server, stage, directory, activations.Select(x => (x.Source, x.Destination)).ToList(), replaced);
+            await ActivateAsync(serverId, jobId, db, server, root, folder, velocity, directory,
+                activations.Select(x => (x.Source, x.Destination, x.Item.File.Sha512)).ToList(), replaced, cancellationToken);
             await index.RecordInstallAsync(
                 serverId, folder, replaced.Select(Path.GetFileName).OfType<string>().ToList(),
                 activations.Select(x => (x.Destination, x.Item.Version, x.Item.File)).ToList(),
@@ -358,87 +362,96 @@ public sealed class ModrinthModInstallerService(
         finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
     }
 
-    private Task ActivateAsync(
-        Guid serverId, StateDbContext db, ServerEntity server, string stage, string directory,
-        IReadOnlyList<(string Source, string Destination)> activations, IReadOnlyList<string> replaced) =>
-        SwapAsync(stage, activations, replaced,
-            async moved =>
+    private async Task ActivateAsync(
+        Guid serverId, Guid jobId, StateDbContext db, ServerEntity server, string root, string folder,
+        VelocitySecretScope? velocity, string directory,
+        IReadOnlyList<(string Source, string Destination, string Sha512)> activations, IReadOnlyList<string> replaced,
+        CancellationToken cancellationToken)
+    {
+        var journal = await ExtensionReplacement.BeginAsync(
+            ExtensionReplacement.PathFor(paths.Staging, serverId, jobId), serverId, root, folder, velocity,
+            activations.Select(x => (x.Destination, x.Sha512)).ToList(), replaced, cancellationToken);
+        try
+        {
+            await SwapAsync(journal, activations.Select(x => (x.Source, x.Destination)).ToList(), replaced,
+                async moved =>
+                {
+                    server.RestartRequired |= server.State == ServerState.Running;
+                    server.UpdatedAt = DateTimeOffset.UtcNow;
+                    if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, [directory, .. moved], CancellationToken.None);
+                    await db.SaveChangesAsync(CancellationToken.None);
+                },
+                async restored =>
+                {
+                    if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, restored, CancellationToken.None);
+                });
+        }
+        catch (PanelException exception) when (exception.Code == "RECOVERY_REQUIRED")
+        {
+            // Block the server so nothing else changes the folder before an administrator repairs it.
+            try
             {
-                server.RestartRequired |= server.State == ServerState.Running;
-                server.UpdatedAt = DateTimeOffset.UtcNow;
-                if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, [directory, .. moved], CancellationToken.None);
-                await db.SaveChangesAsync(CancellationToken.None);
-            },
-            async restored =>
-            {
-                if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, restored, CancellationToken.None);
-            });
+                await using var blocking = await stateFactory.CreateDbContextAsync(CancellationToken.None);
+                var reason = exception.Detail ?? exception.Title;
+                await blocking.Servers.Where(x => x.Id == serverId).ExecuteUpdateAsync(x => x
+                    .SetProperty(p => p.RecoveryRequired, true)
+                    .SetProperty(p => p.RecoveryReason, reason)
+                    .SetProperty(p => p.State, ServerState.Error)
+                    .SetProperty(p => p.UpdatedAt, DateTimeOffset.UtcNow), CancellationToken.None);
+            }
+            catch { /* The preserved journal is recovered and reported at the next startup. */ }
+            throw;
+        }
+    }
 
     /// <summary>
-    /// Moves verified files in and replaced files out, then commits. Each replaced file is copied
-    /// aside first, so a failure before the commit returns leaves the folder exactly as it was:
-    /// new files are removed and replaced files come back with their original contents.
+    /// Moves verified files in and replaced files out, then commits and records the commit in the
+    /// journal. Any failure before the commit marker undoes the change from the journal: new files are
+    /// removed and replaced files come back with their original contents. When that cannot finish,
+    /// the journal and its saved copies stay and the failure says so.
     /// </summary>
     internal static async Task SwapAsync(
-        string stage,
+        ExtensionReplacement journal,
         IReadOnlyList<(string Source, string Destination)> activations,
         IReadOnlyList<string> replaced,
         Func<IReadOnlyList<string>, Task> commitAsync,
         Func<IReadOnlyList<string>, Task>? restoredAsync = null)
     {
-        var backupDirectory = Path.Combine(stage, "replaced");
-        Directory.CreateDirectory(backupDirectory);
-        var backups = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var path in replaced)
-        {
-            var backup = Path.Combine(backupDirectory, Path.GetFileName(path));
-            File.Copy(path, backup);
-            backups[path] = backup;
-        }
+        var replacedPaths = replaced.ToHashSet(StringComparer.Ordinal);
         var moved = new List<string>();
-        var overwritten = new HashSet<string>(StringComparer.Ordinal);
-        var deleted = new List<string>();
         try
         {
             foreach (var (source, destination) in activations)
             {
-                var overwrite = backups.ContainsKey(destination);
-                // A cross-volume move can fail after touching the existing destination.
-                if (overwrite) moved.Add(destination);
-                File.Move(source, destination, overwrite);
-                if (!overwrite) moved.Add(destination);
-                if (overwrite) overwritten.Add(destination);
+                moved.Add(destination);
+                File.Move(source, destination, replacedPaths.Contains(destination));
             }
-            foreach (var path in replaced.Where(x => !overwritten.Contains(x)))
-            {
+            foreach (var path in replaced.Where(x => !activations.Any(a => a.Destination.Equals(x, StringComparison.Ordinal))))
                 File.Delete(path);
-                deleted.Add(path);
-            }
             await commitAsync(moved);
+            // Without this marker, recovery undoes the replacement.
+            journal.MarkCommitted();
         }
-        catch
+        catch (Exception failure)
         {
-            var restored = new List<string>();
-            foreach (var path in moved)
+            IReadOnlyList<string> restored;
+            try { restored = await journal.RollbackAsync(CancellationToken.None); }
+            catch (Exception rollbackFailure)
             {
-                try
-                {
-                    if (backups.TryGetValue(path, out var backup)) { File.Copy(backup, path, true); restored.Add(path); }
-                    else File.Delete(path);
-                }
-                catch { }
-            }
-            foreach (var path in deleted)
-            {
-                try { if (!File.Exists(path)) { File.Copy(backups[path], path); restored.Add(path); } }
-                catch { }
+                throw new PanelException(500, "RECOVERY_REQUIRED",
+                    "The replacement failed and the original files could not be fully restored.",
+                    // The reason leads with the workflow's prefix so a successful recovery clears it.
+                    $"{ExtensionReplacement.RecoveryReason(rollbackFailure)} The replacement failed first: {failure.Message}");
             }
             if (restoredAsync is not null && restored.Count > 0)
             {
                 try { await restoredAsync(restored); }
                 catch { }
             }
+            journal.Discard();
             throw;
         }
+        // Committed: a journal left behind by a failed cleanup is finalized at startup.
+        try { journal.Discard(); } catch { }
     }
 }

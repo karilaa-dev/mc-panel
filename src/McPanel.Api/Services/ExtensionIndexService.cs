@@ -49,6 +49,7 @@ public sealed class ExtensionIndexService(
         var server = await ServerAsync(serverId, cancellationToken);
         var folder = Folder(server.Kind);
         if (folder is null) return [];
+        using var _ = await _indexLock.AcquireAsync(serverId, cancellationToken);
         var root = paths.Instance(serverId);
         var velocity = server.Kind == ServerKind.Velocity ? VelocityProxyService.SecretScope(root) : null;
         // While velocity.toml needs repair nothing in plugins/ may be read; keep the index as it was.
@@ -58,7 +59,6 @@ public sealed class ExtensionIndexService(
             .Where(file => SafeLength(file) is >= 0 and <= MaximumIndexedBytes)
             .ToList();
 
-        using var _ = await _indexLock.AcquireAsync(serverId, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var rows = await db.ExtensionFiles
             .Where(x => x.ServerId == serverId && x.Folder == folder)

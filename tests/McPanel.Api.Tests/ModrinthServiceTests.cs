@@ -166,10 +166,13 @@ public sealed class ModrinthServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Versions_report_installed_dependency_projects_by_jar_hash()
+    public async Task Versions_report_the_installed_project_and_its_dependencies_by_jar_hash()
     {
         var installedBytes = Encoding.UTF8.GetBytes("installed dependency artifact");
         var hash = Convert.ToHexString(SHA512.HashData(installedBytes)).ToLowerInvariant();
+        var oldParentBytes = Encoding.UTF8.GetBytes("previous parent");
+        var oldParentHash = Convert.ToHexString(SHA512.HashData(oldParentBytes)).ToLowerInvariant();
+        var oldParentVersion = VersionJson("previous-version", "parent-project", "previous.jar");
         var parentVersion = VersionJson(
             "parent-version", "parent-project", "parent.jar",
             """[{"project_id":"dependency-project","version_id":"required-version","dependency_type":"required"}]""");
@@ -181,7 +184,7 @@ public sealed class ModrinthServiceTests : IDisposable
             {
                 "/v2/project/parent-project/version" => $"[{parentVersion}]",
                 "/v2/projects" => """[{"id":"dependency-project","title":"Dependency"}]""",
-                "/v2/version_files" => $"{{\"{hash}\":{installedVersion}}}",
+                "/v2/version_files" => $"{{\"{hash}\":{installedVersion},\"{oldParentHash}\":{oldParentVersion}}}",
                 _ => throw new InvalidOperationException(
                     $"Unexpected Modrinth request: {request.RequestUri}")
             },
@@ -189,6 +192,7 @@ public sealed class ModrinthServiceTests : IDisposable
             {
                 var directory = Path.Combine(paths.Instance(id), "mods");
                 Directory.CreateDirectory(directory);
+                File.WriteAllBytes(Path.Combine(directory, "previous.jar"), oldParentBytes);
                 File.WriteAllBytes(
                     Path.Combine(directory, "renamed-installed-dependency.jar"),
                     installedBytes);
@@ -197,7 +201,11 @@ public sealed class ModrinthServiceTests : IDisposable
         var versions = await service.VersionsAsync(
             "parent-project", serverId, "mod", null, null, CancellationToken.None);
 
-        var installed = Assert.Single(Assert.Single(versions).Dependencies).InstalledVersions;
+        var offered = Assert.Single(versions);
+        var previous = Assert.Single(offered.InstalledVersions);
+        Assert.Equal("previous-version", previous.VersionId);
+        Assert.Equal("previous.jar", previous.FileName);
+        var installed = Assert.Single(offered.Dependencies).InstalledVersions;
         var version = Assert.Single(installed);
         Assert.Equal("installed-version", version.VersionId);
         Assert.Equal("1.0.0", version.VersionNumber);

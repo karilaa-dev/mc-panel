@@ -129,14 +129,14 @@ public sealed class ModrinthService(
             .Where(x => server is not null || x.Loaders.Count == 0 || x.Loaders.Any(y => SupportedPackLoaders.Contains(y)))
             .OrderByDescending(x => x.PublishedAt)
             .ToList();
-        var enriched = await EnrichRequiredDependenciesAsync(versions, cancellationToken);
+        var results = (await EnrichRequiredDependenciesAsync(versions, cancellationToken)).Select(ToDto).ToList();
         if (server is not null)
         {
             var installed = await InstalledArtifactsAsync(
                 server.Id, projectType == "plugin", cancellationToken);
-            enriched = AttachInstalledDependencies(enriched, installed);
+            return AttachInstalledVersions(results, installed);
         }
-        return enriched.Select(ToDto).ToList();
+        return results;
     }
 
     public async Task<ModrinthVersion> VersionAsync(string versionId, CancellationToken cancellationToken)
@@ -478,8 +478,8 @@ public sealed class ModrinthService(
         }).ToList();
     }
 
-    private static List<ModrinthVersion> AttachInstalledDependencies(
-        IReadOnlyList<ModrinthVersion> versions,
+    private static List<ModrinthVersionDto> AttachInstalledVersions(
+        IReadOnlyList<ModrinthVersionDto> versions,
         IReadOnlyList<InstalledModrinthArtifact> installed)
     {
         var byProject = installed
@@ -493,6 +493,7 @@ public sealed class ModrinthService(
                 StringComparer.Ordinal);
         return versions.Select(version => version with
         {
+            InstalledVersions = byProject.GetValueOrDefault(version.ProjectId) ?? [],
             Dependencies = version.Dependencies.Select(dependency => dependency with
             {
                 InstalledVersions = dependency.ProjectId is not null &&

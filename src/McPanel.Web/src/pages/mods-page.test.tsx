@@ -357,8 +357,13 @@ describe("ModsPage", () => {
   it("explains that a catalog install replaces the installed version of the project", async () => {
     const user = userEvent.setup()
     mockedApi.mods.mockResolvedValue([{
-      ...files[0],
-      modrinth: { status: "Identified", projectId: "project-1", versionId: "version-0", versionNumber: "1.0", checkedAt: null, update: null },
+      ...files[0], modrinth: { status: "Pending", checkedAt: null, update: null },
+    }])
+    mockedApi.modrinthVersions.mockResolvedValue([{
+      id: "version-1", projectId: "project-1", name: "New build", versionNumber: "2.0",
+      versionType: "release", publishedAt: new Date().toISOString(), gameVersions: ["1.21.8"],
+      loaders: ["fabric"], fileName: "example-2.jar", fileSize: 100, dependencies: [],
+      installedVersions: [{ versionId: "version-0", versionNumber: "1.0", fileName: "example.jar" }],
     }])
     renderPage()
 

@@ -687,6 +687,7 @@ export interface ModrinthVersionDto {
   loaders: string[]
   fileName: string
   fileSize: number
+  installedVersions?: ModrinthDependencyDto["installedVersions"]
   dependencies: ModrinthDependencyDto[]
 }
 

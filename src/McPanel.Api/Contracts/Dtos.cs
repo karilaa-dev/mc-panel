@@ -286,7 +286,10 @@ public sealed record ModrinthDependencyDto(
 public sealed record ModrinthVersionDto(
     string Id, string ProjectId, string Name, string VersionNumber, string VersionType,
     DateTimeOffset PublishedAt, IReadOnlyList<string> GameVersions, IReadOnlyList<string> Loaders,
-    string FileName, long FileSize, IReadOnlyList<ModrinthDependencyDto> Dependencies);
+    string FileName, long FileSize, IReadOnlyList<ModrinthDependencyDto> Dependencies)
+{
+    public IReadOnlyList<InstalledModrinthVersionDto> InstalledVersions { get; init; } = [];
+}
 
 public sealed record PrepareModrinthPackRequest(string VersionId);
 public sealed record ModpackOptionalFileDto(string Path, long Size);

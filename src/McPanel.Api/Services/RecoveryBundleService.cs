@@ -68,6 +68,7 @@ public sealed class RecoveryBundleService(PanelPaths paths, IDbContextFactory<St
             // Only panel-owned state belongs to this archive. Instances are exported separately.
             await using (var snapshot = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={Path.Combine(data, "state.db")};Pooling=False").Options))
             {
+                await snapshot.ExtensionFiles.ExecuteDeleteAsync(token);
                 await snapshot.Servers.ExecuteDeleteAsync(token);
                 await snapshot.Backups.ExecuteDeleteAsync(token);
                 await snapshot.Schedules.ExecuteDeleteAsync(token);

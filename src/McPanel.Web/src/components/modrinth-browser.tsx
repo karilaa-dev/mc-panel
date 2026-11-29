@@ -89,20 +89,15 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
     queryKey: ["modrinth-versions", kind, dialogProject?.id, serverId, gameVersion, loader],
     queryFn: () => api.modrinthVersions(dialogProject!.id, { serverId, projectType: kind, gameVersion: gameVersionFilter, loader }),
     enabled: Boolean(project),
+    staleTime: 0,
   })
   const versionId = versions.data?.some((version) => version.id === selectedVersionId)
     ? selectedVersionId
     : (versions.data?.[0]?.id ?? "")
   const chosenVersion = versions.data?.find((version) => version.id === versionId)
-  // Shares the inventory query, so the dialog knows which files already belong to this project.
-  const inventory = useQuery({
-    queryKey: [kind === "plugin" ? "plugins" : "mods", serverId],
-    queryFn: () => kind === "plugin" ? api.plugins(serverId) : api.mods(serverId),
-    enabled: Boolean(project),
-  })
-  const installedFiles = (inventory.data ?? []).filter((file) => dialogProject && file.modrinth?.projectId === dialogProject.id)
-  const projectInstalledSummary = installedFiles.map((file) => `${file.modrinth?.versionNumber ?? "unknown version"} (${file.fileName})`).join(", ")
-  const chosenInstalled = installedFiles.some((file) => file.modrinth?.versionId === versionId)
+  const installedFiles = chosenVersion?.installedVersions ?? []
+  const projectInstalledSummary = installedFiles.map((file) => `${file.versionNumber} (${file.fileName})`).join(", ")
+  const chosenInstalled = installedFiles.some((file) => file.versionId === versionId)
   const required = useMemo(
     () => chosenVersion?.dependencies.filter((dependency) => dependency.type === "required") ?? [],
     [chosenVersion],
@@ -249,7 +244,7 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
       description={dialogProject ? `by ${dialogProject.author} · Pick a compatible release, beta, or alpha version.` : undefined}
       footer={<>
         <ModalClose disabled={installing} />
-        <Button variant="primary" loading={installing} disabled={!versionId} onClick={() => install.mutate()}>{installedFiles.length > 0 && !chosenInstalled ? `Replace ${kind}` : `Install ${kind}`}</Button>
+        <Button variant="primary" loading={installing} disabled={!versionId || versions.isFetching || versions.isError} onClick={() => install.mutate()}>{installedFiles.length > 0 && !chosenInstalled ? `Replace ${kind}` : `Install ${kind}`}</Button>
       </>}
     >
       {versions.isSuccess && !versions.data.length
