@@ -615,6 +615,21 @@ export interface ExtensionIdentityDto {
   iconUrl?: string | null
 }
 
+/** One update to apply: the file, the version offered for it and the installed version that was shown. */
+export interface ApplyExtensionUpdateDto {
+  fileName: string
+  versionId: string
+  installedVersionId: string
+}
+
+/** One requested update's admission: its queued job, or why it was not queued. */
+export interface ExtensionUpdateAdmissionDto {
+  fileName: string
+  versionId: string
+  job: JobDto | null
+  error: { code: string; message: string } | null
+}
+
 /** One update shown to the administrator: the file and the version offered for it. */
 export interface ExtensionUpdateSeenDto {
   fileName: string

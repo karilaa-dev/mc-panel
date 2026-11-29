@@ -53,6 +53,117 @@ const rowHeights = page => page.$$eval('table.record-table tbody tr', rows => ro
 // Table layout can hand one row a sub-pixel remainder; content never adds more than that.
 const assertUniform = (heights, label) => assert.ok(Math.max(...heights) - Math.min(...heights) <= 1, `${label}: ${heights}`);
 
+/**
+ * Thirty updates: the confirmation keeps its title and actions in view while the list scrolls, the
+ * batch stays disabled when the page is left and opened again mid-request, the job reads stay
+ * bounded, and the files that were not updated stay listed on the page in a bounded list.
+ */
+async function checkLargeBatch(theme, width, height) {
+  const page = await browser.newPage({ viewport: { width, height } });
+  const errors = [];
+  const count = 30;
+  // Enough failures that the on-page list has to scroll.
+  const failing = new Set(Array.from({ length: 12 }, (_, index) => `mod-${String(index * 2 + 1).padStart(2, '0')}.jar`));
+  const updated = new Set();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let batches = 0;
+  let inventoryReads = 0;
+  let jobReads = 0;
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
+  await page.route('**/api/v1/**', async route => {
+    const req = route.request();
+    const p = new URL(req.url()).pathname.replace('/api/v1', '');
+    const name = index => `mod-${String(index).padStart(2, '0')}.jar`;
+    let body = [];
+    if (p === '/auth/status') body = { authenticated: true, setupRequired: false };
+    else if (p === '/auth/antiforgery') body = { token: 'test-token' };
+    else if (p === '/servers') body = [server];
+    else if (p === '/servers/one') body = server;
+    else if (p === '/servers/one/extension-updates') body = { folder: 'mods', available: count - updated.size, unseen: 0, pending: 0, checkedAt: '2026-11-29T08:00:00Z' };
+    else if (p === '/servers/one/mods') {
+      inventoryReads++;
+      body = Array.from({ length: count }, (_, index) => updated.has(name(index))
+        ? mod(name(index), `Mod ${index}`, '2.0.0', identified(`mod${index}-2`, '2.0.0', null))
+        : mod(name(index), `Mod ${index} with a fairly long display name`, '1.0.0', identified(`mod${index}-1`, '1.0.0', { versionId: `mod${index}-2`, versionNumber: '2.0.0', versionName: null, publishedAt: null, seen: true })));
+    }
+    else if (p === '/servers/one/mods/updates/batch') {
+      batches++;
+      const { updates } = req.postDataJSON();
+      await held;
+      body = { results: updates.map(({ fileName, versionId }) => failing.has(fileName)
+        ? { fileName, versionId, job: null, error: { code: 'UPDATE_CHANGED', message: 'The available update changed. Refresh the list and try again.' } }
+        : { fileName, versionId, job: { id: `job-${fileName}`, type: 'InstallMod', state: 'Queued', progress: 0, serverId: 'one' }, error: null }) };
+    }
+    else if (p.startsWith('/jobs/job-')) {
+      jobReads++;
+      const fileName = p.slice('/jobs/job-'.length);
+      updated.add(fileName);
+      body = { id: `job-${fileName}`, type: 'InstallMod', state: 'Completed', progress: 100, serverId: 'one' };
+    }
+    await route.fulfill({ json: body });
+  });
+  await page.goto(base + '/servers/one/mods');
+  const updateAll = page.getByRole('button', { name: /Update all$/ });
+  await page.getByRole('row').filter({ hasText: 'mod-29.jar' }).waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some(button => button.textContent === 'Update all' && !button.hasAttribute('aria-disabled')));
+  await updateAll.click();
+  const confirm = page.getByRole('alertdialog', { name: `Update ${count} mods?` });
+  await confirm.waitFor();
+  await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished)));
+  // The dialog fits the viewport; its title and both actions are fully visible without scrolling it.
+  const inView = async locator => {
+    const box = await locator.boundingBox();
+    return box && box.y >= 0 && box.y + box.height <= height + 0.5 && box.x >= 0 && box.x + box.width <= width + 0.5;
+  };
+  assert.ok(await inView(confirm), `Large confirmation fits ${width}x${height}`);
+  assert.ok(await inView(confirm.getByRole('heading', { name: `Update ${count} mods?` })), 'Title in view');
+  assert.ok(await inView(confirm.getByRole('button', { name: 'Update all' })), 'Confirm in view');
+  assert.ok(await inView(confirm.getByRole('button', { name: 'Cancel' })), 'Cancel in view');
+  assert.equal(await confirm.evaluate(dialog => dialog.scrollHeight <= dialog.clientHeight + 1), true, 'The dialog itself does not scroll');
+  const list = confirm.getByRole('list', { name: 'Updates to apply' });
+  assert.equal(await list.locator('li').count(), count);
+  assert.ok(await list.evaluate(node => node.scrollHeight > node.clientHeight), 'The list scrolls');
+  await list.focus();
+  await page.keyboard.press('End');
+  await page.waitForFunction(() => document.querySelector('[aria-label="Updates to apply"]').scrollTop > 0);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'No horizontal page scroll with the long confirmation');
+  await page.screenshot({ path: join(evidence, `mods-update-all-long-${theme}-${width}.png`) });
+  await confirm.getByRole('button', { name: 'Update all' }).click();
+  await confirm.waitFor({ state: 'detached' });
+
+  // Leave the page and come back inside the SPA while the request is still open.
+  const navigate = path => page.evaluate(path => { history.pushState({}, '', path); dispatchEvent(new PopStateEvent('popstate')); }, path);
+  await navigate('/servers/one/files');
+  await page.getByRole('row').filter({ hasText: 'mod-29.jar' }).waitFor({ state: 'detached' });
+  await navigate('/servers/one/mods');
+  await page.getByRole('row').filter({ hasText: 'mod-29.jar' }).waitFor();
+  assert.ok(await updateAll.isDisabled(), 'Update all stays disabled after returning');
+  assert.ok(await page.getByRole('button', { name: /^Update Mod 3 with/ }).isDisabled(), 'Row updates stay disabled after returning');
+  await updateAll.click({ force: true });
+  assert.equal(await page.getByRole('alertdialog').count(), 0, 'No second confirmation opens');
+  const readsBefore = inventoryReads;
+  release();
+
+  await page.getByText(`${count - failing.size} of ${count} mods updated`).waitFor({ timeout: 60_000 });
+  const problems = page.getByRole('list', { name: 'mods not updated' });
+  await problems.waitFor();
+  assert.deepEqual(await problems.locator('[data-update-problem]').evaluateAll(items => items.map(item => item.dataset.updateProblem)), [...failing]);
+  assert.equal(batches, 1, 'One request admits the whole snapshot');
+  assert.ok(jobReads <= (count - failing.size) + 3, `Job reads stay near one per job (${jobReads})`);
+  assert.ok(inventoryReads - readsBefore <= 6, `Inventory is not re-read per finished job (${inventoryReads - readsBefore})`);
+  const problemsBox = await problems.boundingBox();
+  assert.ok(problemsBox && problemsBox.height <= 192 + 1, `Problem list is bounded (${problemsBox?.height})`);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'No horizontal page scroll with the report');
+  await problems.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(evidence, `mods-update-all-report-${theme}-${width}.png`) });
+  await page.getByRole('button', { name: 'Dismiss' }).click();
+  await problems.waitFor({ state: 'detached' });
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 try {
   for (const [theme, width, height] of [['light', 1440, 900], ['dark', 1440, 900], ['dark', 390, 844]]) {
     const page = await browser.newPage({ viewport: { width, height } });
@@ -62,6 +173,7 @@ try {
     let applied = false;
     let lithiumApplied = false;
     const updateRequests = [];
+    const batchRequests = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
     await page.route('https://cdn.modrinth.com/**', route => route.fulfill({ contentType: 'image/svg+xml', body: rectSvg(160, 64, '#2f9e44') }));
@@ -83,6 +195,12 @@ try {
         updateRequests.push(request);
         if (request.fileName === 'lithium-0.14.jar') lithiumApplied = true; else applied = true;
         body = { id: 'job', type: 'InstallMod', state: 'Completed', progress: 100, serverId: 'one', message: 'Mod updated' };
+      }
+      else if (p === '/servers/one/mods/updates/batch') {
+        const request = req.postDataJSON();
+        batchRequests.push(request);
+        if (request.updates.some(update => update.fileName === 'lithium-0.14.jar')) lithiumApplied = true;
+        body = { results: request.updates.map(({ fileName, versionId }) => ({ fileName, versionId, job: { id: 'job', type: 'InstallMod', state: 'Queued', progress: 0, serverId: 'one' }, error: null })) };
       }
       else if (p === '/jobs/job') body = { id: 'job', type: 'InstallMod', state: 'Completed', progress: 100, serverId: 'one' };
       else if (p === '/servers/one/mods') body = [
@@ -154,13 +272,13 @@ try {
     confirm = page.getByRole('alertdialog', { name: 'Update 2 mods?' });
     await confirm.getByRole('button', { name: 'Cancel' }).click();
     await confirm.waitFor({ state: 'detached' });
-    assert.equal(updateRequests.length, 0, 'Cancel and Escape write nothing');
+    assert.equal(updateRequests.length + batchRequests.length, 0, 'Cancel and Escape write nothing');
     assert.deepEqual(await updateAll.boundingBox(), updateAllBox, 'Update all keeps its place');
 
     await update.focus();
     await page.keyboard.press('Enter');
     await page.getByText('Sodium updated to mc1.21.1-0.6.13-fabric').waitFor();
-    assert.ok(calls.includes('POST /servers/one/mods/updates'));
+    assert.deepEqual(updateRequests, [{ fileName: 'sodium-fabric-0.5.11+mc1.21.jar', versionId: 'sodium-0613', installedVersionId: 'sodium-0511' }], 'A single update names the installed version shown');
     await page.getByRole('row').filter({ hasText: '0.6.13+mc1.21.1' }).waitFor();
     assert.equal(await page.getByRole('complementary', { name: 'Selected mod details' }).count(), 0, 'Updating does not select the row');
     await page.screenshot({ path: join(evidence, `mods-updated-${theme}-${width}.png`), fullPage: true });
@@ -206,13 +324,14 @@ try {
     await confirm.getByRole('button', { name: 'Update all' }).click();
     await page.getByText('1 mod updated').waitFor();
     await confirm.waitFor({ state: 'detached' });
-    assert.deepEqual(updateRequests.slice(1), [{ fileName: 'lithium-0.14.jar', versionId: 'lithium-015' }], 'Update all sends exactly the displayed pair');
+    assert.deepEqual(batchRequests, [{ updates: [{ fileName: 'lithium-0.14.jar', versionId: 'lithium-015', installedVersionId: 'lithium-0143' }] }], 'Update all sends exactly the displayed pair in one request');
     await page.getByRole('row').filter({ hasText: 'lithium-0.15.jar' }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Update all', exact: true }).getAttribute('aria-disabled'), 'true', 'Nothing left to update');
     assertUniform(await rowHeights(page), 'Uniform rows after Update all');
     await page.screenshot({ path: join(evidence, `mods-updated-all-${theme}-${width}.png`), fullPage: true });
     assert.deepEqual(errors, []);
     await page.close();
+    await checkLargeBatch(theme, width, height);
   }
   console.log(`Extension update views passed. Screenshots: ${evidence}`);
 } finally {

@@ -14,6 +14,8 @@ import type {
   JavaRuntimeDto,
   JobDto,
   ExtensionUpdateSeenDto,
+  ApplyExtensionUpdateDto,
+  ExtensionUpdateAdmissionDto,
   ExtensionUpdatesDto,
   ModFileDto,
   PluginInstallResultDto,
@@ -395,10 +397,16 @@ export const api = {
     }),
   checkExtensionUpdates: (id: string) =>
     request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates/check`, { method: "POST" }),
-  applyExtensionUpdate: (id: string, kind: "mod" | "plugin", fileName: string, versionId: string) =>
+  applyExtensionUpdate: (id: string, kind: "mod" | "plugin", update: ApplyExtensionUpdateDto) =>
     request<JobDto>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/updates`, {
       method: "POST",
-      body: JSON.stringify({ fileName, versionId }),
+      body: JSON.stringify(update),
+    }),
+  /** Admits a confirmed snapshot in one request; each file gets its own job or error, in order. */
+  applyExtensionUpdates: (id: string, kind: "mod" | "plugin", updates: ApplyExtensionUpdateDto[]) =>
+    request<{ results: ExtensionUpdateAdmissionDto[] }>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/updates/batch`, {
+      method: "POST",
+      body: JSON.stringify({ updates }),
     }),
   modpackChanges: (id: string) =>
     request<ModpackChangesDto>(`${serverPath(id)}/modpack/changes`),

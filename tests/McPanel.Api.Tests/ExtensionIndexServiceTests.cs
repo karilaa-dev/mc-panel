@@ -212,6 +212,143 @@ public sealed class ExtensionIndexServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Update_all_admits_each_confirmed_file_once_and_rejects_a_changed_source()
+    {
+        var fixture = await CreateAsync(ServerKind.Fabric);
+        Directory.CreateDirectory(fixture.Folder);
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "sodium-0.5.jar"), OldBytes);
+        await fixture.Index.RefreshAsync(fixture.ServerId, force: false, CancellationToken.None);
+        var lifetime = new TestApplicationLifetime();
+        var (_, installer) = await InstallerAsync(fixture, lifetime: lifetime);
+        try
+        {
+            // A malformed snapshot is rejected whole; so is a server that is missing or uses plugins.
+            foreach (var invalid in new ApplyExtensionUpdatesRequest?[]
+                     {
+                         null, new([]), new([new("sodium-0.5.jar", "sodium-new")])
+                     })
+                Assert.Equal("VALIDATION_FAILED", (await Assert.ThrowsAsync<PanelException>(() =>
+                    installer.QueueUpdatesAsync(fixture.ServerId, false, invalid!, CancellationToken.None))).Code);
+            Assert.Equal("NOT_FOUND", (await Assert.ThrowsAsync<PanelException>(() => installer.QueueUpdatesAsync(
+                Guid.NewGuid(), false, new([new("sodium-0.5.jar", "sodium-new", "sodium-old")]), CancellationToken.None))).Code);
+            Assert.Equal("VALIDATION_FAILED", (await Assert.ThrowsAsync<PanelException>(() => installer.QueueUpdatesAsync(
+                fixture.ServerId, true, new([new("sodium-0.5.jar", "sodium-new", "sodium-old")]), CancellationToken.None))).Code);
+
+            // Large modpacks can submit their entire confirmation in one request.
+            var large = Enumerable.Range(0, 250)
+                .Select(i => new ApplyExtensionUpdateRequest($"{i}.jar", "new", "old")).ToArray();
+            var largeResult = await installer.QueueUpdatesAsync(fixture.ServerId, false, new(large), CancellationToken.None);
+            Assert.Equal(large.Length, largeResult.Results.Count);
+            Assert.All(largeResult.Results, result => Assert.Equal("NOT_FOUND", result.Error?.Code));
+
+            // The same file name now holds another version than the one confirmed: nothing is bound to its hash.
+            Assert.Equal("UPDATE_CHANGED", (await Assert.ThrowsAsync<PanelException>(() => installer.QueueUpdateAsync(
+                fixture.ServerId, false, new("sodium-0.5.jar", "sodium-new", "sodium-older"), CancellationToken.None))).Code);
+            var stale = Assert.Single((await installer.QueueUpdatesAsync(fixture.ServerId, false,
+                new([new("sodium-0.5.jar", "sodium-new", "sodium-older")]), CancellationToken.None)).Results);
+            Assert.Equal(("sodium-0.5.jar", "UPDATE_CHANGED"), (stale.FileName, stale.Error?.Code));
+            Assert.Null(stale.Job);
+            Assert.Equal(0, await JobCountAsync(fixture));
+
+            // Each file gets its own result in order; a repeat within one snapshot is never queued twice.
+            var results = (await installer.QueueUpdatesAsync(fixture.ServerId, false, new([
+                new("sodium-0.5.jar", "sodium-new", "sodium-old"),
+                new("sodium-0.5.jar", "sodium-new", "sodium-old"),
+                new("missing.jar", "other-new", "other-old"),
+            ]), CancellationToken.None)).Results;
+            Assert.Equal(["sodium-0.5.jar", "sodium-0.5.jar", "missing.jar"], results.Select(x => x.FileName));
+            Assert.Equal(JobState.Queued, results[0].Job?.State);
+            Assert.Null(results[0].Error);
+            Assert.Equal([null, "DUPLICATE_UPDATE", "NOT_FOUND"], results.Select(x => x.Error?.Code));
+            Assert.Equal(1, await JobCountAsync(fixture));
+
+            // The browser disconnects once the snapshot is accepted: the response is lost, the admission is not.
+            using var aborted = new CancellationTokenSource();
+            await aborted.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => installer.QueueUpdatesAsync(fixture.ServerId, false,
+                new([new("sodium-0.5.jar", "sodium-new", "sodium-old")]), aborted.Token));
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+            while (await JobCountAsync(fixture) < 2 && DateTimeOffset.UtcNow < deadline) await Task.Delay(25);
+            Assert.Equal(2, await JobCountAsync(fixture));
+
+            // Host shutdown stops admission; every file reports that it was not queued.
+            lifetime.StopApplication();
+            var stopped = (await installer.QueueUpdatesAsync(fixture.ServerId, false,
+                new([new("sodium-0.5.jar", "sodium-new", "sodium-old")]), CancellationToken.None)).Results;
+            Assert.Equal("PANEL_STOPPING", Assert.Single(stopped).Error?.Code);
+            Assert.Equal(2, await JobCountAsync(fixture));
+        }
+        finally
+        {
+            lifetime.StopApplication();
+        }
+    }
+
+    [Fact]
+    public async Task Update_all_runs_a_dependency_and_its_dependent_one_after_another()
+    {
+        // Sodium's new version requires lib-a at any version, and lib-a has its own update. Run side by
+        // side, sodium would keep lib-a 1 while the lib-a update replaced it, and fail.
+        var fixture = await DependencyFixtureAsync($"[{Dependency("lib-a")}]");
+        await using (var db = await fixture.State.CreateDbContextAsync())
+        {
+            var rows = await db.ExtensionFiles.Where(x => x.ServerId == fixture.ServerId).ToListAsync();
+            var libA = rows.Single(x => x.FileName == "lib-a.jar");
+            libA.LatestVersionId = "lib-a-2";
+            libA.CheckedFor = rows.Single(x => x.FileName == "sodium-0.5.jar").CheckedFor;
+            await db.SaveChangesAsync();
+        }
+        var serverLock = new AsyncKeyedLock();
+        var lifetime = new TestApplicationLifetime();
+        var (queue, installer) = await InstallerAsync(fixture, serverLock, lifetime);
+        await queue.StartAsync(CancellationToken.None);
+        try
+        {
+            IReadOnlyList<ExtensionUpdateAdmissionDto> results;
+            using (await serverLock.AcquireAsync(fixture.ServerId))
+            {
+                results = (await installer.QueueUpdatesAsync(fixture.ServerId, false, new([
+                    new("lib-a.jar", "lib-a-2", "lib-a-1"),
+                    new("sodium-0.5.jar", "sodium-new", "sodium-old"),
+                ]), CancellationToken.None)).Results;
+                Assert.All(results, x => Assert.NotNull(x.Job));
+                // The first update waits for the lock; the second is not handed to a worker until it ends.
+                await WaitForStateAsync(queue, results[0].Job!.Id, JobState.Running);
+                await Task.Delay(200);
+                Assert.Equal(JobState.Queued, (await queue.GetAsync(results[1].Job!.Id, CancellationToken.None))!.State);
+            }
+            foreach (var result in results)
+            {
+                var job = await WaitForJobAsync(queue, result.Job!.Id);
+                Assert.True(job.State == JobState.Completed, $"{result.FileName}: {job.Error}");
+            }
+            Assert.Equal(["lib-a-2.jar", "lib-b.jar", "sodium-0.6.jar"],
+                Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)!).Order(StringComparer.Ordinal));
+        }
+        finally
+        {
+            lifetime.StopApplication();
+            await queue.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private static async Task<int> JobCountAsync(Fixture fixture)
+    {
+        await using var db = await fixture.State.CreateDbContextAsync();
+        return await db.Jobs.CountAsync();
+    }
+
+    private static async Task WaitForStateAsync(OperationQueue queue, Guid jobId, JobState state)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        while ((await queue.GetAsync(jobId, CancellationToken.None))?.State != state)
+        {
+            if (DateTimeOffset.UtcNow > deadline) throw new TimeoutException($"Job {jobId} did not reach {state}.");
+            await Task.Delay(25);
+        }
+    }
+
+    [Fact]
     public async Task Installing_another_version_from_the_catalog_replaces_the_installed_one()
     {
         var fixture = await CreateAsync(ServerKind.Fabric);
@@ -946,7 +1083,7 @@ public sealed class ExtensionIndexServiceTests : IDisposable
     }
 
     private static async Task<(OperationQueue Queue, ModrinthModInstallerService Installer)> InstallerAsync(
-        Fixture fixture, AsyncKeyedLock? serverLock = null)
+        Fixture fixture, AsyncKeyedLock? serverLock = null, IHostApplicationLifetime? lifetime = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -954,7 +1091,7 @@ public sealed class ExtensionIndexServiceTests : IDisposable
         var provider = services.BuildServiceProvider();
         var queue = new OperationQueue(
             provider, fixture.State, provider.GetRequiredService<IHubContext<PanelHub>>(),
-            new SessionAudience(), new TestApplicationLifetime(), NullLogger<OperationQueue>.Instance);
+            new SessionAudience(), lifetime ?? new TestApplicationLifetime(), NullLogger<OperationQueue>.Instance);
         var console = new ConsoleService(
             fixture.Console, fixture.State, provider.GetRequiredService<IHubContext<PanelHub>>(),
             new SessionAudience(), Options.Create(fixture.Options), NullLogger<ConsoleService>.Instance);

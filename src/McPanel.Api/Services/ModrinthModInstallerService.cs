@@ -3,6 +3,8 @@ using McPanel.Api.Contracts;
 using McPanel.Api.Data;
 using McPanel.Api.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace McPanel.Api.Services;
 
@@ -17,8 +19,10 @@ public sealed class ModrinthModInstallerService(
     ConsoleService console,
     ModMetadataService metadata,
     InstancePermissionService? permissions = null,
-    ExtensionIndexService? extensionIndex = null)
+    ExtensionIndexService? extensionIndex = null,
+    ILogger<ModrinthModInstallerService>? logger = null)
 {
+    private readonly ILogger log = (ILogger?)logger ?? NullLogger.Instance;
     // Share the Modrinth service's index so installs and lookups see the same rows.
     private readonly ExtensionIndexService index = extensionIndex ?? modrinth.Index;
 
@@ -59,29 +63,167 @@ public sealed class ModrinthModInstallerService(
     public async Task<JobDto> QueueUpdateAsync(
         Guid serverId, bool plugin, ApplyExtensionUpdateRequest request, CancellationToken cancellationToken)
     {
+        var update = await PrepareUpdateAsync(serverId, plugin, request, cancellationToken);
+        return await operations.EnqueueAsync(update.Type, serverId, update.Action, cancellationToken, inputJson: update.InputJson);
+    }
+
+    private async Task<PreparedUpdate> PrepareUpdateAsync(
+        Guid serverId, bool plugin, ApplyExtensionUpdateRequest request, CancellationToken cancellationToken)
+    {
         if (request is null || string.IsNullOrWhiteSpace(request.FileName) || string.IsNullOrWhiteSpace(request.VersionId))
             throw PanelProblems.Validation("An installed file and the update version are required.");
-        string? compatibilityKey;
-        await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
-        {
-            var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
-                         ?? throw PanelProblems.NotFound("Server");
-            if (ExtensionIndexService.Folder(server.Kind) != (plugin ? "plugins" : "mods"))
-                throw PanelProblems.Validation($"This server does not use {(plugin ? "plugins" : "mods")}.");
-            compatibilityKey = ExtensionIndexService.CompatibilityKey(server);
-        }
+        var compatibilityKey = await UpdateCompatibilityKeyAsync(serverId, plugin, cancellationToken);
         var row = await index.FindAsync(serverId, plugin ? "plugins" : "mods", request.FileName, cancellationToken);
+        return PrepareUpdate(serverId, plugin, request, compatibilityKey, row);
+    }
+
+    private PreparedUpdate PrepareUpdate(Guid serverId, bool plugin, ApplyExtensionUpdateRequest request,
+        string? compatibilityKey, ExtensionFileEntity? row)
+    {
         if (row?.ProjectId is null || row.VersionId is null) throw PanelProblems.NotFound($"Modrinth {(plugin ? "plugin" : "mod")}");
-        // A result checked for the server's former loader or Minecraft version no longer applies.
-        if (row.LatestVersionId != request.VersionId || row.CheckedFor != compatibilityKey)
+        // A result checked for the server's former loader or Minecraft version no longer applies, and
+        // a file of the same name that now holds another version is not the one the update was shown for.
+        if (row.LatestVersionId != request.VersionId || row.CheckedFor != compatibilityKey ||
+            (request.InstalledVersionId is not null && row.VersionId != request.InstalledVersionId))
             throw UpdateChanged();
         var projectId = row.ProjectId;
         var versionId = row.LatestVersionId;
         var expected = new UpdateSource(row.FileName, row.Sha512, row.VersionId, row.VersionNumber ?? row.VersionId);
-        return await operations.EnqueueAsync(plugin ? "InstallPlugin" : "InstallMod", serverId,
-            (_, jobId, token) => RunAsync(serverId, InstallAsync(serverId, projectId, versionId, null, plugin, expected, jobId, token), token),
-            cancellationToken,
-            inputJson: System.Text.Json.JsonSerializer.Serialize(new { ProjectId = projectId, VersionId = versionId, Update = request.FileName }));
+        return new(plugin ? "InstallPlugin" : "InstallMod",
+            System.Text.Json.JsonSerializer.Serialize(new { ProjectId = projectId, VersionId = versionId, Update = request.FileName }),
+            (_, jobId, token) => RunAsync(serverId, InstallAsync(serverId, projectId, versionId, null, plugin, expected, jobId, token), token));
+    }
+
+    /// <summary>A checked update, ready to be recorded as a job.</summary>
+    private sealed record PreparedUpdate(string Type, string InputJson, Func<IServiceProvider, Guid, CancellationToken, Task> Action);
+
+    private async Task<string?> UpdateCompatibilityKeyAsync(Guid serverId, bool plugin, CancellationToken cancellationToken)
+    {
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
+                     ?? throw PanelProblems.NotFound("Server");
+        if (ExtensionIndexService.Folder(server.Kind) != (plugin ? "plugins" : "mods"))
+            throw PanelProblems.Validation($"This server does not use {(plugin ? "plugins" : "mods")}.");
+        return ExtensionIndexService.CompatibilityKey(server);
+    }
+
+    /// <summary>
+    /// Admits a confirmed snapshot of updates in order, each checked as <see cref="QueueUpdateAsync"/>
+    /// checks one, and reports a job or an error per requested file. A malformed snapshot is rejected
+    /// whole before anything is queued. Once accepted, admission runs to the end of the snapshot even
+    /// when the request is aborted, and stops early only for host shutdown, which reports the rest as
+    /// not queued. A file named twice is queued once; the repeat is reported as a duplicate.
+    /// The admitted jobs run one after another, each handed to a worker only when the one before it
+    /// ends, so each resolves its dependencies against what the earlier ones installed rather than
+    /// racing them for a shared library. Canceling a waiting job skips it.
+    /// </summary>
+    public async Task<ExtensionUpdateAdmissionsDto> QueueUpdatesAsync(
+        Guid serverId, bool plugin, ApplyExtensionUpdatesRequest request, CancellationToken requestAborted)
+    {
+        if (request?.Updates is not { Count: > 0 } updates)
+            throw PanelProblems.Validation("Choose at least one update.");
+        if (updates.Any(x => x is null || string.IsNullOrWhiteSpace(x.FileName) || string.IsNullOrWhiteSpace(x.VersionId) ||
+                             string.IsNullOrWhiteSpace(x.InstalledVersionId)))
+            throw PanelProblems.Validation("Each update needs its installed file, installed version and update version.");
+        // Accepted: a disconnecting browser no longer decides how much of the snapshot is queued.
+        var admission = Task.Run(async () =>
+        {
+            // A missing server or the other extension kind rejects the whole snapshot rather than each file.
+            var compatibilityKey = await UpdateCompatibilityKeyAsync(serverId, plugin, CancellationToken.None);
+            return await AdmitUpdatesAsync(serverId, plugin, updates, compatibilityKey, operations.Stopping);
+        }, CancellationToken.None);
+        return await admission.WaitAsync(requestAborted);
+    }
+
+    private sealed record BatchJob(JobEntity Job, Func<IServiceProvider, Guid, CancellationToken, Task> Action, TaskCompletionSource Finished);
+
+    private async Task<ExtensionUpdateAdmissionsDto> AdmitUpdatesAsync(
+        Guid serverId, bool plugin, IReadOnlyList<ApplyExtensionUpdateRequest> updates, string? compatibilityKey, CancellationToken stopping)
+    {
+        var results = new List<ExtensionUpdateAdmissionDto>(updates.Count);
+        var batch = new List<BatchJob>(updates.Count);
+        var requested = new HashSet<string>(StringComparer.Ordinal);
+        var folder = plugin ? "plugins" : "mods";
+        Dictionary<string, ExtensionFileEntity> installed;
+        await using (var db = await stateFactory.CreateDbContextAsync(CancellationToken.None))
+        {
+            installed = await db.ExtensionFiles.AsNoTracking()
+                .Where(file => file.ServerId == serverId && file.Folder == folder)
+                .ToDictionaryAsync(file => file.FileName, StringComparer.Ordinal);
+        }
+        foreach (var update in updates)
+        {
+            ExtensionUpdateAdmissionDto Error(string code, string message) =>
+                new(update.FileName, update.VersionId, null, new(code, message));
+            if (!requested.Add(update.FileName))
+            {
+                results.Add(Error("DUPLICATE_UPDATE", "This file is already part of this update."));
+                continue;
+            }
+            if (stopping.IsCancellationRequested)
+            {
+                results.Add(Error("PANEL_STOPPING", "The panel stopped before this update was queued."));
+                continue;
+            }
+            try
+            {
+                var prepared = PrepareUpdate(serverId, plugin, update, compatibilityKey, installed.GetValueOrDefault(update.FileName));
+                var (job, dto) = await operations.CreateQueuedAsync(prepared.Type, serverId, prepared.InputJson, stopping);
+                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                batch.Add(new(job, async (services, jobId, token) =>
+                {
+                    try { await prepared.Action(services, jobId, token); }
+                    finally { finished.TrySetResult(); }
+                }, finished));
+                results.Add(new(update.FileName, update.VersionId, dto, null));
+            }
+            catch (PanelException exception)
+            {
+                results.Add(Error(exception.Code, exception.Detail ?? exception.Title));
+            }
+            catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+            {
+                results.Add(Error("PANEL_STOPPING", "The panel stopped while this update was being queued. Check Activity."));
+            }
+            catch (Exception exception)
+            {
+                log.LogError(exception, "Could not queue the update of {FileName} on server {ServerId}", update.FileName, serverId);
+                results.Add(Error("UPDATE_NOT_QUEUED", "The update could not be queued. Check Activity, then try again."));
+            }
+        }
+        if (batch.Count > 0) _ = Task.Run(() => RunBatchAsync(serverId, batch, stopping), CancellationToken.None);
+        return new(results);
+    }
+
+    /// <summary>
+    /// Hands the batch's jobs to the queue one at a time, each after the previous one ended. A job
+    /// canceled while it waited is skipped. On shutdown the rest stay queued and startup marks them
+    /// interrupted, as it does any unfinished job.
+    /// </summary>
+    private async Task RunBatchAsync(Guid serverId, IReadOnlyList<BatchJob> batch, CancellationToken stopping)
+    {
+        foreach (var item in batch)
+        {
+            try
+            {
+                if (await operations.GetAsync(item.Job.Id, stopping) is not { } waiting || OperationQueue.IsTerminal(waiting.State)) continue;
+                await operations.HandoffCommittedAsync(item.Job, item.Action, stopping);
+                // The worker records the terminal state just after the action returns.
+                while (await operations.GetAsync(item.Job.Id, stopping) is { } job && !OperationQueue.IsTerminal(job.State))
+                    await (item.Finished.Task.IsCompleted
+                        ? Task.Delay(50, stopping)
+                        : Task.WhenAny(item.Finished.Task, Task.Delay(1_000, stopping)));
+            }
+            catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                // The job's own record still shows its state; the rest of the batch goes on.
+                log.LogError(exception, "Could not run batched update job {JobId} on server {ServerId}", item.Job.Id, serverId);
+            }
+        }
     }
 
     internal static readonly TimeSpan DescribeTimeout = TimeSpan.FromSeconds(15);

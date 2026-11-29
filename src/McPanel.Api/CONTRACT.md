@@ -36,8 +36,8 @@ All paths below use the `/api/v1` prefix.
 | `/servers/{id}/files` | Confined file listing, editing, upload, and download |
 | `/servers/{id}/backups` | Backup creation, download, restore, and deletion |
 | `/servers/{id}/schedules` | Timed server actions |
-| `/servers/{id}/mods` | Mod inventory, Modrinth installation, and applying an indexed update (`POST /updates`) |
-| `/servers/{id}/plugins` | Paper and Velocity plugin inventory, Modrinth installation, applying an indexed update (`POST /updates`), JAR upload (`POST /upload`) and copy from Files (`POST /files`) |
+| `/servers/{id}/mods` | Mod inventory, Modrinth installation, and applying an indexed update (`POST /updates`) or a confirmed set of them (`POST /updates/batch`) |
+| `/servers/{id}/plugins` | Paper and Velocity plugin inventory, Modrinth installation, applying an indexed update (`POST /updates`) or a confirmed set of them (`POST /updates/batch`), JAR upload (`POST /upload`) and copy from Files (`POST /files`) |
 | `/servers/{id}/extension-updates` | Update counts for the server's mods or plugins, marking them seen (`POST /seen`), and an immediate check (`POST /check`) |
 | `/servers/{id}/gate` | Gate configuration, updates, backends, and secrets |
 | `/servers/{id}/velocity` | Velocity backends, connection order, forced hosts, forwarding, and secret |
@@ -102,7 +102,7 @@ newer than every other copy, a Downgrade when older than every other copy, and o
 describes its change by the same rule.
 
 Installing a Modrinth version of a project that is already installed, from the catalog
-or with `POST /servers/{id}/{mods|plugins}/updates` and `{ "fileName", "versionId" }`,
+or with `POST /servers/{id}/{mods|plugins}/updates` and `{ "fileName", "versionId", "installedVersionId" }`,
 replaces the installed file in place, so a project is never installed twice. The same
 version already installed is left alone unless the catalog request sets `"reinstall": true`;
 then the installed copy is downloaded again, verified, and swapped through the same
@@ -112,9 +112,10 @@ file's size and time fails the job with `UPDATE_CHANGED`, leaves the folder as i
 records the real content in the index. Dependencies
 may be shared by other files, so they are never replaced. A catalog install whose selected
 dependency, direct or transitive, is installed at another version returns
-`PROJECT_ALREADY_INSTALLED` (409). An update request names the version shown; when a
-newer check changed it, or it was checked for other software, the request returns
-`UPDATE_CHANGED` (409). An applied update keeps installed dependencies that it does not pin
+`PROJECT_ALREADY_INSTALLED` (409). An update request names the version shown and, optionally, the installed Modrinth version
+shown; when a newer check changed the offer, it was checked for other software, or the file
+of that name now holds another installed version, the request returns `UPDATE_CHANGED`
+(409). An applied update keeps installed dependencies that it does not pin
 to a version. It installs missing required dependencies, and returns
 `PROJECT_ALREADY_INSTALLED` when it or one of its new dependencies pins another version of
 an installed project. The update job remembers the file name, SHA-512 and version the
@@ -123,6 +124,20 @@ update was found for. Under the server lock it hashes the file's bytes and fails
 appeared. Before activation every version is checked again against the server's current
 loader and Minecraft version. Replaced files are copied aside before activation, and any
 failure before the commit restores them and removes the new files.
+
+`POST /servers/{id}/{mods|plugins}/updates/batch` with
+`{ "updates": [{ "fileName", "versionId", "installedVersionId" }] }` applies a confirmed
+nonempty snapshot of updates; every item needs all three fields. A malformed snapshot, an
+unknown server or the other extension kind fails the whole request. Otherwise the reply is
+200 with `{ "results": [{ "fileName", "versionId", "job", "error" }] }`, one per item in
+request order: `job` is the queued job, or `error` is `{ "code", "message" }` with the code a
+single update request would have returned (`UPDATE_CHANGED`, `NOT_FOUND`, ...),
+`DUPLICATE_UPDATE` for a file named again in the same snapshot (queued once), or
+`PANEL_STOPPING` when shutdown interrupted admission. Once the request is read, admission of
+every item continues even if the client disconnects; the queued jobs appear in Activity. The
+batch's jobs run one at a time in request order: each is handed to a worker only after the
+previous one ended, so each resolves its dependencies against what the earlier ones installed.
+A job canceled while it waits is skipped; jobs still waiting at shutdown become `Interrupted`.
 
 Writes that can race with another browser or filesystem change use an expected
 revision. A stale revision returns a conflict instead of overwriting newer

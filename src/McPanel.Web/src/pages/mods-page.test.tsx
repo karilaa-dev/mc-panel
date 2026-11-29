@@ -8,7 +8,7 @@ import type { ModFileDto, ServerKind } from "@/lib/contracts"
 import { ModsPage, PluginsPage } from "@/pages/mods-page"
 import { toast } from "@/lib/toast"
 
-vi.mock("@/lib/api", () => ({ api: {
+vi.mock("@/lib/api", async (importOriginal) => ({ ApiError: (await importOriginal<typeof import("@/lib/api")>()).ApiError, api: {
   server: vi.fn(),
   mods: vi.fn(),
   plugins: vi.fn(),
@@ -24,6 +24,7 @@ vi.mock("@/lib/api", () => ({ api: {
   markExtensionUpdatesSeen: vi.fn(),
   checkExtensionUpdates: vi.fn(),
   applyExtensionUpdate: vi.fn(),
+  applyExtensionUpdates: vi.fn(),
   modIconUrl: (id: string, fileName: string, revision: string) => `/api/v1/servers/${id}/mods/icon?file=${encodeURIComponent(fileName)}&v=${encodeURIComponent(revision)}`,
 } }))
 
@@ -39,10 +40,9 @@ const files: ModFileDto[] = [
   { fileName: "broken.jar", size: 12, metadataFormat: null, status: "Invalid", message: "Archive is malformed.", license: null, mods: [] },
 ]
 
-function renderPage(kind: ServerKind = "Fabric") {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+function renderPage(kind: ServerKind = "Fabric", client = new QueryClient({ defaultOptions: { queries: { retry: false } } }), state: "Stopped" | "Running" = "Stopped") {
   mockedApi.server.mockResolvedValue({
-    id: "server-1", name: "Test", kind, version: "1.21.8", state: "Stopped", port: 25565,
+    id: "server-1", name: "Test", kind, version: "1.21.8", state, port: 25565,
     memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0,
     uptimeSeconds: 0, restartRequired: false, startOnBoot: false,
   })
@@ -346,7 +346,8 @@ describe("ModsPage", () => {
     await user.click(screen.getByRole("button", { name: "Update Example Mod (+1) to 1.3.0" }))
     // The action does not also select the row.
     expect(screen.queryByRole("complementary", { name: "Selected mod details" })).not.toBeInTheDocument()
-    await waitFor(() => expect(mockedApi.applyExtensionUpdate).toHaveBeenCalledWith("server-1", "mod", "example.jar", "v2"))
+    // The request names the installed version shown, so a same-name file holding another version is rejected.
+    await waitFor(() => expect(mockedApi.applyExtensionUpdate).toHaveBeenCalledWith("server-1", "mod", { fileName: "example.jar", versionId: "v2", installedVersionId: "v1" }))
     await waitFor(() => expect(mockedApi.job).toHaveBeenCalledWith("update-job"), { timeout: 3_000 })
     await waitFor(() => expect(mockedApi.mods.mock.calls.length).toBeGreaterThan(1))
   })
@@ -566,16 +567,29 @@ describe("ModsPage", () => {
     expect(mockedApi.applyExtensionUpdate).not.toHaveBeenCalled()
   })
 
-  it("applies exactly the displayed pairs once, even when a refresh finds more or the confirm is pressed twice", async () => {
-    const success = vi.spyOn(toast, "success")
-    mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"), withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0")])
-    mockedApi.applyExtensionUpdate.mockImplementation(async (_id, _kind, fileName) => job(`job-${fileName}`, "Completed"))
-    const { client } = renderPage()
-    await screen.findByText("Sodium")
+  /** The batch endpoint's reply: a queued job per pair, or the error a failing file gets. */
+  const admitted = (updates: { fileName: string; versionId: string }[], errors: Record<string, string> = {}, state: "Running" | "Completed" = "Running") => ({
+    results: updates.map(({ fileName, versionId }) => errors[fileName]
+      ? { fileName, versionId, job: null, error: { code: "UPDATE_CHANGED", message: errors[fileName] } }
+      : { fileName, versionId, job: job(`job-${fileName}`, state), error: null }),
+  })
+  const pair = (fileName: string, name: string, installed: string, next: string) =>
+    ({ fileName, versionId: `${name}-${next}`, installedVersionId: `${name}-${installed}` })
+
+  async function openUpdateAll(name: string) {
     const updateAll = screen.getByRole("button", { name: "Update all" })
     await waitFor(() => expect(updateAll).not.toHaveAttribute("aria-disabled"))
     fireEvent.click(updateAll)
-    const dialog = await screen.findByRole("alertdialog", { name: "Update 2 mods?" })
+    return await screen.findByRole("alertdialog", { name })
+  }
+
+  it("applies exactly the displayed pairs in one request, even when a refresh finds more or the confirm is pressed twice", async () => {
+    const success = vi.spyOn(toast, "success")
+    mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"), withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0")])
+    mockedApi.applyExtensionUpdates.mockImplementation(async (_id, _kind, updates) => admitted(updates, {}, "Completed"))
+    const { client } = renderPage()
+    await screen.findByText("Sodium")
+    const dialog = await openUpdateAll("Update 2 mods?")
 
     // While the confirmation is open, a refresh finds a newer Sodium and a new update; neither is applied.
     mockedApi.mods.mockResolvedValue([
@@ -591,66 +605,133 @@ describe("ModsPage", () => {
     fireEvent.click(confirm)
     fireEvent.click(confirm)
     await waitFor(() => expect(success).toHaveBeenCalledWith("2 mods updated", { description: undefined }))
-    expect(mockedApi.applyExtensionUpdate.mock.calls).toEqual([
-      ["server-1", "mod", "sodium.jar", "Sodium-0.6.13"],
-      ["server-1", "mod", "lithium.jar", "Lithium-0.15.0"],
-    ])
+    expect(mockedApi.applyExtensionUpdates.mock.calls).toEqual([["server-1", "mod", [
+      pair("sodium.jar", "Sodium", "0.5.11", "0.6.13"),
+      pair("lithium.jar", "Lithium", "0.14.3", "0.15.0"),
+    ]]])
+    expect(mockedApi.applyExtensionUpdate).not.toHaveBeenCalled()
     success.mockRestore()
   })
 
-  it("reports each failed update by name and still applies the rest", async () => {
+  it("starts nothing else in the same tick as a confirmed Update all", async () => {
+    mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"), withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0")])
+    mockedApi.applyExtensionUpdates.mockReturnValue(new Promise(() => {}))
+    renderPage()
+    await screen.findByText("Sodium")
+    const single = screen.getByRole("button", { name: "Update Sodium to 0.6.13" })
+    const dialog = await openUpdateAll("Update 2 mods?")
+    // Both events land before React renders the disabled state.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Update all" }))
+    fireEvent.click(single)
+    await waitFor(() => expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledTimes(1))
+    expect(mockedApi.applyExtensionUpdate).not.toHaveBeenCalled()
+  })
+
+  it("keeps updates in flight disabled when the page is left and opened again", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"), withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0")])
+    let reply!: (value: ReturnType<typeof admitted>) => void
+    mockedApi.applyExtensionUpdates.mockReturnValue(new Promise((resolve) => { reply = resolve }))
+    const first = renderPage("Fabric", client)
+    await screen.findByText("Sodium")
+    fireEvent.click(within(await openUpdateAll("Update 2 mods?")).getByRole("button", { name: "Update all" }))
+    await waitFor(() => expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledTimes(1))
+    first.unmount()
+
+    // A fresh mount of the same server's Mods page sees the request still in flight.
+    renderPage("Fabric", client)
+    await screen.findByText("Sodium")
+    // It shows the batch in progress (its spinner joins the name) and cannot be pressed.
+    const updateAll = screen.getByRole("button", { name: /Update all$/ })
+    expect(updateAll).toBeDisabled()
+    expect(within(updateAll).getByRole("status", { name: "Loading" })).toBeInTheDocument()
+    expect(updateAll).toHaveAttribute("aria-description", "2 updates are being applied.")
+    const single = screen.getByRole("button", { name: "Update Sodium to 0.6.13" })
+    expect(single).toBeDisabled()
+    fireEvent.click(single)
+    fireEvent.click(updateAll)
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    expect(mockedApi.applyExtensionUpdate).not.toHaveBeenCalled()
+
+    // The admitted batch finishes; the page is usable again.
+    mockedApi.mods.mockResolvedValue([files[1]])
+    reply(admitted([pair("sodium.jar", "Sodium", "0.5.11", "0.6.13"), pair("lithium.jar", "Lithium", "0.14.3", "0.15.0")], {}, "Completed"))
+    await waitFor(() => expect(screen.queryByText("Sodium")).not.toBeInTheDocument())
+    expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledTimes(1)
+  })
+
+  it("reports each failed update by name, keeps the list on the page and still applies the rest", async () => {
     const warning = vi.spyOn(toast, "warning")
     mockedApi.mods.mockResolvedValue([
       withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"),
       withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0"),
       withUpdate("iris.jar", "Iris", "1.7.0", "1.8.0"),
     ])
-    mockedApi.applyExtensionUpdate.mockImplementation(async (_id, _kind, fileName) => {
-      if (fileName === "sodium.jar") throw new Error("The available update changed. Refresh the list and try again.")
-      return job(`job-${fileName}`)
-    })
+    mockedApi.applyExtensionUpdates.mockImplementation(async (_id, _kind, updates) =>
+      admitted(updates, { "sodium.jar": "The available update changed. Refresh the list and try again." }))
     mockedApi.job.mockImplementation(async (id) => id === "job-lithium.jar"
       ? job(id, "Failed", "A required dependency is installed at another version.")
       : job(id, "Completed"))
-    renderPage()
+    renderPage("Fabric", undefined, "Running")
     await screen.findByText("Sodium")
-    const user = userEvent.setup()
-    const updateAll = screen.getByRole("button", { name: "Update all" })
-    await waitFor(() => expect(updateAll).not.toHaveAttribute("aria-disabled"))
-    await user.click(updateAll)
-    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Update all" }))
-    // A rejected or failed file does not stop the others: every displayed pair is queued.
-    await waitFor(() => expect(mockedApi.applyExtensionUpdate).toHaveBeenCalledTimes(3))
+    fireEvent.click(within(await openUpdateAll("Update 3 mods?")).getByRole("button", { name: "Update all" }))
+    await waitFor(() => expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledTimes(1))
     // Rows show their update in progress, and single updates wait for the batch.
     const iris = within(screen.getAllByRole("row").find((row) => row.textContent?.includes("Iris"))!).getByRole("button", { name: "Update Iris to 1.8.0" })
     expect(iris).toBeDisabled()
     await waitFor(() => expect(warning).toHaveBeenCalled(), { timeout: 4_000 })
-    const [title, options] = warning.mock.calls[0]
-    expect(title).toBe("1 of 3 mods updated")
-    const { container } = render(<>{options?.description}</>)
-    expect(container).toHaveTextContent("Sodium: The available update changed. Refresh the list and try again.")
-    expect(container).toHaveTextContent("Lithium: A required dependency is installed at another version.")
-    expect(container).not.toHaveTextContent("Iris")
+    // A short toast that still says to restart for the one that was updated.
+    expect(warning).toHaveBeenCalledWith("1 of 3 mods updated", { description: "2 not updated; see the list on this page. Restart the server to load it." })
+    const problems = screen.getByRole("list", { name: "mods not updated" })
+    expect(problems).toHaveAttribute("tabindex", "0")
+    expect(within(problems).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "Sodium: The available update changed. Refresh the list and try again.",
+      "Lithium: A required dependency is installed at another version.",
+    ])
     expect(mockedApi.job).toHaveBeenCalledWith("job-iris.jar")
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }))
+    await waitFor(() => expect(screen.queryByRole("list", { name: "mods not updated" })).not.toBeInTheDocument())
     warning.mockRestore()
+  })
+
+  it("does not claim a failure when the reply to Update all is lost", async () => {
+    const error = vi.spyOn(toast, "error")
+    mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13")])
+    mockedApi.applyExtensionUpdates.mockRejectedValue(new TypeError("Failed to fetch"))
+    renderPage()
+    await screen.findByText("Sodium")
+    fireEvent.click(within(await openUpdateAll("Update 1 mod?")).getByRole("button", { name: "Update all" }))
+    await waitFor(() => expect(error).toHaveBeenCalledWith("The panel did not confirm which updates were queued. Check Activity before trying again."))
+    error.mockRestore()
+  })
+
+  it("keeps the title and actions of a long confirmation in view with a scrollable list", async () => {
+    mockedApi.mods.mockResolvedValue(Array.from({ length: 30 }, (_, index) => withUpdate(`mod-${index}.jar`, `Mod ${index}`, "1.0.0", "1.1.0")))
+    renderPage()
+    await screen.findByText("Mod 0")
+    const dialog = await openUpdateAll("Update 30 mods?")
+    const list = within(dialog).getByRole("list", { name: "Updates to apply" })
+    expect(within(list).getAllByRole("listitem")).toHaveLength(30)
+    // The list, not the dialog, scrolls, and a keyboard can focus it to scroll.
+    expect(list).toHaveAttribute("tabindex", "0")
+    expect(list).toHaveClass("min-h-0", "overflow-y-auto")
+    expect(within(dialog).getByRole("button", { name: "Update all" })).toBeVisible()
   })
 
   it("updates every plugin on the Plugins route and reports when none succeeded", async () => {
     const error = vi.spyOn(toast, "error")
     mockedApi.plugins.mockResolvedValue([withUpdate("luckperms.jar", "LuckPerms", "5.4.0", "5.5.0")])
     mockedApi.extensionUpdates.mockResolvedValue({ folder: "plugins", available: 1, unseen: 0, pending: 0, checkedAt: "2026-11-29T08:00:00Z" })
-    mockedApi.applyExtensionUpdate.mockRejectedValue(new Error("Plugins cannot be changed while the server is changing state."))
+    mockedApi.applyExtensionUpdates.mockImplementation(async (_id, _kind, updates) =>
+      admitted(updates, { "luckperms.jar": "Plugins cannot be changed while the server is changing state." }))
     renderPluginsPage()
-    const user = userEvent.setup()
     await screen.findByText("LuckPerms")
-    const updateAll = screen.getByRole("button", { name: "Update all" })
-    await waitFor(() => expect(updateAll).not.toHaveAttribute("aria-disabled"))
-    await user.click(updateAll)
-    const dialog = await screen.findByRole("alertdialog", { name: "Update 1 plugin?" })
+    const dialog = await openUpdateAll("Update 1 plugin?")
     expect(within(dialog).getByRole("listitem")).toHaveTextContent("LuckPerms5.4.0")
-    await user.click(within(dialog).getByRole("button", { name: "Update all" }))
-    await waitFor(() => expect(error).toHaveBeenCalledWith("No plugins were updated", expect.anything()))
-    expect(mockedApi.applyExtensionUpdate).toHaveBeenCalledWith("server-1", "plugin", "luckperms.jar", "LuckPerms-5.5.0")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Update all" }))
+    await waitFor(() => expect(error).toHaveBeenCalledWith("No plugins were updated", { description: "1 not updated; see the list on this page." }))
+    expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledWith("server-1", "plugin", [pair("luckperms.jar", "LuckPerms", "5.4.0", "5.5.0")])
+    expect(screen.getByRole("list", { name: "plugins not updated" })).toHaveTextContent("LuckPerms: Plugins cannot be changed while the server is changing state.")
     error.mockRestore()
   })
 })

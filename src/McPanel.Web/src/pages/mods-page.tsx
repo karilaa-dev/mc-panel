@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react"
 import { Navigate, useParams } from "react-router-dom"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useMutation, useMutationState, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { Badge, Banner, Button, LinkButton, Table, Tabs, cn } from "@cloudflare/kumo"
 import { AlertTriangleFilledIcon, ArrowUpIcon, CubeIcon, FolderIcon, ListCheckIcon, PackageIcon, RefreshIcon, UploadIcon } from "@/components/icons"
-import { api } from "@/lib/api"
-import type { ExtensionUpdateSeenDto, ExtensionUpdatesDto, JobDto, ModFileDto, ModParseStatus, ServerKind } from "@/lib/contracts"
-import { isTerminalJob } from "@/lib/job-lifecycle"
+import { ApiError, api } from "@/lib/api"
+import type { ExtensionUpdateSeenDto, ExtensionUpdatesDto, JobDto, ModFileDto, ModParseStatus, ServerKind, ServerSummaryDto } from "@/lib/contracts"
+import { applyUpdatesKey, trackUpdateJobs, unobservedMessage, type UpdateOutcome, type UpdateTarget } from "@/lib/extension-update-jobs"
 import { toast } from "@/lib/toast"
 import { useBelowWidth } from "@/hooks/use-mobile"
 import { useRetained } from "@/hooks/use-retained"
@@ -70,38 +70,34 @@ type UpdateAction = {
   hint?: string
 }
 
-/** One file and the version offered for it, as a list displayed them. */
-type UpdateTarget = { fileName: string; name: string; installed: string; versionId: string; versionNumber: string }
-
 function updateTarget(file: ModFileDto): UpdateTarget | undefined {
   const update = file.modrinth?.update
-  if (!update) return undefined
+  const installedVersionId = file.modrinth?.versionId
+  if (!update || !installedVersionId) return undefined
   return {
     fileName: file.fileName,
     name: primaryName(file),
     installed: file.modrinth?.versionNumber ?? primaryVersion(file),
+    installedVersionId,
     versionId: update.versionId,
     versionNumber: update.versionNumber,
   }
 }
 
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error)
-}
+const updateRequest = ({ fileName, versionId, installedVersionId }: UpdateTarget) => ({ fileName, versionId, installedVersionId })
 
-/** Follows a queued update job until it ends; anything but Completed is an error carrying the job's reason. */
-async function awaitUpdateJob(queued: JobDto) {
-  let job = queued
-  while (!isTerminalJob(job.state)) {
-    await new Promise((resolve) => window.setTimeout(resolve, 1_000))
-    job = await api.job(job.id)
-  }
-  if (job.state !== "Completed") throw new Error(job.error ?? `The update ${job.state.toLowerCase()}.`)
-}
+/** Files whose outcome is not a success, kept on the page after the toast is gone. */
+type UpdateReport = { total: number; updated: number; problems: Extract<UpdateOutcome, { message: string }>[] }
+const updateReportKey = (serverId: string, kind: ExtensionKind) => ["extension-update-report", serverId, kind] as const
 
-/** The confirmation's list: each name with its installed and offered versions, in the order the list showed them. */
+/**
+ * The confirmation's list: each name with its installed and offered versions, in the order the list
+ * showed them. It scrolls inside the dialog, so the title and actions stay in view for any length.
+ */
 function UpdateTargetList({ targets }: { targets: UpdateTarget[] }) {
-  return <ul aria-label="Updates to apply" className="flex flex-col divide-y divide-kumo-hairline rounded-lg ring ring-kumo-hairline">
+  // Focusable, so a keyboard can scroll it. Positioned, so its visually hidden text scrolls with it
+  // instead of stretching the dialog's own scroll area.
+  return <ul aria-label="Updates to apply" tabIndex={0} className="relative flex min-h-0 shrink flex-col divide-y divide-kumo-hairline overflow-y-auto overscroll-contain rounded-lg ring ring-kumo-hairline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand">
     {targets.map((target) => <li key={target.fileName} data-update-target={target.fileName} className="flex min-w-0 flex-col gap-0.5 px-3 py-2">
       <span className="min-w-0 truncate font-medium text-kumo-default" title={target.name}>{target.name}</span>
       <span className="text-sm text-kumo-subtle tabular-nums [overflow-wrap:anywhere]">
@@ -109,6 +105,12 @@ function UpdateTargetList({ targets }: { targets: UpdateTarget[] }) {
       </span>
     </li>)}
   </ul>
+}
+
+function restartNoteFor(queryClient: QueryClient, serverId: string, count: number) {
+  return count > 0 && queryClient.getQueryData<ServerSummaryDto>(["server", serverId])?.state === "Running"
+    ? `Restart the server to load ${count === 1 ? "it" : "them"}.`
+    : undefined
 }
 
 // Row selection listens for clicks and Enter/Space; an action inside the row must not also select it.
@@ -317,113 +319,139 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
     },
     onError: (error) => toast.error(error.message),
   })
-  const [applying, setApplying] = useState<ReadonlySet<string>>(() => new Set())
-  const settle = (fileName: string) => {
-    setApplying((current) => {
-      const next = new Set(current)
-      next.delete(fileName)
-      return next
-    })
+  const applyKey = applyUpdatesKey(serverId, kind)
+  // Updates in flight for this server's mods or plugins, from any mount of this page: a page left
+  // and reopened mid-update keeps them disabled instead of offering them again.
+  const applying: ReadonlySet<string> = new Set(useMutationState({
+    filters: { mutationKey: applyKey, status: "pending" },
+    select: (mutation) => (mutation.state.variables as UpdateTarget[] | undefined)?.map((target) => target.fileName) ?? [],
+  }).flat())
+  const report = useQuery({
+    queryKey: updateReportKey(serverId, kind),
+    queryFn: () => null as UpdateReport | null,
+    enabled: false,
+    staleTime: Infinity,
+  }).data
+  const dismissReport = () => queryClient.setQueryData(updateReportKey(serverId, kind), null)
+  const refreshInventory = () => {
     void queryClient.invalidateQueries({ queryKey: [plural, serverId] })
     void queryClient.invalidateQueries({ queryKey: extensionUpdatesKey(serverId) })
   }
+  // A large batch refreshes the inventory at most every few seconds while it runs, and once at the end.
+  const throttledRefresh = () => {
+    let last = 0
+    return () => {
+      if (Date.now() - last < 5_000) return
+      last = Date.now()
+      refreshInventory()
+    }
+  }
   const invalidateServer = () => {
-    void queryClient.invalidateQueries({ queryKey: [plural, serverId] })
-    void queryClient.invalidateQueries({ queryKey: extensionUpdatesKey(serverId) })
+    refreshInventory()
     void queryClient.invalidateQueries({ queryKey: ["files", serverId] })
     void queryClient.invalidateQueries({ queryKey: ["server", serverId] })
     void queryClient.invalidateQueries({ queryKey: ["servers"] })
   }
-  const restartNote = (count: number) => server.data?.state === "Running"
-    ? `Restart the server to load ${count === 1 ? "it" : "them"}.`
-    : undefined
+  // The callbacks can run after this page unmounted, so they read the server from the cache.
+  const restartNote = (count: number) => restartNoteFor(queryClient, serverId, count)
+  // Single and bulk updates share one mutation key; each handler also checks it synchronously, so
+  // two activations in the same tick cannot both start.
+  const inFlight = () => queryClient.isMutating({ mutationKey: applyKey }) > 0
   const apply = useMutation({
-    mutationFn: async (target: UpdateTarget) => {
-      setApplying(new Set([target.fileName]))
-      try {
-        await awaitUpdateJob(await api.applyExtensionUpdate(serverId, kind, target.fileName, target.versionId))
-      } finally {
-        settle(target.fileName)
-      }
-      return target
+    mutationKey: applyKey,
+    mutationFn: async ([target]: UpdateTarget[]) => {
+      const job = await api.applyExtensionUpdate(serverId, kind, updateRequest(target))
+      return (await trackUpdateJobs([{ target, job }])).get(target.fileName)!
     },
-    onSuccess: ({ name, versionNumber }) => toast.success(`${name} updated to ${versionNumber}`, { description: restartNote(1) }),
+    onSuccess: (outcome) => {
+      const { name, versionNumber } = outcome.target
+      if (outcome.status === "completed") toast.success(`${name} updated to ${versionNumber}`, { description: restartNote(1) })
+      else if (outcome.status === "unknown") toast.warning(`${name} may still be updating`, { description: outcome.message })
+      else toast.error(outcome.message)
+    },
     onError: (error) => toast.error(error.message),
     onSettled: invalidateServer,
   })
-  // Update all applies the snapshot the confirmation displayed, never what a later refresh found.
-  // Every job is queued before any is awaited, so the accepted batch runs on the server even if
-  // the operator leaves the page; each one goes through the same checked single-file updater.
+  // Update all sends the snapshot the confirmation displayed, never what a later refresh found, in
+  // one request. The server admits every file before replying and keeps admitting if the browser
+  // goes away, then runs the jobs one after another.
   const [confirming, setConfirming] = useState<UpdateTarget[]>()
   const confirmed = useRetained(confirming)
-  const batchStarted = useRef(false)
+  const bulkPending = useIsMutating({ mutationKey: applyKey, predicate: (mutation) => mutation.options.meta?.bulk === true }) > 0
   const applyAll = useMutation({
-    mutationFn: async (targets: UpdateTarget[]) => {
-      const failures = new Map<string, string>()
-      const queued: { target: UpdateTarget; job: JobDto }[] = []
-      for (const target of targets) {
-        try {
-          queued.push({ target, job: await api.applyExtensionUpdate(serverId, kind, target.fileName, target.versionId) })
-        } catch (error) {
-          failures.set(target.fileName, errorMessage(error))
-          settle(target.fileName)
-        }
+    mutationKey: applyKey,
+    meta: { bulk: true },
+    mutationFn: async (targets: UpdateTarget[]): Promise<UpdateReport> => {
+      let results
+      try {
+        ({ results } = await api.applyExtensionUpdates(serverId, kind, targets.map(updateRequest)))
+      } catch (error) {
+        // Without a reply the snapshot may have been admitted; only a rejection says it was not.
+        if (error instanceof ApiError && error.status >= 400 && error.status < 500) throw error
+        throw new Error("The panel did not confirm which updates were queued. Check Activity before trying again.", { cause: error })
       }
-      await Promise.all(queued.map(async ({ target, job }) => {
-        try {
-          await awaitUpdateJob(job)
-        } catch (error) {
-          failures.set(target.fileName, errorMessage(error))
-        } finally {
-          settle(target.fileName)
-        }
-      }))
-      return { targets, failed: targets.filter((target) => failures.has(target.fileName)).map((target) => ({ target, message: failures.get(target.fileName)! })) }
+      const problems: UpdateReport["problems"] = []
+      const queued: { target: UpdateTarget; job: JobDto }[] = []
+      results.forEach((result, index) => {
+        const target = targets[index]
+        if (result.job) queued.push({ target, job: result.job })
+        else problems.push({ target, status: "failed", message: result.error?.message ?? "The update was not queued." })
+      })
+      const outcomes = await trackUpdateJobs(queued, { onProgress: throttledRefresh() })
+      for (const { target } of queued) {
+        const outcome = outcomes.get(target.fileName) ?? { target, status: "unknown" as const, message: unobservedMessage }
+        if (outcome.status !== "completed") problems.push(outcome)
+      }
+      const order = new Map(targets.map((target, index) => [target.fileName, index]))
+      problems.sort((a, b) => order.get(a.target.fileName)! - order.get(b.target.fileName)!)
+      return { total: targets.length, updated: targets.length - problems.length, problems }
     },
-    onSuccess: ({ targets, failed }) => {
-      const updated = targets.length - failed.length
+    onSuccess: (result) => {
       const noun = (count: number) => `${count} ${count === 1 ? kind : plural}`
-      if (!failed.length) {
-        toast.success(`${noun(updated)} updated`, { description: restartNote(updated) })
+      const restart = restartNote(result.updated)
+      if (!result.problems.length) {
+        dismissReport()
+        toast.success(`${noun(result.updated)} updated`, { description: restart })
         return
       }
-      const description: ReactNode = <ul className="flex flex-col gap-1">
-        {failed.map(({ target, message }) => <li key={target.fileName}><span className="font-medium">{target.name}</span>: {message}</li>)}
-      </ul>
-      if (updated) toast.warning(`${updated} of ${noun(targets.length)} updated`, { description })
+      // The toast stays short; each file's reason stays listed on the page until dismissed.
+      queryClient.setQueryData(updateReportKey(serverId, kind), result)
+      const description = [`${result.problems.length} not updated; see the list on this page.`, restart].filter(Boolean).join(" ")
+      if (result.updated) toast.warning(`${result.updated} of ${noun(result.total)} updated`, { description })
       else toast.error(`No ${plural} were updated`, { description })
     },
     onError: (error) => toast.error(error.message),
-    onSettled: () => {
-      batchStarted.current = false
-      setApplying(new Set())
-      invalidateServer()
-    },
+    onSettled: invalidateServer,
   })
   const busy = applying.size > 0 || apply.isPending || applyAll.isPending
   const modifyBlockedHint = canModify ? undefined : server.data
     ? `${title} cannot be changed while the server is ${server.data.state.toLowerCase()}.`
     : `${title} changes are unavailable while the server state loads.`
+  const busyHint = applying.size > 1 ? `${applying.size} updates are being applied.` : "An update is being applied."
   const updateAction: UpdateAction = {
     apply: (file) => {
       const target = updateTarget(file)
-      if (target && !busy) apply.mutate(target)
+      if (!target || inFlight()) return
+      if (!canModify) {
+        toast.error(modifyBlockedHint ?? `${title} cannot be changed right now.`)
+        return
+      }
+      apply.mutate([target])
     },
     applying,
     disabled: !canModify,
-    hint: modifyBlockedHint,
+    hint: modifyBlockedHint ?? (busy ? busyHint : undefined),
   }
   const available = inventory.data?.flatMap((file) => updateTarget(file) ?? []) ?? []
   const updateAllHint = modifyBlockedHint
-    ?? (busy ? "Updates are being applied." : available.length ? `${available.length} ${available.length === 1 ? "update" : "updates"} available` : "No updates available")
+    ?? (busy ? busyHint : available.length ? `${available.length} ${available.length === 1 ? "update" : "updates"} available` : "No updates available")
   function confirmUpdateAll() {
-    if (!confirming?.length || batchStarted.current || busy) return
+    if (!confirming?.length || inFlight()) return
+    // The server may have changed state while the confirmation was open.
     if (!canModify) {
       toast.error(modifyBlockedHint ?? `${title} cannot be changed right now.`)
       return
     }
-    batchStarted.current = true
-    setApplying(new Set(confirming.map((target) => target.fileName)))
     applyAll.mutate(confirming)
   }
   const checkedAt = updates.data?.checkedAt
@@ -456,7 +484,7 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
               size="sm"
               variant="secondary"
               icon={ArrowUpIcon}
-              loading={applyAll.isPending}
+              loading={bulkPending}
               disabled={!canModify || busy || !available.length}
               hint={updateAllHint}
               onClick={() => setConfirming(available)}
@@ -525,7 +553,11 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
     <Tabs variant="underline" value={tab} onValueChange={setTab} tabs={tabs} />
     <div role="tabpanel">
       {tab === "installed" && <div className={cn("grid min-w-0 items-start gap-6", selected && !showDetailsInSheet && "lg:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]")}>
-        <div className="min-w-0">{list}</div>
+        <div className="flex min-w-0 flex-col gap-4">
+          {list}
+          {/* Below the list, so it never moves the rows; it stays until dismissed or a later Update all succeeds. */}
+          {report && <UpdateReportBanner report={report} kind={kind} onDismiss={dismissReport} />}
+        </div>
         {!showDetailsInSheet && selected && <aside className="min-w-0 lg:sticky lg:top-[calc(var(--panel-header-height,3.5rem)+1rem)]" aria-label={`Selected ${kind} details`}>
           <Section title={<DetailsTitle serverId={serverId} file={selected} kind={kind} />} description={<FileNameLine fileName={selected.fileName} />} actions={<StatusBadge status={selected.status} />}>
             <DetailsContent file={selected} kind={kind} action={updateAction} />
@@ -549,6 +581,26 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       {sheetFile && <><div><StatusBadge status={sheetFile.status} /></div><DetailsContent file={sheetFile} kind={kind} action={updateAction} /></>}
     </Sheet>}
   </Page>
+}
+
+function UpdateReportBanner({ report, kind, onDismiss }: { report: UpdateReport; kind: ExtensionKind; onDismiss: () => void }) {
+  const plural = kind === "plugin" ? "plugins" : "mods"
+  const unknown = report.problems.some((problem) => problem.status === "unknown")
+  return <Banner
+    variant={report.updated ? "alert" : "error"}
+    icon={<AlertTriangleFilledIcon />}
+    title={`${report.problems.length} of ${report.total} ${plural} not updated`}
+    description={<div className="flex min-w-0 flex-col gap-2">
+      {unknown && <p>Some outcomes could not be confirmed. Check Activity for their results.</p>}
+      {/* Bounded and scrollable, keyboard included, however many files the batch held. */}
+      <ul aria-label={`${plural} not updated`} tabIndex={0} className="relative flex max-h-48 min-w-0 flex-col gap-1 overflow-y-auto overscroll-contain rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand">
+        {report.problems.map(({ target, status, message }) => <li key={target.fileName} data-update-problem={target.fileName} className="min-w-0 [overflow-wrap:anywhere]">
+          <span className="font-medium">{target.name}</span>{status === "unknown" ? " (outcome unknown)" : ""}: {message}
+        </li>)}
+      </ul>
+    </div>}
+    action={<Banner.Action variant="secondary" onClick={onDismiss}>Dismiss</Banner.Action>}
+  />
 }
 
 function SectionRows() {

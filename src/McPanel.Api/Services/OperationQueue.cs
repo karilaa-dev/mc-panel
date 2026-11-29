@@ -24,6 +24,9 @@ public sealed class OperationQueue(
         FullMode = BoundedChannelFullMode.Wait, SingleReader = false, SingleWriter = false
     });
 
+    /// <summary>Signals host shutdown; work admitted on behalf of a request that may disconnect stops only on this.</summary>
+    public CancellationToken Stopping => lifetime.ApplicationStopping;
+
     public static JobEntity CreatePending(string type, Guid? serverId, string? clientRequestId = null) => new()
     {
         Id = Guid.NewGuid(), Type = type, ServerId = serverId, Message = "Waiting to run",
@@ -97,6 +100,21 @@ public sealed class OperationQueue(
             await db.SaveChangesAsync(cancellationToken);
         }
         return await HandoffCommittedAsync(job, action, cancellationToken);
+    }
+
+    /// <summary>
+    /// Records a queued job without handing it to a worker yet; the caller hands it off later with
+    /// <see cref="HandoffCommittedAsync"/>. Until then it waits as Queued and can be canceled.
+    /// </summary>
+    public async Task<(JobEntity Job, JobDto Dto)> CreateQueuedAsync(
+        string type, Guid? serverId, string? inputJson, CancellationToken cancellationToken)
+    {
+        var job = CreatePending(type, serverId);
+        job.InputJson = inputJson;
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        db.Jobs.Add(job);
+        await db.SaveChangesAsync(cancellationToken);
+        return (job, Map(job));
     }
 
     public async Task<JobDto> RunImmediatelyAsync(string type, Guid serverId,

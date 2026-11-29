@@ -268,7 +268,18 @@ public sealed record ExtensionIdentityDto(
 /// <summary>Update counts for the server's single extension folder (mods or plugins); Unseen drives the unread indicator.</summary>
 public sealed record ExtensionUpdatesDto(
     string? Folder, int Available, int Unseen, int Pending, DateTimeOffset? CheckedAt);
-public sealed record ApplyExtensionUpdateRequest(string FileName, string VersionId);
+/// <summary>
+/// One update to apply: the installed file, the version offered for it and, optionally for a single
+/// update and required in a batch, the installed Modrinth version the administrator was shown.
+/// </summary>
+public sealed record ApplyExtensionUpdateRequest(string FileName, string VersionId, string? InstalledVersionId = null);
+/// <summary>A confirmed snapshot of updates, admitted in order in one request.</summary>
+public sealed record ApplyExtensionUpdatesRequest(IReadOnlyList<ApplyExtensionUpdateRequest>? Updates);
+public sealed record ExtensionUpdateAdmissionErrorDto(string Code, string Message);
+/// <summary>The outcome of admitting one requested update: its queued job, or why it was not queued.</summary>
+public sealed record ExtensionUpdateAdmissionDto(
+    string FileName, string VersionId, JobDto? Job, ExtensionUpdateAdmissionErrorDto? Error);
+public sealed record ExtensionUpdateAdmissionsDto(IReadOnlyList<ExtensionUpdateAdmissionDto> Results);
 /// <summary>One update the administrator was shown: the file and the version offered for it.</summary>
 public sealed record ExtensionUpdateSeenDto(string FileName, string VersionId);
 public sealed record MarkExtensionUpdatesSeenRequest(IReadOnlyList<ExtensionUpdateSeenDto> Updates);
