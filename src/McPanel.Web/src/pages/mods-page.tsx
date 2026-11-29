@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
 import { Navigate, useParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Badge, Banner, Button, LinkButton, Table, Tabs, cn } from "@cloudflare/kumo"
 import { AlertTriangleFilledIcon, ArrowUpIcon, CubeIcon, FolderIcon, ListCheckIcon, PackageIcon, RefreshIcon, UploadIcon } from "@/components/icons"
 import { api } from "@/lib/api"
-import type { ExtensionUpdateSeenDto, ExtensionUpdatesDto, ModFileDto, ModParseStatus, ServerKind } from "@/lib/contracts"
+import type { ExtensionUpdateSeenDto, ExtensionUpdatesDto, JobDto, ModFileDto, ModParseStatus, ServerKind } from "@/lib/contracts"
 import { isTerminalJob } from "@/lib/job-lifecycle"
 import { toast } from "@/lib/toast"
 import { useBelowWidth } from "@/hooks/use-mobile"
@@ -13,7 +13,7 @@ import { usePluginFileInstall } from "@/hooks/use-plugin-file-install"
 import { canEditServer } from "@/lib/server-lifecycle"
 import { HintButton } from "@/components/controls"
 import { EmptyState, ErrorBanner, SectionSkeleton, Skeleton } from "@/components/feedback"
-import { Sheet } from "@/components/modal"
+import { ConfirmDialog, Sheet } from "@/components/modal"
 import { ModrinthBrowser } from "@/components/modrinth-browser"
 import { ExtensionIcon } from "@/components/extension-icon"
 import { Page } from "@/components/page"
@@ -64,9 +64,51 @@ function modrinthSummary(file: ModFileDto) {
 
 type UpdateAction = {
   apply: (file: ModFileDto) => void
-  applyingFile?: string
+  /** Files whose update is being applied, one by itself or several from Update all. */
+  applying: ReadonlySet<string>
   disabled: boolean
   hint?: string
+}
+
+/** One file and the version offered for it, as a list displayed them. */
+type UpdateTarget = { fileName: string; name: string; installed: string; versionId: string; versionNumber: string }
+
+function updateTarget(file: ModFileDto): UpdateTarget | undefined {
+  const update = file.modrinth?.update
+  if (!update) return undefined
+  return {
+    fileName: file.fileName,
+    name: primaryName(file),
+    installed: file.modrinth?.versionNumber ?? primaryVersion(file),
+    versionId: update.versionId,
+    versionNumber: update.versionNumber,
+  }
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Follows a queued update job until it ends; anything but Completed is an error carrying the job's reason. */
+async function awaitUpdateJob(queued: JobDto) {
+  let job = queued
+  while (!isTerminalJob(job.state)) {
+    await new Promise((resolve) => window.setTimeout(resolve, 1_000))
+    job = await api.job(job.id)
+  }
+  if (job.state !== "Completed") throw new Error(job.error ?? `The update ${job.state.toLowerCase()}.`)
+}
+
+/** The confirmation's list: each name with its installed and offered versions, in the order the list showed them. */
+function UpdateTargetList({ targets }: { targets: UpdateTarget[] }) {
+  return <ul aria-label="Updates to apply" className="flex flex-col divide-y divide-kumo-hairline rounded-lg ring ring-kumo-hairline">
+    {targets.map((target) => <li key={target.fileName} data-update-target={target.fileName} className="flex min-w-0 flex-col gap-0.5 px-3 py-2">
+      <span className="min-w-0 truncate font-medium text-kumo-default" title={target.name}>{target.name}</span>
+      <span className="text-sm text-kumo-subtle tabular-nums [overflow-wrap:anywhere]">
+        {target.installed}<span aria-hidden="true"> → </span><span className="sr-only"> to </span>{target.versionNumber}
+      </span>
+    </li>)}
+  </ul>
 }
 
 // Row selection listens for clicks and Enter/Space; an action inside the row must not also select it.
@@ -84,7 +126,7 @@ function UpdateControl({ file, action, layout = "row" }: { file: ModFileDto; act
   const update = file.modrinth?.update
   if (!update) return null
   const name = primaryName(file)
-  const applying = action.applyingFile === file.fileName
+  const applying = action.applying.has(file.fileName)
   const label = `Update ${name} to ${update.versionNumber}`
   if (layout === "row") return <span className="flex min-w-0 shrink items-center" {...keepInside}>
     <HintButton
@@ -92,7 +134,7 @@ function UpdateControl({ file, action, layout = "row" }: { file: ModFileDto; act
       variant="secondary"
       icon={ArrowUpIcon}
       loading={applying}
-      disabled={action.disabled || Boolean(action.applyingFile)}
+      disabled={action.disabled || action.applying.size > 0}
       hint={action.hint ?? `${update.seen ? "" : "New · "}${update.versionNumber} available`}
       aria-label={label}
       data-update-unseen={update.seen ? undefined : ""}
@@ -109,7 +151,7 @@ function UpdateControl({ file, action, layout = "row" }: { file: ModFileDto; act
       variant="primary"
       icon={ArrowUpIcon}
       loading={applying}
-      disabled={action.disabled || Boolean(action.applyingFile)}
+      disabled={action.disabled || action.applying.size > 0}
       hint={action.hint}
       aria-label={label}
       onClick={() => action.apply(file)}
@@ -275,40 +317,114 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
     },
     onError: (error) => toast.error(error.message),
   })
-  const [applyingFile, setApplyingFile] = useState<string>()
+  const [applying, setApplying] = useState<ReadonlySet<string>>(() => new Set())
+  const settle = (fileName: string) => {
+    setApplying((current) => {
+      const next = new Set(current)
+      next.delete(fileName)
+      return next
+    })
+    void queryClient.invalidateQueries({ queryKey: [plural, serverId] })
+    void queryClient.invalidateQueries({ queryKey: extensionUpdatesKey(serverId) })
+  }
+  const invalidateServer = () => {
+    void queryClient.invalidateQueries({ queryKey: [plural, serverId] })
+    void queryClient.invalidateQueries({ queryKey: extensionUpdatesKey(serverId) })
+    void queryClient.invalidateQueries({ queryKey: ["files", serverId] })
+    void queryClient.invalidateQueries({ queryKey: ["server", serverId] })
+    void queryClient.invalidateQueries({ queryKey: ["servers"] })
+  }
+  const restartNote = (count: number) => server.data?.state === "Running"
+    ? `Restart the server to load ${count === 1 ? "it" : "them"}.`
+    : undefined
   const apply = useMutation({
-    mutationFn: async (file: ModFileDto) => {
-      const update = file.modrinth!.update!
-      setApplyingFile(file.fileName)
-      let job = await api.applyExtensionUpdate(serverId, kind, file.fileName, update.versionId)
-      while (!isTerminalJob(job.state)) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1_000))
-        job = await api.job(job.id)
+    mutationFn: async (target: UpdateTarget) => {
+      setApplying(new Set([target.fileName]))
+      try {
+        await awaitUpdateJob(await api.applyExtensionUpdate(serverId, kind, target.fileName, target.versionId))
+      } finally {
+        settle(target.fileName)
       }
-      if (job.state !== "Completed") throw new Error(job.error ?? `The update ${job.state.toLowerCase()}.`)
-      return { name: primaryName(file), version: update.versionNumber }
+      return target
     },
-    onSuccess: ({ name, version }) => {
-      const restart = server.data?.state === "Running" ? "Restart the server to load it." : undefined
-      toast.success(`${name} updated to ${version}`, { description: restart })
+    onSuccess: ({ name, versionNumber }) => toast.success(`${name} updated to ${versionNumber}`, { description: restartNote(1) }),
+    onError: (error) => toast.error(error.message),
+    onSettled: invalidateServer,
+  })
+  // Update all applies the snapshot the confirmation displayed, never what a later refresh found.
+  // Every job is queued before any is awaited, so the accepted batch runs on the server even if
+  // the operator leaves the page; each one goes through the same checked single-file updater.
+  const [confirming, setConfirming] = useState<UpdateTarget[]>()
+  const confirmed = useRetained(confirming)
+  const batchStarted = useRef(false)
+  const applyAll = useMutation({
+    mutationFn: async (targets: UpdateTarget[]) => {
+      const failures = new Map<string, string>()
+      const queued: { target: UpdateTarget; job: JobDto }[] = []
+      for (const target of targets) {
+        try {
+          queued.push({ target, job: await api.applyExtensionUpdate(serverId, kind, target.fileName, target.versionId) })
+        } catch (error) {
+          failures.set(target.fileName, errorMessage(error))
+          settle(target.fileName)
+        }
+      }
+      await Promise.all(queued.map(async ({ target, job }) => {
+        try {
+          await awaitUpdateJob(job)
+        } catch (error) {
+          failures.set(target.fileName, errorMessage(error))
+        } finally {
+          settle(target.fileName)
+        }
+      }))
+      return { targets, failed: targets.filter((target) => failures.has(target.fileName)).map((target) => ({ target, message: failures.get(target.fileName)! })) }
+    },
+    onSuccess: ({ targets, failed }) => {
+      const updated = targets.length - failed.length
+      const noun = (count: number) => `${count} ${count === 1 ? kind : plural}`
+      if (!failed.length) {
+        toast.success(`${noun(updated)} updated`, { description: restartNote(updated) })
+        return
+      }
+      const description: ReactNode = <ul className="flex flex-col gap-1">
+        {failed.map(({ target, message }) => <li key={target.fileName}><span className="font-medium">{target.name}</span>: {message}</li>)}
+      </ul>
+      if (updated) toast.warning(`${updated} of ${noun(targets.length)} updated`, { description })
+      else toast.error(`No ${plural} were updated`, { description })
     },
     onError: (error) => toast.error(error.message),
     onSettled: () => {
-      setApplyingFile(undefined)
-      void queryClient.invalidateQueries({ queryKey: [plural, serverId] })
-      void queryClient.invalidateQueries({ queryKey: extensionUpdatesKey(serverId) })
-      void queryClient.invalidateQueries({ queryKey: ["files", serverId] })
-      void queryClient.invalidateQueries({ queryKey: ["server", serverId] })
-      void queryClient.invalidateQueries({ queryKey: ["servers"] })
+      batchStarted.current = false
+      setApplying(new Set())
+      invalidateServer()
     },
   })
+  const busy = applying.size > 0 || apply.isPending || applyAll.isPending
+  const modifyBlockedHint = canModify ? undefined : server.data
+    ? `${title} cannot be changed while the server is ${server.data.state.toLowerCase()}.`
+    : `${title} changes are unavailable while the server state loads.`
   const updateAction: UpdateAction = {
-    apply: (file) => apply.mutate(file),
-    applyingFile,
+    apply: (file) => {
+      const target = updateTarget(file)
+      if (target && !busy) apply.mutate(target)
+    },
+    applying,
     disabled: !canModify,
-    hint: canModify ? undefined : server.data
-      ? `${title} cannot be changed while the server is ${server.data.state.toLowerCase()}.`
-      : `${title} changes are unavailable while the server state loads.`,
+    hint: modifyBlockedHint,
+  }
+  const available = inventory.data?.flatMap((file) => updateTarget(file) ?? []) ?? []
+  const updateAllHint = modifyBlockedHint
+    ?? (busy ? "Updates are being applied." : available.length ? `${available.length} ${available.length === 1 ? "update" : "updates"} available` : "No updates available")
+  function confirmUpdateAll() {
+    if (!confirming?.length || batchStarted.current || busy) return
+    if (!canModify) {
+      toast.error(modifyBlockedHint ?? `${title} cannot be changed right now.`)
+      return
+    }
+    batchStarted.current = true
+    setApplying(new Set(confirming.map((target) => target.fileName)))
+    applyAll.mutate(confirming)
   }
   const checkedAt = updates.data?.checkedAt
   const updatesLine = updates.data?.pending
@@ -335,6 +451,16 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
           description={`${inventory.data.length} ${kind} ${inventory.data.length === 1 ? "file" : "files"} found. Select one to inspect its metadata.${updatesLine}`}
           actions={<>
             <Button size="sm" variant="ghost" icon={ListCheckIcon} loading={check.isPending} onClick={() => check.mutate()}>Check for updates</Button>
+            {/* Always present, so the actions never shift; it is disabled until there is something to apply. */}
+            <HintButton
+              size="sm"
+              variant="secondary"
+              icon={ArrowUpIcon}
+              loading={applyAll.isPending}
+              disabled={!canModify || busy || !available.length}
+              hint={updateAllHint}
+              onClick={() => setConfirming(available)}
+            >Update all</HintButton>
             <Button size="sm" variant="ghost" icon={RefreshIcon} loading={inventory.isFetching && !check.isPending} onClick={() => void inventory.refetch()}>Refresh</Button>
           </>}
           flush
@@ -409,6 +535,16 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       {tab === "browse" && server.data && canBrowse && <ModrinthBrowser serverId={serverId} server={server.data} kind={kind} />}
       {tab === "changes" && kind === "mod" && <ChangesTab serverId={serverId} />}
     </div>
+    <ConfirmDialog
+      open={Boolean(confirming)}
+      onOpenChange={(open) => { if (!open) setConfirming(undefined) }}
+      title={`Update ${confirmed?.length ?? 0} ${confirmed?.length === 1 ? kind : plural}?`}
+      description={`Each file below is replaced with the version shown, and required dependencies that are not installed yet are added. Updates found after this list opened are not included.${server.data?.state === "Running" ? " Restart the server afterwards to load them." : ""}`}
+      confirmLabel="Update all"
+      onConfirm={confirmUpdateAll}
+    >
+      {confirmed && <UpdateTargetList targets={confirmed} />}
+    </ConfirmDialog>
     {showDetailsInSheet && <Sheet side="right" open={sheetOpen && Boolean(selected)} onOpenChange={setSheetOpen} title={sheetFile ? <DetailsTitle serverId={serverId} file={sheetFile} kind={kind} /> : `${title} details`} description={sheetFile && <FileNameLine fileName={sheetFile.fileName} />}>
       {sheetFile && <><div><StatusBadge status={sheetFile.status} /></div><DetailsContent file={sheetFile} kind={kind} action={updateAction} /></>}
     </Sheet>}

@@ -60,6 +60,8 @@ try {
     const calls = [];
     let seen = false;
     let applied = false;
+    let lithiumApplied = false;
+    const updateRequests = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
     await page.route('https://cdn.modrinth.com/**', route => route.fulfill({ contentType: 'image/svg+xml', body: rectSvg(160, 64, '#2f9e44') }));
@@ -68,7 +70,7 @@ try {
       const p = new URL(req.url()).pathname.replace('/api/v1', '');
       if (p === '/servers/one/mods/icon') return route.fulfill({ contentType: 'image/svg+xml', body: rectSvg(48, 120, '#1971c2') });
       calls.push(`${req.method()} ${p}`);
-      const summary = () => ({ folder: 'mods', available: applied ? 1 : 2, unseen: seen ? 0 : 2, pending: 0, checkedAt: '2026-11-29T08:00:00Z' });
+      const summary = () => ({ folder: 'mods', available: (applied ? 0 : 1) + (lithiumApplied ? 0 : 1), unseen: seen ? 0 : 2, pending: 0, checkedAt: '2026-11-29T08:00:00Z' });
       let body = [];
       if (p === '/auth/status') body = { authenticated: true, setupRequired: false };
       else if (p === '/auth/antiforgery') body = { token: 'test-token' };
@@ -76,7 +78,12 @@ try {
       else if (p === '/servers/one') body = server;
       else if (p === '/servers/one/extension-updates') body = summary();
       else if (p === '/servers/one/extension-updates/seen') { seen = true; body = summary(); }
-      else if (p === '/servers/one/mods/updates') { applied = true; body = { id: 'job', type: 'InstallMod', state: 'Completed', progress: 100, serverId: 'one', message: 'Mod updated to mc1.21.1-0.6.13-fabric' }; }
+      else if (p === '/servers/one/mods/updates') {
+        const request = req.postDataJSON();
+        updateRequests.push(request);
+        if (request.fileName === 'lithium-0.14.jar') lithiumApplied = true; else applied = true;
+        body = { id: 'job', type: 'InstallMod', state: 'Completed', progress: 100, serverId: 'one', message: 'Mod updated' };
+      }
       else if (p === '/jobs/job') body = { id: 'job', type: 'InstallMod', state: 'Completed', progress: 100, serverId: 'one' };
       else if (p === '/servers/one/mods') body = [
         mod('fabric-api-0.116.jar', 'Fabric API', '0.116.0+1.21.1', identified('fabricapi-116', '0.116.0+1.21.1', null, 'https://cdn.modrinth.com/data/P7dR8mSH/icon.png')),
@@ -85,7 +92,9 @@ try {
         applied
           ? mod('sodium-fabric-0.6.13+mc1.21.1.jar', 'Sodium', '0.6.13+mc1.21.1', identified('sodium-0613', 'mc1.21.1-0.6.13-fabric', null))
           : mod('sodium-fabric-0.5.11+mc1.21.jar', 'Sodium', '0.5.11+mc1.21', identified('sodium-0511', 'mc1.21-0.5.11', { versionId: 'sodium-0613', versionNumber: 'mc1.21.1-0.6.13-fabric', versionName: 'Sodium 0.6.13', publishedAt: '2026-11-20T00:00:00Z', seen: seen })),
-        mod('lithium-0.14.jar', 'Lithium', '0.14.3', identified('lithium-0143', 'mc1.21.1-0.14.3', { versionId: 'lithium-015', versionNumber: 'mc1.21.1-0.15.0', versionName: 'Lithium 0.15', publishedAt: '2026-11-22T00:00:00Z', seen: true })),
+        lithiumApplied
+          ? mod('lithium-0.15.jar', 'Lithium', '0.15.0', identified('lithium-015', 'mc1.21.1-0.15.0', null))
+          : mod('lithium-0.14.jar', 'Lithium', '0.14.3', identified('lithium-0143', 'mc1.21.1-0.14.3', { versionId: 'lithium-015', versionNumber: 'mc1.21.1-0.15.0', versionName: 'Lithium 0.15', publishedAt: '2026-11-22T00:00:00Z', seen: true })),
       ];
       await route.fulfill({ json: body });
     });
@@ -120,6 +129,33 @@ try {
     const box = await update.boundingBox();
     assert.ok(box && box.height >= 24 && box.width >= 24, 'Update target is at least 24px');
     await page.screenshot({ path: join(evidence, `mods-updates-${theme}-${width}.png`), fullPage: true });
+
+    // Update all confirms the exact pairs first; Cancel and Escape write nothing.
+    const updateAll = page.getByRole('button', { name: 'Update all', exact: true });
+    const updateAllBox = await updateAll.boundingBox();
+    await updateAll.click();
+    let confirm = page.getByRole('alertdialog', { name: 'Update 2 mods?' });
+    await confirm.waitFor();
+    await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished)));
+    const targets = await confirm.locator('[data-update-target]').evaluateAll(items => items.map(item => {
+      const copy = item.cloneNode(true);
+      copy.querySelectorAll('.sr-only').forEach(node => node.remove());
+      return [...copy.children].map(child => child.textContent).join(' ').replace(/\s+/g, ' ').trim();
+    }));
+    assert.deepEqual(targets, ['Sodium mc1.21-0.5.11 → mc1.21.1-0.6.13-fabric', 'Lithium mc1.21.1-0.14.3 → mc1.21.1-0.15.0'], 'Confirmation lists each update');
+    const dialogBox = await confirm.boundingBox();
+    assert.ok(dialogBox && dialogBox.x >= 0 && dialogBox.x + dialogBox.width <= width + 0.5 && dialogBox.y >= 0 && dialogBox.y + dialogBox.height <= height + 0.5, `Confirmation fits the viewport ${JSON.stringify(dialogBox)}`);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'No horizontal page scroll with confirmation open');
+    assert.ok(await confirm.evaluate(dialog => dialog.contains(document.activeElement)), 'Focus moves into the confirmation');
+    await page.screenshot({ path: join(evidence, `mods-update-all-${theme}-${width}.png`) });
+    await page.keyboard.press('Escape');
+    await confirm.waitFor({ state: 'detached' });
+    await updateAll.click();
+    confirm = page.getByRole('alertdialog', { name: 'Update 2 mods?' });
+    await confirm.getByRole('button', { name: 'Cancel' }).click();
+    await confirm.waitFor({ state: 'detached' });
+    assert.equal(updateRequests.length, 0, 'Cancel and Escape write nothing');
+    assert.deepEqual(await updateAll.boundingBox(), updateAllBox, 'Update all keeps its place');
 
     await update.focus();
     await page.keyboard.press('Enter');
@@ -161,6 +197,20 @@ try {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'No horizontal page scroll with long details');
     await page.screenshot({ path: join(evidence, `mods-details-long-${theme}-${width}.png`) });
     await page.screenshot({ path: join(evidence, `mods-details-icon-${theme}-${width}.png`) });
+    if (width < 1024) await page.keyboard.press('Escape');
+
+    // After the single update, Update all applies the one remaining displayed pair.
+    await page.getByRole('button', { name: 'Update all', exact: true }).click();
+    confirm = page.getByRole('alertdialog', { name: 'Update 1 mod?' });
+    assert.deepEqual(await confirm.locator('[data-update-target]').evaluateAll(items => items.map(item => item.dataset.updateTarget)), ['lithium-0.14.jar']);
+    await confirm.getByRole('button', { name: 'Update all' }).click();
+    await page.getByText('1 mod updated').waitFor();
+    await confirm.waitFor({ state: 'detached' });
+    assert.deepEqual(updateRequests.slice(1), [{ fileName: 'lithium-0.14.jar', versionId: 'lithium-015' }], 'Update all sends exactly the displayed pair');
+    await page.getByRole('row').filter({ hasText: 'lithium-0.15.jar' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Update all', exact: true }).getAttribute('aria-disabled'), 'true', 'Nothing left to update');
+    assertUniform(await rowHeights(page), 'Uniform rows after Update all');
+    await page.screenshot({ path: join(evidence, `mods-updated-all-${theme}-${width}.png`), fullPage: true });
     assert.deepEqual(errors, []);
     await page.close();
   }
