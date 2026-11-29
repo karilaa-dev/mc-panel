@@ -56,7 +56,7 @@ internal sealed class ExtensionReplacement
     public static async Task<ExtensionReplacement> BeginAsync(
         string journal, Guid serverId, string root, string folder, VelocitySecretScope? velocity,
         IReadOnlyList<(string Destination, string Sha512)> added, IReadOnlyList<string> replaced,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, IReadOnlyDictionary<string, string>? expectedReplaced = null)
     {
         if (Directory.Exists(journal))
             throw PanelProblems.Conflict("RECOVERY_REQUIRED", "An earlier replacement of these files still needs recovery.");
@@ -70,7 +70,15 @@ internal sealed class ExtensionReplacement
                 var backupName = $"{replacedFiles.Count}.jar";
                 var backup = Path.Combine(backups, backupName);
                 await CopyDurablyAsync(path, backup, cancellationToken);
-                replacedFiles.Add(new(Path.GetFileName(path), await ExtensionDirectory.Sha512Async(backup, cancellationToken), backupName));
+                var name = Path.GetFileName(path);
+                var hash = await ExtensionDirectory.Sha512Async(backup, cancellationToken);
+                // The saved copy is exactly what will be replaced. When it is not the content the plan
+                // was made for, the file changed outside the panel (possibly keeping its size and time).
+                if (expectedReplaced is not null &&
+                    (!expectedReplaced.TryGetValue(name, out var expected) ||
+                     !string.Equals(expected, hash, StringComparison.OrdinalIgnoreCase)))
+                    throw new ExtensionContentChangedException(name, hash);
+                replacedFiles.Add(new(name, hash, backupName));
             }
             ServerImportService.FlushJournalDirectory(backups);
             var replacement = new ExtensionReplacement(journal, root, new Manifest(
@@ -370,4 +378,12 @@ internal sealed class ExtensionReplacementRecoveryException(string journal, IRea
 {
     public string Journal { get; } = journal;
     public IReadOnlyList<string> Problems { get; } = problems;
+}
+
+/// <summary>A file chosen for replacement no longer holds the content its plan was made for. Nothing has moved.</summary>
+internal sealed class ExtensionContentChangedException(string fileName, string actualSha512)
+    : Exception($"{fileName} changed on disk after it was indexed.")
+{
+    public string FileName { get; } = fileName;
+    public string ActualSha512 { get; } = actualSha512;
 }

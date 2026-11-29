@@ -114,7 +114,7 @@ public sealed class SchemaMigrationTests : IDisposable
         }
         Assert.Equal(3, await SchemaMigration.CheckAsync(FileName));
         await SchemaMigration.MigrateAsync(FileName);
-        Assert.Equal(4, await SchemaMigration.CheckAsync(FileName));
+        Assert.Equal(SchemaMigration.CurrentVersion, await SchemaMigration.CheckAsync(FileName));
         await using var db = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={FileName};Pooling=False").Options);
         Assert.Empty(await db.ExtensionFiles.ToListAsync());
         db.ExtensionFiles.Add(new ExtensionFileEntity { ServerId = serverId, Folder = "mods", FileName = "a.jar", Sha512 = "abc" });
@@ -122,6 +122,29 @@ public sealed class SchemaMigrationTests : IDisposable
         Assert.Equal("abc", (await db.ExtensionFiles.SingleAsync()).Sha512);
         var backup = Assert.Single(Directory.GetFiles(Path.Combine(_root, "schema-backups"), "*.db"));
         Assert.Equal(3, await SchemaMigration.CheckAsync(backup));
+    }
+
+    [Fact]
+    public async Task Project_icon_migration_keeps_indexed_files_and_leaves_their_icons_to_be_looked_up()
+    {
+        var serverId = Guid.NewGuid();
+        await using (var connection = new SqliteConnection($"Data Source={FileName};Pooling=False"))
+        {
+            await connection.OpenAsync();
+            for (var version = 1; version <= 4; version++) await ExecuteAsync(connection, SchemaMigration.Script(version));
+            await ExecuteAsync(connection, "CREATE TABLE __McPanelSchema (Version INTEGER NOT NULL PRIMARY KEY, AppliedAt TEXT NOT NULL); INSERT INTO __McPanelSchema VALUES (1,'x'),(2,'x'),(3,'x'),(4,'x');");
+            await ExecuteAsync(connection, $"INSERT INTO ExtensionFiles (ServerId, Folder, FileName, Size, ModifiedAt, Sha512, IndexedAt, ProjectId) VALUES ('{serverId.ToString().ToUpperInvariant()}', 'mods', 'a.jar', 1, 0, 'abc', 0, 'sodium');");
+        }
+        Assert.Equal(4, await SchemaMigration.CheckAsync(FileName));
+        await SchemaMigration.MigrateAsync(FileName);
+        Assert.Equal(5, await SchemaMigration.CheckAsync(FileName));
+        await using var db = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={FileName};Pooling=False").Options);
+        var row = await db.ExtensionFiles.SingleAsync();
+        Assert.Equal("sodium", row.ProjectId);
+        Assert.Null(row.ProjectIconUrl);
+        Assert.Null(row.ProjectCheckedAt);
+        var backup = Assert.Single(Directory.GetFiles(Path.Combine(_root, "schema-backups"), "*.db"));
+        Assert.Equal(4, await SchemaMigration.CheckAsync(backup));
     }
 
     [Fact]

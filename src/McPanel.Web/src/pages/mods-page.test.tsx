@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ModFileDto, ServerKind } from "@/lib/contracts"
 import { ModsPage, PluginsPage } from "@/pages/mods-page"
+import { toast } from "@/lib/toast"
 
 vi.mock("@/lib/api", () => ({ api: {
   server: vi.fn(),
@@ -23,6 +24,7 @@ vi.mock("@/lib/api", () => ({ api: {
   markExtensionUpdatesSeen: vi.fn(),
   checkExtensionUpdates: vi.fn(),
   applyExtensionUpdate: vi.fn(),
+  modIconUrl: (id: string, fileName: string, revision: string) => `/api/v1/servers/${id}/mods/icon?file=${encodeURIComponent(fileName)}&v=${encodeURIComponent(revision)}`,
 } }))
 
 const mockedApi = vi.mocked(api)
@@ -223,7 +225,7 @@ describe("ModsPage", () => {
     expect(checkbox).not.toBeChecked()
     await user.click(screen.getByRole("button", { name: "Install mod" }))
     await waitFor(() => expect(mockedApi.installModrinthMod).toHaveBeenCalledWith(
-      "server-1", "project-1", "version-1", [],
+      "server-1", "project-1", "version-1", [], false,
     ))
   })
 
@@ -257,7 +259,7 @@ describe("ModsPage", () => {
     )
     await user.click(screen.getByRole("button", { name: "Install mod" }))
     await waitFor(() => expect(mockedApi.installModrinthMod).toHaveBeenCalledWith(
-      "server-1", "project-1", "version-1", [],
+      "server-1", "project-1", "version-1", [], false,
     ))
   })
 
@@ -309,7 +311,7 @@ describe("ModsPage", () => {
     await user.click(screen.getByRole("button", { name: "Choose Example Plugin" }))
     await user.click(await screen.findByRole("button", { name: "Install plugin" }))
     await waitFor(() => expect(mockedApi.installModrinthPlugin).toHaveBeenCalledWith(
-      "server-1", "plugin-1", "version-1", ["dependency-1"],
+      "server-1", "plugin-1", "version-1", ["dependency-1"], false,
     ))
   })
 
@@ -330,7 +332,12 @@ describe("ModsPage", () => {
 
     const row = (await screen.findByText("Example Mod (+1)")).closest("tr")!
     expect(row).toHaveTextContent("1.2.3")
-    expect(row).toHaveTextContent("New · 1.3.0 available")
+    // The update is one button on the version's line: the target version and an unread mark.
+    const update = within(row).getByRole("button", { name: "Update Example Mod (+1) to 1.3.0" })
+    expect(update).toHaveTextContent("1.3.0")
+    expect(update).toHaveAttribute("aria-description", "New · 1.3.0 available")
+    expect(update).toHaveAttribute("data-update-unseen")
+    expect(update.closest("[data-row-band]")).toHaveTextContent("1.2.3")
     // Viewing the list reads the updates it shows, by file and version, which clears the sidebar indicator.
     // An update found after this list loaded is not among them and stays unread.
     await waitFor(() => expect(mockedApi.markExtensionUpdatesSeen).toHaveBeenCalledWith("server-1", [{ fileName: "example.jar", versionId: "v2" }]))
@@ -354,7 +361,7 @@ describe("ModsPage", () => {
     await waitFor(() => expect(mockedApi.mods).toHaveBeenCalledTimes(2))
   })
 
-  it("explains that a catalog install replaces the installed version of the project", async () => {
+  it("offers a neutral replacement when the installed copy's release date is unknown", async () => {
     const user = userEvent.setup()
     mockedApi.mods.mockResolvedValue([{
       ...files[0], modrinth: { status: "Pending", checkedAt: null, update: null },
@@ -371,8 +378,110 @@ describe("ModsPage", () => {
     await user.click(await screen.findByRole("button", { name: "Choose Example Project" }))
 
     const dialog = await screen.findByRole("dialog")
-    await waitFor(() => expect(dialog).toHaveTextContent("Installed: 1.0 (example.jar). Installing this version replaces it in place."))
+    await waitFor(() => expect(dialog).toHaveTextContent("Installed: 1.0 (example.jar). Replacing swaps it for this version in place."))
     expect(screen.getByRole("button", { name: "Replace mod" })).toBeVisible()
+  })
+
+  it("labels the picker action from the installed version and its release date", async () => {
+    const user = userEvent.setup()
+    const version = (id: string, versionNumber: string, publishedAt: string) => ({
+      id, projectId: "project-1", name: versionNumber, versionNumber, versionType: "release" as const, publishedAt,
+      gameVersions: ["1.21.8"], loaders: ["fabric"], fileName: `example-${versionNumber}.jar`, fileSize: 100, dependencies: [],
+      // The installed 2.0 is filtered out of this list (another Minecraft version), but it carries its own date.
+      installedVersions: [{ versionId: "installed", versionNumber: "2.0", fileName: "example-2.0.jar", publishedAt: "2026-06-01T00:00:00Z" }],
+    })
+    mockedApi.modrinthVersions.mockResolvedValue([
+      version("newer", "3.0", "2026-09-01T00:00:00Z"),
+      version("older", "1.0", "2026-01-01T00:00:00Z"),
+    ])
+    renderPage()
+
+    await user.click(await screen.findByRole("tab", { name: "Browse Modrinth" }))
+    await user.click(await screen.findByRole("button", { name: "Choose Example Project" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(await within(dialog).findByRole("button", { name: "Update mod" })).toBeVisible()
+    expect(dialog).toHaveTextContent("This version is newer; updating replaces it in place.")
+
+    await user.click(within(dialog).getByRole("combobox", { name: "Mod version" }))
+    await user.click(await screen.findByRole("option", { name: /^1\.0/ }))
+    expect(await within(dialog).findByRole("button", { name: "Downgrade mod" })).toBeVisible()
+    expect(dialog).toHaveTextContent("This version is older; downgrading replaces it in place.")
+    await user.click(within(dialog).getByRole("button", { name: "Downgrade mod" }))
+    await waitFor(() => expect(mockedApi.installModrinthMod).toHaveBeenCalledWith("server-1", "project-1", "older", [], false))
+  })
+
+  it("offers to reinstall the exact installed plugin version and sends a real reinstall", async () => {
+    const user = userEvent.setup()
+    const success = vi.spyOn(toast, "success")
+    mockedApi.modrinthSearch.mockResolvedValue({
+      projects: [{
+        id: "voicechat", slug: "simple-voice-chat", title: "Simple Voice Chat", description: "Proximity voice chat",
+        projectType: "plugin", author: "henkelmax", downloads: 500, versions: [], categories: ["velocity"], followers: 12,
+        iconUrl: "https://cdn.modrinth.com/data/voicechat/icon.png",
+      }],
+      offset: 0, limit: 20, total: 1,
+    })
+    mockedApi.modrinthVersions.mockResolvedValue([{
+      id: "velocity-2.6.26", projectId: "voicechat", name: "velocity-2.6.26", versionNumber: "velocity-2.6.26",
+      versionType: "alpha", publishedAt: "2026-11-20T00:00:00Z", gameVersions: [], loaders: ["velocity"],
+      fileName: "voicechat-velocity-2.6.26.jar", fileSize: 100, dependencies: [],
+      installedVersions: [{ versionId: "velocity-2.6.26", versionNumber: "velocity-2.6.26", fileName: "voicechat-velocity-2.6.26.jar", publishedAt: "2026-11-20T00:00:00Z" }],
+    }])
+    renderPluginsPage("Velocity")
+
+    await user.click(await screen.findByRole("tab", { name: "Browse Modrinth" }))
+    await user.click(await screen.findByRole("button", { name: "Choose Simple Voice Chat" }))
+    const dialog = await screen.findByRole("dialog")
+    const reinstall = await within(dialog).findByRole("button", { name: "Reinstall plugin" })
+    expect(dialog).toHaveTextContent("Reinstalling downloads it again and replaces the file in place.")
+    expect(within(dialog).queryByRole("button", { name: "Install plugin" })).not.toBeInTheDocument()
+    // The dialog icon is drawn at the slot's own 40px size, so it is never cropped.
+    expect(dialog.querySelector('[data-slot="dialog-icon"] [data-slot="avatar"]')).toHaveAttribute("data-size", "sm")
+    await user.click(reinstall)
+    await waitFor(() => expect(mockedApi.installModrinthPlugin).toHaveBeenCalledWith("server-1", "voicechat", "velocity-2.6.26", [], true))
+    await waitFor(() => expect(success).toHaveBeenCalledWith("Plugin reinstalled", expect.anything()))
+  })
+
+  it("truncates a long JAR name inside its cell so the stacked layout cannot wrap it", async () => {
+    const long = "create-fabric-0.5.1-j-build.1631+mc1.20.1-with-an-unusually-long-classifier-and-no-spaces-at-all.jar"
+    mockedApi.mods.mockResolvedValue([{ ...files[0], fileName: long }])
+    renderPage()
+
+    const cell = (await screen.findAllByTitle(long)).find((element) => element.tagName === "TD")!
+    const name = cell.querySelector("[data-file-name]")!
+    expect(name).toHaveTextContent(long)
+    // The cell wraps in the stacked layout; the inner block is what truncates.
+    expect(name).toHaveClass("block", "min-w-0", "truncate")
+    expect(cell).not.toHaveClass("truncate")
+  })
+
+  it("shows each file's Modrinth icon, its embedded logo, or the default glyph in a fixed box", async () => {
+    const user = userEvent.setup()
+    mockedApi.mods.mockResolvedValue([
+      { ...files[0], hasIcon: true, iconRevision: "a1b2c3d4400", modrinth: { status: "Identified", projectId: "p", versionId: "v", versionNumber: "1.2.3", checkedAt: null, update: null, iconUrl: "https://cdn.modrinth.com/data/p/icon.png" } },
+      { ...files[0], fileName: "logo.jar", hasIcon: true, iconRevision: "deadbeef9f", mods: [{ ...files[0].mods[0], name: "Logo Mod" }] },
+      files[1],
+    ])
+    renderPage()
+
+    const icon = (name: string) => screen.getAllByText(name)[0].closest("tr")!.querySelector('[data-slot="extension-icon"]')!
+    await screen.findByText("Logo Mod")
+    expect(icon("Example Mod (+1)").querySelector("img")).toHaveAttribute("src", "https://cdn.modrinth.com/data/p/icon.png")
+    expect(icon("Logo Mod").querySelector("img")).toHaveAttribute("src", "/api/v1/servers/server-1/mods/icon?file=logo.jar&v=deadbeef9f")
+    expect(icon("broken.jar")).toHaveAttribute("data-source", "fallback")
+    // A Modrinth icon that fails gives way to the logo in the JAR.
+    fireEvent.error(icon("Example Mod (+1)").querySelector("img")!)
+    expect(icon("Example Mod (+1)").querySelector("img")).toHaveAttribute("src", "/api/v1/servers/server-1/mods/icon?file=example.jar&v=a1b2c3d4400")
+    fireEvent.error(icon("Example Mod (+1)").querySelector("img")!)
+    expect(icon("Example Mod (+1)")).toHaveAttribute("data-source", "fallback")
+
+    // Contain-fit, so a wide or tall logo is shown whole rather than cropped.
+    expect(icon("Logo Mod").querySelector("img")).toHaveClass("object-contain")
+    expect(icon("Logo Mod").querySelector("img")).not.toHaveClass("object-cover")
+
+    await user.click(screen.getByRole("row", { name: /Logo Mod/ }))
+    const details = screen.getByRole("complementary", { name: "Selected mod details" })
+    expect(details.querySelector('[data-slot="extension-icon"] img')).toHaveAttribute("src", "/api/v1/servers/server-1/mods/icon?file=logo.jar&v=deadbeef9f")
   })
 
   it("shows pack drift in its own Changes tab", async () => {

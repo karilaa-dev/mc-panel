@@ -15,7 +15,8 @@ public sealed record ModrinthVersion(
     IReadOnlyList<string> Loaders, IReadOnlyList<ModrinthFile> Files,
     IReadOnlyList<ModrinthDependencyDto> Dependencies);
 public sealed record InstalledModrinthArtifact(
-    string ProjectId, string VersionId, string VersionNumber, string FileName);
+    string ProjectId, string VersionId, string VersionNumber, string FileName, DateTimeOffset? PublishedAt = null,
+    string? Sha512 = null);
 
 public sealed class ModrinthService(
     ValidatedDownloadClient http,
@@ -326,14 +327,15 @@ public sealed class ModrinthService(
     /// hashed, and only content without a cached identity is sent to Modrinth.
     /// </summary>
     public async Task<IReadOnlyList<InstalledModrinthArtifact>> InstalledArtifactsAsync(
-        Guid serverId, bool plugin, CancellationToken cancellationToken)
+        Guid serverId, bool plugin, CancellationToken cancellationToken, bool describeProjects = true)
     {
         var server = await ServerAsync(serverId, cancellationToken);
         if (ExtensionIndexService.Folder(server.Kind) != (plugin ? "plugins" : "mods")) return [];
-        var rows = await _index.IdentifyAsync(serverId, cancellationToken);
+        var rows = await _index.IdentifyAsync(serverId, cancellationToken, describeProjects);
         return rows
             .Where(x => x.ProjectId is not null && x.VersionId is not null)
-            .Select(x => new InstalledModrinthArtifact(x.ProjectId!, x.VersionId!, x.VersionNumber ?? x.VersionId!, x.FileName))
+            .Select(x => new InstalledModrinthArtifact(
+                x.ProjectId!, x.VersionId!, x.VersionNumber ?? x.VersionId!, x.FileName, x.VersionPublishedAt, x.Sha512))
             .DistinctBy(x => new { x.ProjectId, x.VersionId, x.FileName })
             .ToList();
     }
@@ -488,7 +490,7 @@ public sealed class ModrinthService(
                 group => group.Key,
                 group => (IReadOnlyList<InstalledModrinthVersionDto>)group
                     .Select(x => new InstalledModrinthVersionDto(
-                        x.VersionId, x.VersionNumber, x.FileName))
+                        x.VersionId, x.VersionNumber, x.FileName, x.PublishedAt))
                     .ToList(),
                 StringComparer.Ordinal);
         return versions.Select(version => version with

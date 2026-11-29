@@ -23,6 +23,8 @@ public sealed class ExtensionIndexService(
     public static readonly TimeSpan CheckInterval = TimeSpan.FromHours(24);
     /// <summary>A file Modrinth did not recognize is asked about again after this long.</summary>
     public static readonly TimeSpan UnlistedRetryInterval = TimeSpan.FromDays(7);
+    /// <summary>A project's cached icon, or its lack of one, is read again after this long.</summary>
+    public static readonly TimeSpan ProjectRefreshInterval = TimeSpan.FromDays(7);
     private const long MaximumIndexedBytes = 1_073_741_824;
     private static readonly string[] PaperLoaders = ["paper", "purpur", "spigot", "bukkit"];
 
@@ -118,13 +120,18 @@ public sealed class ExtensionIndexService(
             .ToList();
     }
 
-    /// <summary>Reconciles, asks Modrinth about unidentified content, and returns the current rows.</summary>
-    public async Task<IReadOnlyList<ExtensionFileEntity>> IdentifyAsync(Guid serverId, CancellationToken cancellationToken)
+    /// <summary>
+    /// Reconciles, asks Modrinth about unidentified content, and returns the current rows. With
+    /// <paramref name="describeProjects"/> it also looks up project icons; a caller that holds the
+    /// server lock passes false so that lock never waits on that extra request.
+    /// </summary>
+    public async Task<IReadOnlyList<ExtensionFileEntity>> IdentifyAsync(
+        Guid serverId, CancellationToken cancellationToken, bool describeProjects = true)
     {
         var rows = await ReconcileAsync(serverId, cancellationToken);
         var now = _clock.GetUtcNow();
         var pending = rows.Where(x => NeedsIdentity(x, now)).Select(x => x.Sha512).Distinct(StringComparer.Ordinal).ToList();
-        if (pending.Count == 0) return rows;
+        if (pending.Count == 0) return describeProjects ? await DescribeProjectsAsync(serverId, rows, cancellationToken) : rows;
 
         var found = new Dictionary<string, ModrinthVersion>(StringComparer.OrdinalIgnoreCase);
         foreach (var chunk in pending.Chunk(100))
@@ -137,20 +144,122 @@ public sealed class ExtensionIndexService(
                 found[hash] = version;
         }
 
+        List<ExtensionFileEntity> current;
+        // The index lock is not reentrant: release it and the context before the project lookup,
+        // which makes its own network call and takes the lock again for its write.
+        using (await _indexLock.AcquireAsync(serverId, cancellationToken))
+        await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
+        {
+            current = await RowsAsync(db, serverId, rows, cancellationToken);
+            var identifiedAt = _clock.GetUtcNow();
+            foreach (var row in current.Where(x => pending.Contains(x.Sha512, StringComparer.Ordinal) && NeedsIdentity(x, identifiedAt)))
+            {
+                ClearIdentity(row);
+                row.IdentifiedAt = identifiedAt;
+                if (!found.TryGetValue(row.Sha512, out var version)) continue;
+                SetIdentity(row, version);
+            }
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        var ordered = current.OrderBy(x => x.FileName, StringComparer.OrdinalIgnoreCase).ToList();
+        return describeProjects ? await DescribeProjectsAsync(serverId, ordered, cancellationToken) : ordered;
+    }
+
+    /// <summary>
+    /// Reads the icon of each identified project the index has not described yet, in one batch. The
+    /// icon is decoration: when Modrinth cannot answer, the rows are returned as they are and asked
+    /// about again next time.
+    /// </summary>
+    private async Task<IReadOnlyList<ExtensionFileEntity>> DescribeProjectsAsync(
+        Guid serverId, IReadOnlyList<ExtensionFileEntity> rows, CancellationToken cancellationToken)
+    {
+        var now = _clock.GetUtcNow();
+        var projectIds = rows.Where(x => x.ProjectId is not null && NeedsDescription(x, now))
+            .Select(x => x.ProjectId!).Distinct(StringComparer.Ordinal).ToList();
+        if (projectIds.Count == 0) return rows;
+        var icons = new Dictionary<string, string?>(StringComparer.Ordinal);
+        try
+        {
+            foreach (var chunk in projectIds.Chunk(100))
+            {
+                using var json = await http.JsonAsync(
+                    new Uri("https://api.modrinth.com/v2/projects?ids=" + Uri.EscapeDataString(JsonSerializer.Serialize(chunk))),
+                    cancellationToken, DownloadPolicy.Modrinth);
+                if (json.RootElement.ValueKind != JsonValueKind.Array) continue;
+                // A project Modrinth no longer lists is recorded without an icon rather than asked about again.
+                foreach (var id in chunk) icons[id] = null;
+                foreach (var project in json.RootElement.EnumerateArray())
+                {
+                    if (project.ValueKind != JsonValueKind.Object ||
+                        !project.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String) continue;
+                    icons[id.GetString()!] = project.TryGetProperty("icon_url", out var icon) && icon.ValueKind == JsonValueKind.String
+                        ? SafeIconUrl(icon.GetString())
+                        : null;
+                }
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger?.LogInformation(exception, "Could not read Modrinth project icons for server {ServerId}", serverId);
+            return rows;
+        }
+        if (icons.Count == 0) return rows;
+
         using var _ = await _indexLock.AcquireAsync(serverId, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var current = await RowsAsync(db, serverId, rows, cancellationToken);
-        var identifiedAt = _clock.GetUtcNow();
-        foreach (var row in current.Where(x => pending.Contains(x.Sha512, StringComparer.Ordinal) && NeedsIdentity(x, identifiedAt)))
+        var checkedAt = _clock.GetUtcNow();
+        foreach (var row in current)
         {
-            ClearIdentity(row);
-            row.IdentifiedAt = identifiedAt;
-            if (!found.TryGetValue(row.Sha512, out var version)) continue;
-            SetIdentity(row, version);
+            // Only a row that still names a project that was asked about, and still needs it, takes the answer.
+            if (row.ProjectId is null || !NeedsDescription(row, checkedAt) || !icons.TryGetValue(row.ProjectId, out var icon)) continue;
+            row.ProjectIconUrl = icon;
+            row.ProjectCheckedAt = checkedAt;
         }
         await db.SaveChangesAsync(cancellationToken);
         return current.OrderBy(x => x.FileName, StringComparer.OrdinalIgnoreCase).ToList();
     }
+
+    /// <summary>
+    /// Describes the projects of rows that have none yet, outside every lock the caller may hold.
+    /// An installer calls this after its durable commit; failures only postpone the icon.
+    /// </summary>
+    public async Task DescribeInstalledAsync(Guid serverId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var server = await ServerAsync(serverId, cancellationToken);
+            var folder = Folder(server.Kind);
+            if (folder is null) return;
+            List<ExtensionFileEntity> rows;
+            await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
+                rows = await db.ExtensionFiles.AsNoTracking()
+                    .Where(x => x.ServerId == serverId && x.Folder == folder && x.ProjectId != null)
+                    .ToListAsync(cancellationToken);
+            var now = _clock.GetUtcNow();
+            rows = rows.Where(x => NeedsDescription(x, now)).ToList();
+            if (rows.Count > 0) await DescribeProjectsAsync(serverId, rows, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger?.LogInformation(exception, "Could not describe installed extensions for server {ServerId}", serverId);
+        }
+    }
+
+    /// <summary>The longest icon address the index stores (the column's limit).</summary>
+    internal const int MaximumIconUrlLength = 512;
+
+    /// <summary>
+    /// Only an absolute HTTPS address is shown as an image; anything else falls back to the default
+    /// icon. The canonical form is what is stored, so it must fit the column too.
+    /// </summary>
+    internal static string? SafeIconUrl(string? value) =>
+        value is { Length: > 0 and <= MaximumIconUrlLength } &&
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
+        string.IsNullOrEmpty(uri.UserInfo) &&
+        uri.AbsoluteUri is { Length: <= MaximumIconUrlLength } canonical
+            ? canonical
+            : null;
 
     /// <summary>
     /// Reconciles, identifies, and checks identified files for a newer compatible version when
@@ -297,6 +406,11 @@ public sealed class ExtensionIndexService(
             var existing = await db.ExtensionFiles
                 .Where(x => x.ServerId == serverId && x.Folder == folder && names.Contains(x.FileName))
                 .ToListAsync(cancellationToken);
+            // A replaced file's project keeps its icon, so a reinstall or update shows it at once.
+            var projects = await db.ExtensionFiles.AsNoTracking()
+                .Where(x => x.ServerId == serverId && x.Folder == folder && x.ProjectCheckedAt != null)
+                .Select(x => new { x.ProjectId, x.ProjectIconUrl, x.ProjectCheckedAt })
+                .ToListAsync(cancellationToken);
             db.ExtensionFiles.RemoveRange(existing);
             await db.SaveChangesAsync(cancellationToken);
             var now = _clock.GetUtcNow();
@@ -310,6 +424,12 @@ public sealed class ExtensionIndexService(
                     Sha512 = file.Sha512.ToLowerInvariant(), IndexedAt = now, IdentifiedAt = now
                 };
                 SetIdentity(row, version);
+                var project = projects.FirstOrDefault(x => x.ProjectId == row.ProjectId);
+                if (project is not null)
+                {
+                    row.ProjectIconUrl = project.ProjectIconUrl;
+                    row.ProjectCheckedAt = project.ProjectCheckedAt;
+                }
                 db.ExtensionFiles.Add(row);
             }
             await db.SaveChangesAsync(cancellationToken);
@@ -317,6 +437,31 @@ public sealed class ExtensionIndexService(
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             logger?.LogWarning(exception, "Could not record installed extension files for server {ServerId}; the next scan will index them", serverId);
+        }
+    }
+
+    /// <summary>
+    /// Records content found on disk that the index did not know about, for a file whose size and
+    /// modification time did not change. The file loses its cached identity and is identified again.
+    /// </summary>
+    public async Task RecordChangedAsync(
+        Guid serverId, string folder, string fileName, string sha512, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var _ = await _indexLock.AcquireAsync(serverId, cancellationToken);
+            await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+            var row = await db.ExtensionFiles.SingleOrDefaultAsync(
+                x => x.ServerId == serverId && x.Folder == folder && x.FileName == fileName, cancellationToken);
+            if (row is null || row.Sha512.Equals(sha512, StringComparison.OrdinalIgnoreCase)) return;
+            row.Sha512 = sha512.ToLowerInvariant();
+            row.IndexedAt = _clock.GetUtcNow();
+            ClearIdentity(row);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger?.LogWarning(exception, "Could not record changed content of {FileName} for server {ServerId}", fileName, serverId);
         }
     }
 
@@ -331,7 +476,10 @@ public sealed class ExtensionIndexService(
             row.ProjectId, row.VersionId, row.VersionNumber, current ? row.CheckedAt : null,
             !current || row.LatestVersionId is null ? null : new ExtensionUpdateDto(
                 row.LatestVersionId, row.LatestVersionNumber ?? row.LatestVersionId,
-                row.LatestVersionName, row.LatestPublishedAt, row.SeenVersionId == row.LatestVersionId));
+                row.LatestVersionName, row.LatestPublishedAt, row.SeenVersionId == row.LatestVersionId))
+        {
+            IconUrl = row.ProjectId is null ? null : row.ProjectIconUrl
+        };
     }
 
     /// <summary>
@@ -368,6 +516,13 @@ public sealed class ExtensionIndexService(
         !candidate.Files.Any(x => x.Sha512.Equals(row.Sha512, StringComparison.OrdinalIgnoreCase)) &&
         candidate.Files.Any(x => x.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)) &&
         (row.VersionPublishedAt is null || candidate.PublishedAt > row.VersionPublishedAt);
+
+    /// <summary>
+    /// A project's icon is read once and again after <see cref="ProjectRefreshInterval"/>, so changed
+    /// art, or art added to a project that had none, replaces the cached answer.
+    /// </summary>
+    private static bool NeedsDescription(ExtensionFileEntity row, DateTimeOffset now) =>
+        row.ProjectCheckedAt is null || now - row.ProjectCheckedAt.Value >= ProjectRefreshInterval;
 
     private static bool NeedsIdentity(ExtensionFileEntity row, DateTimeOffset now) =>
         row.IdentifiedAt is null || row.ProjectId is null && now - row.IdentifiedAt.Value >= UnlistedRetryInterval;
@@ -426,6 +581,8 @@ public sealed class ExtensionIndexService(
         target.LatestVersionName = source.LatestVersionName;
         target.LatestPublishedAt = source.LatestPublishedAt;
         target.SeenVersionId = source.SeenVersionId;
+        target.ProjectIconUrl = source.ProjectIconUrl;
+        target.ProjectCheckedAt = source.ProjectCheckedAt;
     }
 
     private static void ClearIdentity(ExtensionFileEntity row)
@@ -439,6 +596,8 @@ public sealed class ExtensionIndexService(
         row.VersionPublishedAt = null;
         row.CheckedAt = null;
         row.CheckedFor = null;
+        row.ProjectIconUrl = null;
+        row.ProjectCheckedAt = null;
         ClearLatest(row);
     }
 

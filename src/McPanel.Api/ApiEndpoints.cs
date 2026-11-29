@@ -92,6 +92,14 @@ public static partial class ApiEndpoints
         api.MapGet("/servers/{id:guid}/players/{uuid}/inventory/backups/{backupId:guid}", (Guid id, string uuid, Guid backupId, PlayerInventoryService service, CancellationToken token) => service.PreviewBackupAsync(id, uuid, backupId, token));
         api.MapPost("/servers/{id:guid}/players/{uuid}/inventory/backups/{backupId:guid}/restore", (Guid id, string uuid, Guid backupId, RestorePlayerInventoryRequest request, PlayerInventoryService service, CancellationToken token) => service.RestoreAsync(id, uuid, backupId, request, token));
         api.MapGet("/servers/{id:guid}/mods", (Guid id, ModMetadataService service, CancellationToken token) => service.ListAsync(id, token));
+        api.MapGet("/servers/{id:guid}/mods/icon", async (Guid id, string? file, ModMetadataService service, HttpContext context, CancellationToken token) =>
+        {
+            var (content, type) = await service.ReadIconAsync(id, file ?? "", token);
+            // The client's URL carries the logo's revision, so a cached copy always matches it.
+            context.Response.Headers.CacheControl = "private, max-age=86400";
+            context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            return Results.File(content, type);
+        });
         api.MapPost("/servers/{id:guid}/mods/modrinth", async (
             Guid id, InstallModrinthModRequest request, ModrinthModInstallerService service,
             CancellationToken token) =>

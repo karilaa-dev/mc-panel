@@ -210,6 +210,113 @@ public sealed class ModMetadataServiceTests : IDisposable
         Assert.Empty(await service.ListAsync(serverId, CancellationToken.None));
     }
 
+    private static readonly byte[] Png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+    private static readonly byte[] Jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 4, 5, 6];
+
+    [Fact]
+    public async Task Serves_the_logo_a_mod_names_in_its_metadata_and_nothing_else()
+    {
+        var (service, paths, serverId) = CreateService(ServerKind.Fabric);
+        var mods = Path.Combine(paths.Instance(serverId), "mods");
+        // Fabric may list several sizes; the largest is used.
+        CreateBinaryJar(Path.Combine(mods, "sized.jar"),
+            ("fabric.mod.json", """{"id":"sized","version":"1","icon":{"16":"assets/sized/small.png","128":"assets/sized/large.png"}}"""u8.ToArray()),
+            ("assets/sized/small.png", Jpeg), ("assets/sized/large.png", Png));
+        CreateBinaryJar(Path.Combine(mods, "forge-logo.jar"),
+            ("META-INF/mods.toml", "modLoader=\"javafml\"\nloaderVersion=\"[1,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"logo\"\nversion=\"1\"\nlogoFile=\"logo.jpg\"\n"u8.ToArray()),
+            ("logo.jpg", Jpeg));
+        // A named entry that is missing, not an image type, or not image bytes is never served.
+        CreateBinaryJar(Path.Combine(mods, "missing.jar"), ("fabric.mod.json", """{"id":"missing","version":"1","icon":"gone.png"}"""u8.ToArray()));
+        CreateBinaryJar(Path.Combine(mods, "script.jar"),
+            ("fabric.mod.json", """{"id":"script","version":"1","icon":"icon.svg"}"""u8.ToArray()), ("icon.svg", "<svg/>"u8.ToArray()));
+        CreateBinaryJar(Path.Combine(mods, "fake.jar"),
+            ("fabric.mod.json", """{"id":"fake","version":"1","icon":"icon.png"}"""u8.ToArray()), ("icon.png", "<html>"u8.ToArray()));
+        CreateBinaryJar(Path.Combine(mods, "plain.jar"), ("fabric.mod.json", """{"id":"plain","version":"1"}"""u8.ToArray()));
+
+        var files = (await service.ListAsync(serverId, CancellationToken.None)).ToDictionary(x => x.FileName);
+        Assert.True(files["sized.jar"].HasIcon);
+        Assert.True(files["forge-logo.jar"].HasIcon);
+        Assert.True(files["fake.jar"].HasIcon);
+        Assert.False(files["missing.jar"].HasIcon);
+        Assert.False(files["script.jar"].HasIcon);
+        Assert.False(files["plain.jar"].HasIcon);
+
+        var sized = await service.ReadIconAsync(serverId, "sized.jar", CancellationToken.None);
+        Assert.Equal("image/png", sized.ContentType);
+        Assert.Equal(Png, sized.Content);
+        var forge = await service.ReadIconAsync(serverId, "forge-logo.jar", CancellationToken.None);
+        Assert.Equal("image/jpeg", forge.ContentType);
+        Assert.Equal(Jpeg, forge.Content);
+        foreach (var name in new[] { "fake.jar", "missing.jar", "script.jar", "plain.jar", "absent.jar" })
+        {
+            var missing = await Assert.ThrowsAsync<PanelException>(() => service.ReadIconAsync(serverId, name, CancellationToken.None));
+            Assert.Equal(404, missing.StatusCode);
+        }
+        // Only plain JAR names inside mods/ are opened.
+        foreach (var name in new[] { "../sized.jar", "sub/sized.jar", "sized.png" })
+            await Assert.ThrowsAsync<PanelException>(() => service.ReadIconAsync(serverId, name, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task An_icon_size_map_uses_the_largest_plain_positive_size_only()
+    {
+        var (service, paths, serverId) = CreateService(ServerKind.Fabric);
+        var mods = Path.Combine(paths.Instance(serverId), "mods");
+        // "+512", " 256", "-1024", "0", "1e3", "1,024" and an Arabic-Indic digit are not sizes.
+        CreateBinaryJar(Path.Combine(mods, "sizes.jar"),
+            ("fabric.mod.json", """
+                {"id":"sizes","version":"1","icon":{"+512":"plus.png"," 256":"space.png","-1024":"negative.png","0":"zero.png",
+                 "1e3":"exp.png","1,024":"group.png","٣٢":"arabic.png","32":"small.png","64":"large.png","99999999999":"overflow.png"}}
+                """u8.ToArray()),
+            ("plus.png", Jpeg), ("space.png", Jpeg), ("negative.png", Jpeg), ("zero.png", Jpeg), ("exp.png", Jpeg),
+            ("group.png", Jpeg), ("arabic.png", Jpeg), ("overflow.png", Jpeg), ("small.png", Jpeg), ("large.png", Png));
+        var icon = await service.ReadIconAsync(serverId, "sizes.jar", CancellationToken.None);
+        Assert.Equal("image/png", icon.ContentType);
+        Assert.Equal(Png, icon.Content);
+
+        // Only invalid keys: no icon at all.
+        CreateBinaryJar(Path.Combine(mods, "none.jar"),
+            ("fabric.mod.json", """{"id":"none","version":"1","icon":{"-1":"a.png","0":"a.png"}}"""u8.ToArray()), ("a.png", Png));
+        var files = (await service.ListAsync(serverId, CancellationToken.None)).ToDictionary(x => x.FileName);
+        Assert.False(files["none.jar"].HasIcon);
+        Assert.Null(files["none.jar"].IconRevision);
+    }
+
+    [Fact]
+    public async Task The_icon_revision_follows_the_logo_bytes_even_when_the_jar_keeps_its_name_and_size()
+    {
+        var (service, paths, serverId) = CreateService(ServerKind.Fabric);
+        var jar = Path.Combine(paths.Instance(serverId), "mods", "art.jar");
+        byte[] Art(byte b) => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, b, b, b];
+        var metadata = """{"id":"art","version":"1","icon":"icon.png"}"""u8.ToArray();
+        CreateBinaryJar(jar, ("fabric.mod.json", metadata), ("icon.png", Art(1)));
+        var first = Assert.Single(await service.ListAsync(serverId, CancellationToken.None));
+        var size = new FileInfo(jar).Length;
+        var time = File.GetLastWriteTimeUtc(jar);
+        File.Delete(jar);
+        CreateBinaryJar(jar, ("fabric.mod.json", metadata), ("icon.png", Art(2)));
+        File.SetLastWriteTimeUtc(jar, time);
+        Assert.Equal(size, new FileInfo(jar).Length);
+        var second = Assert.Single(await service.ListAsync(serverId, CancellationToken.None));
+        Assert.True(first.HasIcon && second.HasIcon);
+        Assert.NotNull(first.IconRevision);
+        Assert.NotEqual(first.IconRevision, second.IconRevision);
+        Assert.Equal(Art(2), (await service.ReadIconAsync(serverId, "art.jar", CancellationToken.None)).Content);
+        // Unchanged content keeps its revision.
+        Assert.Equal(second.IconRevision, Assert.Single(await service.ListAsync(serverId, CancellationToken.None)).IconRevision);
+    }
+
+    private static void CreateBinaryJar(string path, params (string Path, byte[] Content)[] entries)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        foreach (var item in entries)
+        {
+            using var stream = archive.CreateEntry(item.Path).Open();
+            stream.Write(item.Content);
+        }
+    }
+
     private (ModMetadataService Service, PanelPaths Paths, Guid ServerId) CreateService(ServerKind kind, int maxArchiveEntries = 20_000)
     {
         var suffix = Guid.NewGuid().ToString("N");

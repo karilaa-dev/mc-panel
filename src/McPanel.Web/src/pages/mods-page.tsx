@@ -15,6 +15,7 @@ import { HintButton } from "@/components/controls"
 import { EmptyState, ErrorBanner, SectionSkeleton, Skeleton } from "@/components/feedback"
 import { Sheet } from "@/components/modal"
 import { ModrinthBrowser } from "@/components/modrinth-browser"
+import { ExtensionIcon } from "@/components/extension-icon"
 import { Page } from "@/components/page"
 import { DetailList, Section } from "@/components/section"
 
@@ -74,27 +75,59 @@ const keepInside = {
   onKeyDown: (event: KeyboardEvent) => event.stopPropagation(),
 }
 
-/** The available version beside the installed one, with the action that applies it. */
+/**
+ * The available version beside the installed one, with the action that applies it. In a row it is
+ * one compact button naming the target version, on the installed version's line, so a row with an
+ * update is exactly as tall as one without.
+ */
 function UpdateControl({ file, action, layout = "row" }: { file: ModFileDto; action: UpdateAction; layout?: "row" | "details" }) {
   const update = file.modrinth?.update
   if (!update) return null
   const name = primaryName(file)
   const applying = action.applyingFile === file.fileName
-  return <span className={cn("flex flex-wrap items-center gap-2", layout === "row" && "mt-1")} {...keepInside}>
-    {layout === "row" && <Badge variant={update.seen ? "outline" : "info"} className="max-w-full [overflow-wrap:anywhere]">
-      {update.seen ? "" : "New · "}{update.versionNumber} available
-    </Badge>}
+  const label = `Update ${name} to ${update.versionNumber}`
+  if (layout === "row") return <span className="flex min-w-0 shrink items-center" {...keepInside}>
     <HintButton
       size="sm"
-      variant={layout === "details" ? "primary" : "secondary"}
+      variant="secondary"
+      icon={ArrowUpIcon}
+      loading={applying}
+      disabled={action.disabled || Boolean(action.applyingFile)}
+      hint={action.hint ?? `${update.seen ? "" : "New · "}${update.versionNumber} available`}
+      aria-label={label}
+      data-update-unseen={update.seen ? undefined : ""}
+      onClick={() => action.apply(file)}
+      className={cn("max-w-full min-w-0", !update.seen && "ring-kumo-brand/60 text-kumo-link")}
+    >
+      <span className="min-w-0 truncate">{update.versionNumber}</span>
+      {!update.seen && <span className="size-1.5 shrink-0 rounded-full bg-kumo-brand" aria-hidden="true" />}
+    </HintButton>
+  </span>
+  return <span className="flex flex-wrap items-center gap-2" {...keepInside}>
+    <HintButton
+      size="sm"
+      variant="primary"
       icon={ArrowUpIcon}
       loading={applying}
       disabled={action.disabled || Boolean(action.applyingFile)}
       hint={action.hint}
-      aria-label={`Update ${name} to ${update.versionNumber}`}
+      aria-label={label}
       onClick={() => action.apply(file)}
     >Update</HintButton>
   </span>
+}
+
+/** The selected file's icon beside its name, at the size dialogs use. */
+function DetailsTitle({ serverId, file, kind }: { serverId: string; file: ModFileDto; kind: ExtensionKind }) {
+  return <span className="flex min-w-0 items-center gap-3">
+    <ExtensionIcon serverId={serverId} file={file} kind={kind} size="md" />
+    <span className="min-w-0 [overflow-wrap:anywhere]">{primaryName(file)}</span>
+  </span>
+}
+
+/** A file name on one line; the full name stays in the title and under Source file. */
+function FileNameLine({ fileName }: { fileName: string }) {
+  return <span data-file-name className="block min-w-0 truncate" title={fileName}>{fileName}</span>
 }
 
 function DetailsContent({ file, kind, action }: { file: ModFileDto; kind: ExtensionKind; action: UpdateAction }) {
@@ -306,8 +339,9 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
           </>}
           flush
         >
-          <Table className="record-table">
-            <Table.Header><Table.Row><th scope="col" className="w-[29%]">{kind === "plugin" ? "Plugin" : "Mod"}</th><th scope="col">File name</th><th scope="col">Version</th><th scope="col">File size</th></Table.Row></Table.Header>
+          {/* Fixed column shares let long names, file names and versions truncate instead of widening the table. */}
+          <Table className="record-table table-fixed">
+            <Table.Header><Table.Row><th scope="col" className="w-[32%]">{kind === "plugin" ? "Plugin" : "Mod"}</th><th scope="col" className="w-[25%]">File name</th><th scope="col" className="w-[29%]">Version</th><th scope="col" className="w-[14%]">File size</th></Table.Row></Table.Header>
             <Table.Body>{inventory.data.map((file) => {
               const active = selectedFile === file.fileName
               return <Table.Row
@@ -319,9 +353,22 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
                 onClick={() => select(file)}
                 onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(file) } }}
               >
-                <Table.Cell data-field="title" className="min-w-40 font-medium"><span className="flex flex-wrap items-center gap-x-4 gap-y-1"><span className="min-w-0 [overflow-wrap:anywhere]">{primaryName(file)}</span>{file.status !== "Parsed" && <StatusBadge status={file.status} />}</span></Table.Cell>
-                <Table.Cell data-label="File name" data-field="wide" className="max-w-56 truncate font-mono text-xs text-kumo-subtle" title={file.fileName}>{file.fileName}</Table.Cell>
-                <Table.Cell data-label="Version"><span className="whitespace-nowrap">{primaryVersion(file)}</span><UpdateControl file={file} action={updateAction} /></Table.Cell>
+                {/* Every cell holds one line inside a fixed 32px band, so rows keep one height with or without an update. */}
+                <Table.Cell data-field="title" className="font-medium">
+                  <span data-row-band className="flex h-8 min-w-0 items-center gap-3">
+                    <ExtensionIcon serverId={serverId} file={file} kind={kind} />
+                    <span className="min-w-0 truncate" title={primaryName(file)}>{primaryName(file)}</span>
+                    {file.status !== "Parsed" && <span className="shrink-0"><StatusBadge status={file.status} /></span>}
+                  </span>
+                </Table.Cell>
+                {/* The inner span truncates: in the stacked layout the cell itself wraps, so it cannot. */}
+                <Table.Cell data-label="File name" data-field="wide" className="font-mono text-xs text-kumo-subtle" title={file.fileName}><span data-file-name className="block min-w-0 truncate">{file.fileName}</span></Table.Cell>
+                <Table.Cell data-label="Version" data-field="wide">
+                  <span data-row-band className="flex h-8 min-w-0 items-center gap-2">
+                    <span className="min-w-0 truncate" title={primaryVersion(file)}>{primaryVersion(file)}</span>
+                    <UpdateControl file={file} action={updateAction} />
+                  </span>
+                </Table.Cell>
                 <Table.Cell data-label="File size" className="whitespace-nowrap tabular-nums">{fileSize(file.size)}</Table.Cell>
               </Table.Row>
             })}</Table.Body>
@@ -354,7 +401,7 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       {tab === "installed" && <div className={cn("grid min-w-0 items-start gap-6", selected && !showDetailsInSheet && "lg:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]")}>
         <div className="min-w-0">{list}</div>
         {!showDetailsInSheet && selected && <aside className="min-w-0 lg:sticky lg:top-[calc(var(--panel-header-height,3.5rem)+1rem)]" aria-label={`Selected ${kind} details`}>
-          <Section title={primaryName(selected)} description={selected.fileName} actions={<StatusBadge status={selected.status} />}>
+          <Section title={<DetailsTitle serverId={serverId} file={selected} kind={kind} />} description={<FileNameLine fileName={selected.fileName} />} actions={<StatusBadge status={selected.status} />}>
             <DetailsContent file={selected} kind={kind} action={updateAction} />
           </Section>
         </aside>}
@@ -362,7 +409,7 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       {tab === "browse" && server.data && canBrowse && <ModrinthBrowser serverId={serverId} server={server.data} kind={kind} />}
       {tab === "changes" && kind === "mod" && <ChangesTab serverId={serverId} />}
     </div>
-    {showDetailsInSheet && <Sheet side="right" open={sheetOpen && Boolean(selected)} onOpenChange={setSheetOpen} title={sheetFile ? primaryName(sheetFile) : `${title} details`} description={sheetFile?.fileName}>
+    {showDetailsInSheet && <Sheet side="right" open={sheetOpen && Boolean(selected)} onOpenChange={setSheetOpen} title={sheetFile ? <DetailsTitle serverId={serverId} file={sheetFile} kind={kind} /> : `${title} details`} description={sheetFile && <FileNameLine fileName={sheetFile.fileName} />}>
       {sheetFile && <><div><StatusBadge status={sheetFile.status} /></div><DetailsContent file={sheetFile} kind={kind} action={updateAction} /></>}
     </Sheet>}
   </Page>

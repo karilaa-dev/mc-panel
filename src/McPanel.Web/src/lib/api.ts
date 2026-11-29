@@ -365,21 +365,26 @@ export const api = {
     projectId: string,
     versionId: string,
     selectedDependencyProjectIds: string[] = [],
+    reinstall = false,
   ) =>
     request<JobDto>(`${serverPath(id)}/mods/modrinth`, {
       method: "POST",
-      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds }),
+      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall }),
     }),
   installModrinthPlugin: (
     id: string,
     projectId: string,
     versionId: string,
     selectedDependencyProjectIds: string[] = [],
+    reinstall = false,
   ) =>
     request<JobDto>(`${serverPath(id)}/plugins/modrinth`, {
       method: "POST",
-      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds }),
+      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall }),
     }),
+  /** The logo a mod JAR embeds; only meaningful when the inventory reports `hasIcon`. */
+  modIconUrl: (id: string, fileName: string, revision: string) =>
+    `${API_BASE}${serverPath(id)}/mods/icon?file=${encodeURIComponent(fileName)}&v=${encodeURIComponent(revision)}`,
   extensionUpdates: (id: string) =>
     request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates`),
   /** Records the updates that were shown, by file and offered version; anything found since stays unread. */

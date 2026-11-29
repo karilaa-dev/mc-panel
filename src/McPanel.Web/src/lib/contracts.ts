@@ -587,6 +587,10 @@ export interface ModFileDto {
   mods: ModDeclarationDto[]
   /** The cached Modrinth identity of this file, when the panel has indexed it. */
   modrinth?: ExtensionIdentityDto | null
+  /** True when the JAR's metadata names a PNG or JPEG logo, served by `api.modIconUrl`. */
+  hasIcon?: boolean
+  /** Changes with the embedded logo's bytes; part of the icon URL so the browser cache never shows old art. */
+  iconRevision?: string | null
 }
 
 export type ExtensionIdentityStatus = "Pending" | "Identified" | "Unlisted"
@@ -607,6 +611,8 @@ export interface ExtensionIdentityDto {
   versionNumber?: string | null
   checkedAt?: string | null
   update?: ExtensionUpdateDto | null
+  /** The Modrinth project's icon, once looked up. */
+  iconUrl?: string | null
 }
 
 /** One update shown to the administrator: the file and the version offered for it. */
@@ -673,6 +679,8 @@ export interface ModrinthDependencyDto {
     versionId: string
     versionNumber: string
     fileName: string
+    /** When the installed version was published, when known. */
+    publishedAt?: string | null
   }>
 }
 

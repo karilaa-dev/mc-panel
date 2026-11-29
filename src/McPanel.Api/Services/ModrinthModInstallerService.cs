@@ -31,9 +31,9 @@ public sealed class ModrinthModInstallerService(
         if (request is null || string.IsNullOrWhiteSpace(request.ProjectId) || string.IsNullOrWhiteSpace(request.VersionId))
             throw PanelProblems.Validation("A Modrinth project and version are required.");
         return operations.EnqueueAsync("InstallMod", serverId,
-            (_, jobId, token) => InstallAsync(
+            (_, jobId, token) => RunAsync(serverId, InstallAsync(
                 serverId, request.ProjectId, request.VersionId,
-                request.SelectedDependencyProjectIds, false, null, jobId, token),
+                request.SelectedDependencyProjectIds, false, null, jobId, token, request.Reinstall), token),
             cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(request));
     }
 
@@ -43,9 +43,9 @@ public sealed class ModrinthModInstallerService(
         if (request is null || string.IsNullOrWhiteSpace(request.ProjectId) || string.IsNullOrWhiteSpace(request.VersionId))
             throw PanelProblems.Validation("A Modrinth project and version are required.");
         return operations.EnqueueAsync("InstallPlugin", serverId,
-            (_, jobId, token) => InstallAsync(
+            (_, jobId, token) => RunAsync(serverId, InstallAsync(
                 serverId, request.ProjectId, request.VersionId,
-                request.SelectedDependencyProjectIds, true, null, jobId, token),
+                request.SelectedDependencyProjectIds, true, null, jobId, token, request.Reinstall), token),
             cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(request));
     }
 
@@ -79,9 +79,25 @@ public sealed class ModrinthModInstallerService(
         var versionId = row.LatestVersionId;
         var expected = new UpdateSource(row.FileName, row.Sha512, row.VersionId, row.VersionNumber ?? row.VersionId);
         return await operations.EnqueueAsync(plugin ? "InstallPlugin" : "InstallMod", serverId,
-            (_, jobId, token) => InstallAsync(serverId, projectId, versionId, null, plugin, expected, jobId, token),
+            (_, jobId, token) => RunAsync(serverId, InstallAsync(serverId, projectId, versionId, null, plugin, expected, jobId, token), token),
             cancellationToken,
             inputJson: System.Text.Json.JsonSerializer.Serialize(new { ProjectId = projectId, VersionId = versionId, Update = request.FileName }));
+    }
+
+    internal static readonly TimeSpan DescribeTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Runs an install, then, with the server lock released and the change already committed, looks
+    /// up the icons of newly indexed projects (dependencies included) so the inventory shows them
+    /// when the job completes. The lookup is bounded and best effort; it never fails the job.
+    /// </summary>
+    private async Task RunAsync(Guid serverId, Task install, CancellationToken cancellationToken)
+    {
+        await install;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(DescribeTimeout);
+        try { await index.DescribeInstalledAsync(serverId, timeout.Token); }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
     }
 
     private static PanelException UpdateChanged() =>
@@ -100,15 +116,17 @@ public sealed class ModrinthModInstallerService(
 
     /// <summary>
     /// Decides what to write. Another version of the requested project is replaced in place rather
-    /// than installed beside it, so a project is never present twice. An update replaces only the
-    /// file it was found for. A dependency is a library other installed files may share, so one
-    /// installed at another version is a conflict, never a replacement.
+    /// than installed beside it, so a project is never present twice. A reinstall also replaces the
+    /// copies of the same version with freshly verified bytes; without it, the same version already
+    /// installed is left alone. An update replaces only the file it was found for. A dependency is a
+    /// library other installed files may share, so one installed at another version is a conflict,
+    /// never a replacement.
     /// </summary>
     private static InstallPlan Plan(
         ModrinthVersion version, ModrinthFile file,
         IReadOnlyList<(ModrinthVersion Version, ModrinthFile File)> dependencies,
         IReadOnlyList<InstalledModrinthArtifact> installed,
-        UpdateSource? update)
+        UpdateSource? update, bool reinstall = false)
     {
         var installables = new Dictionary<string, Installable>(StringComparer.OrdinalIgnoreCase);
         var replaced = new HashSet<string>(StringComparer.Ordinal);
@@ -122,12 +140,16 @@ public sealed class ModrinthModInstallerService(
             if (installedMain.Any(x => !x.FileName.Equals(update.FileName, StringComparison.Ordinal) ||
                                        !x.VersionId.Equals(update.VersionId, StringComparison.Ordinal)))
                 throw UpdateChanged();
-            replacedMain = [new(version.ProjectId, update.VersionId, update.VersionNumber, update.FileName)];
+            replacedMain = [installedMain.FirstOrDefault() is { } current
+                ? current with { Sha512 = update.Sha512 }
+                : new(version.ProjectId, update.VersionId, update.VersionNumber, update.FileName, Sha512: update.Sha512)];
             candidates.Add(new(version, file));
         }
         else
         {
-            replacedMain = installedMain.Where(x => !x.VersionId.Equals(version.Id, StringComparison.Ordinal)).ToList();
+            replacedMain = reinstall
+                ? installedMain
+                : installedMain.Where(x => !x.VersionId.Equals(version.Id, StringComparison.Ordinal)).ToList();
             if (installedMain.Count == replacedMain.Count) candidates.Add(new(version, file));
         }
         replaced.UnionWith(replacedMain.Select(x => x.FileName));
@@ -161,7 +183,7 @@ public sealed class ModrinthModInstallerService(
         Guid serverId, string projectId, string versionId,
         IReadOnlyCollection<string>? selectedDependencyProjectIds,
         bool plugin, UpdateSource? update, Guid jobId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool reinstall = false)
     {
         var artifact = plugin ? "plugin" : "mod";
         var folder = plugin ? "plugins" : "mods";
@@ -174,7 +196,8 @@ public sealed class ModrinthModInstallerService(
                 ? await modrinth.ResolvePluginAsync(serverId, projectId, versionId, cancellationToken)
                 : await modrinth.ResolveModAsync(serverId, projectId, versionId, cancellationToken);
             var (_, version, file) = resolved;
-            var installed = await modrinth.InstalledArtifactsAsync(serverId, plugin, cancellationToken);
+            // Icons are looked up after the install, outside the server lock.
+            var installed = await modrinth.InstalledArtifactsAsync(serverId, plugin, cancellationToken, describeProjects: false);
             var retained = new List<(string ProjectId, string VersionId)>();
             IReadOnlyList<(ModrinthVersion Version, ModrinthFile File)> selectedDependencies;
             if (update is not null)
@@ -188,7 +211,7 @@ public sealed class ModrinthModInstallerService(
             else
                 selectedDependencies = await modrinth.ResolveDependenciesAsync(
                     serverId, version, selectedDependencyProjectIds, plugin, cancellationToken);
-            var plan = Plan(version, file, selectedDependencies, installed, update);
+            var plan = Plan(version, file, selectedDependencies, installed, update, reinstall);
             var installables = plan.Installables;
             long combinedSize = 0;
             try
@@ -239,10 +262,10 @@ public sealed class ModrinthModInstallerService(
             if (plugin ? ModrinthService.PluginLoader(server.Kind) is null : ModrinthService.Loader(server.Kind) is null)
                 throw PanelProblems.Validation($"This server does not support Modrinth {artifact}s.");
             // The folder may have changed while files downloaded; plan again against what is there now.
-            var currentInstalled = await modrinth.InstalledArtifactsAsync(serverId, plugin, cancellationToken);
+            var currentInstalled = await modrinth.InstalledArtifactsAsync(serverId, plugin, cancellationToken, describeProjects: false);
             if (retained.Except(currentInstalled.Select(x => (x.ProjectId, x.VersionId))).Any())
                 throw PanelProblems.Conflict("UPDATE_CHANGED", "An installed dependency changed during the download. Check for updates and try again.");
-            plan = Plan(version, file, selectedDependencies, currentInstalled, update);
+            plan = Plan(version, file, selectedDependencies, currentInstalled, update, reinstall);
             if (plan.Installables.Keys.Any(name => !installables.ContainsKey(name)))
                 throw PanelProblems.Conflict("SERVER_BUSY", $"The installed {artifact}s changed during the download. Try again.");
             installables = plan.Installables;
@@ -329,8 +352,31 @@ public sealed class ModrinthModInstallerService(
                         ? $"Activating verified {artifact}"
                         : $"Activating verified {artifact} and selected dependencies",
                 cancellationToken);
-            await ActivateAsync(serverId, jobId, db, server, root, folder, velocity, directory,
-                activations.Select(x => (x.Source, x.Destination, x.Item.File.Sha512)).ToList(), replaced, cancellationToken);
+            // Each replaced file must still hold the bytes it was indexed with. The journal verifies its
+            // saved copy against this, so a change that kept the size and time is caught too.
+            var expectedReplaced = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var path in replaced)
+            {
+                var name = Path.GetFileName(path);
+                var hash = update is not null && name.Equals(update.FileName, StringComparison.Ordinal)
+                    ? update.Sha512
+                    : currentInstalled.FirstOrDefault(x => x.FileName.Equals(name, StringComparison.Ordinal))?.Sha512;
+                if (hash is null) throw UpdateChanged();
+                expectedReplaced[name] = hash;
+            }
+            try
+            {
+                await ActivateAsync(serverId, jobId, db, server, root, folder, velocity, directory,
+                    activations.Select(x => (x.Source, x.Destination, x.Item.File.Sha512)).ToList(), replaced,
+                    expectedReplaced, cancellationToken);
+            }
+            catch (ExtensionContentChangedException changed)
+            {
+                // Nothing moved. Teach the index the real content so the next attempt plans from it.
+                await index.RecordChangedAsync(serverId, folder, changed.FileName, changed.ActualSha512, CancellationToken.None);
+                throw PanelProblems.Conflict("UPDATE_CHANGED",
+                    $"{changed.FileName} changed on disk since the list was loaded. Refresh the list and try again.");
+            }
             await index.RecordInstallAsync(
                 serverId, folder, replaced.Select(Path.GetFileName).OfType<string>().ToList(),
                 activations.Select(x => (x.Destination, x.Item.Version, x.Item.File)).ToList(),
@@ -344,15 +390,29 @@ public sealed class ModrinthModInstallerService(
                       ? ""
                       : $" ({alreadyInstalledDependencyCount} already installed)");
             var previous = string.Join(", ", plan.ReplacedMain.Select(x => x.VersionNumber).Distinct(StringComparer.Ordinal));
-            await console.LogInstallAsync(serverId, plan.ReplacedMain.Count > 0
-                ? $"Updated {version.Name} from {previous} to {version.Number} from Modrinth{dependencyMessage}."
-                : $"Installed {version.Name} ({version.Number}) from Modrinth as a {artifact}{dependencyMessage}.");
+            // Classified against every copy of the project the plan saw, exactly as the browser labels it.
+            var change = Change(version, update is not null
+                ? plan.ReplacedMain
+                : currentInstalled.Where(x => x.ProjectId.Equals(version.ProjectId, StringComparison.Ordinal)).ToList());
+            await console.LogInstallAsync(serverId, change switch
+            {
+                ReplacementKind.Reinstall => $"Reinstalled {version.Name} ({version.Number}) from Modrinth{dependencyMessage}.",
+                ReplacementKind.Downgrade => $"Downgraded {version.Name} from {previous} to {version.Number} from Modrinth{dependencyMessage}.",
+                ReplacementKind.Update => $"Updated {version.Name} from {previous} to {version.Number} from Modrinth{dependencyMessage}.",
+                ReplacementKind.Replace => $"Replaced {version.Name} {previous} with {version.Number} from Modrinth{dependencyMessage}.",
+                _ => $"Installed {version.Name} ({version.Number}) from Modrinth as a {artifact}{dependencyMessage}."
+            });
             var title = char.ToUpperInvariant(artifact[0]) + artifact[1..];
-            var completedLabel = plan.ReplacedMain.Count > 0
-                ? $"{title} updated to {version.Number}"
-                : dependencyCount == 0
+            var completedLabel = change switch
+            {
+                ReplacementKind.Reinstall => $"{title} reinstalled",
+                ReplacementKind.Downgrade => $"{title} downgraded to {version.Number}",
+                ReplacementKind.Update => $"{title} updated to {version.Number}",
+                ReplacementKind.Replace => $"{title} replaced with {version.Number}",
+                _ => dependencyCount == 0
                     ? $"{title} installed"
-                    : $"{title} and selected dependencies installed";
+                    : $"{title} and selected dependencies installed"
+            };
             await operations.ProgressAsync(jobId, 95,
                 server.RestartRequired
                     ? $"{completedLabel}; restart required"
@@ -362,15 +422,36 @@ public sealed class ModrinthModInstallerService(
         finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
     }
 
+    internal enum ReplacementKind { Install, Reinstall, Update, Downgrade, Replace }
+
+    /// <summary>
+    /// How the new version relates to the installed copies of its project. The browser uses the same
+    /// rule (installAction in modrinth-browser.tsx) so the button names what the job does: no copy is
+    /// an install, only the same version a reinstall; otherwise the copies of other versions decide by
+    /// release date. Newer than all of them is an update, older than all of them a downgrade. A tie, a
+    /// mix of older and newer copies, or a missing date has no direction and is a plain replacement.
+    /// </summary>
+    internal static ReplacementKind Change(ModrinthVersion version, IReadOnlyList<InstalledModrinthArtifact> installed)
+    {
+        if (installed.Count == 0) return ReplacementKind.Install;
+        var others = installed.Where(x => !x.VersionId.Equals(version.Id, StringComparison.Ordinal)).ToList();
+        if (others.Count == 0) return ReplacementKind.Reinstall;
+        if (others.Any(x => x.PublishedAt is null)) return ReplacementKind.Replace;
+        var dates = others.Select(x => x.PublishedAt!.Value).ToList();
+        if (version.PublishedAt > dates.Max()) return ReplacementKind.Update;
+        if (version.PublishedAt < dates.Min()) return ReplacementKind.Downgrade;
+        return ReplacementKind.Replace;
+    }
+
     private async Task ActivateAsync(
         Guid serverId, Guid jobId, StateDbContext db, ServerEntity server, string root, string folder,
         VelocitySecretScope? velocity, string directory,
         IReadOnlyList<(string Source, string Destination, string Sha512)> activations, IReadOnlyList<string> replaced,
-        CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, string> expectedReplaced, CancellationToken cancellationToken)
     {
         var journal = await ExtensionReplacement.BeginAsync(
             ExtensionReplacement.PathFor(paths.Staging, serverId, jobId), serverId, root, folder, velocity,
-            activations.Select(x => (x.Destination, x.Sha512)).ToList(), replaced, cancellationToken);
+            activations.Select(x => (x.Destination, x.Sha512)).ToList(), replaced, cancellationToken, expectedReplaced);
         try
         {
             await SwapAsync(journal, activations.Select(x => (x.Source, x.Destination)).ToList(), replaced,

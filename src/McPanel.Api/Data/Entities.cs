@@ -284,6 +284,10 @@ public sealed class ExtensionFileEntity
     public DateTimeOffset? LatestPublishedAt { get; set; }
     /// <summary>The newest available version the administrator has already been shown.</summary>
     [MaxLength(64)] public string? SeenVersionId { get; set; }
+    /// <summary>The Modrinth project's icon. Null with a ProjectCheckedAt means the project has none.</summary>
+    [MaxLength(512)] public string? ProjectIconUrl { get; set; }
+    /// <summary>When the project's details were last read from Modrinth; null until then.</summary>
+    public DateTimeOffset? ProjectCheckedAt { get; set; }
 }
 
 public sealed class ConsoleLineEntity

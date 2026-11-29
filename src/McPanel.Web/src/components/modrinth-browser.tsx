@@ -5,6 +5,7 @@ import { Banner, Button, Checkbox, InputGroup, Label, LayerCard, Loader, Select,
 import { AlertTriangleFilledIcon, ExternalLinkIcon, LayoutGridIcon, MenuIcon, PackageIcon, SearchIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import type { JobDto, ModrinthProjectDto, ServerSummaryDto } from "@/lib/contracts"
+import { installAction, installActionDone, installActionVerb, type InstallAction } from "@/lib/install-action"
 import { toast } from "@/lib/toast"
 import { useRetained } from "@/hooks/use-retained"
 import { ProgressBar, SegmentedControl } from "@/components/controls"
@@ -97,7 +98,8 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
   const chosenVersion = versions.data?.find((version) => version.id === versionId)
   const installedFiles = chosenVersion?.installedVersions ?? []
   const projectInstalledSummary = installedFiles.map((file) => `${file.versionNumber} (${file.fileName})`).join(", ")
-  const chosenInstalled = installedFiles.some((file) => file.versionId === versionId)
+  const installedVersionIds = new Set(installedFiles.map((file) => file.versionId))
+  const action = installAction(chosenVersion)
   const required = useMemo(
     () => chosenVersion?.dependencies.filter((dependency) => dependency.type === "required") ?? [],
     [chosenVersion],
@@ -111,11 +113,12 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
   const excludedDependencyProjectIds = dependencySelection.versionId === versionId ? dependencySelection.excludedProjectIds : []
   const selectedDependencyProjectIds = installableDependencyProjectIds.filter((projectId) => !excludedDependencyProjectIds.includes(projectId))
   const install = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (chosen: InstallAction) => {
       const target = dialogProject!
+      const reinstall = chosen === "reinstall"
       let job = kind === "plugin"
-        ? await api.installModrinthPlugin(serverId, target.id, versionId, selectedDependencyProjectIds)
-        : await api.installModrinthMod(serverId, target.id, versionId, selectedDependencyProjectIds)
+        ? await api.installModrinthPlugin(serverId, target.id, versionId, selectedDependencyProjectIds, reinstall)
+        : await api.installModrinthMod(serverId, target.id, versionId, selectedDependencyProjectIds, reinstall)
       setActiveJob(job)
       while (!isTerminalJob(job.state)) {
         await new Promise((resolve) => window.setTimeout(resolve, 1_000))
@@ -125,9 +128,9 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
       if (job.state !== "Completed") throw new Error(job.error ?? `${label(kind)} installation ${job.state.toLowerCase()}`)
       return job
     },
-    onSuccess: (job) => {
+    onSuccess: (job, chosen) => {
       const detail = job.message && job.message !== "Completed" ? job.message : undefined
-      toast.success(`${label(kind)} installed`, { description: [dialogProject?.title, detail].filter(Boolean).join(" · ") || undefined })
+      toast.success(`${label(kind)} ${installActionDone[chosen]}`, { description: [dialogProject?.title, detail].filter(Boolean).join(" · ") || undefined })
       setProject(undefined)
       void queryClient.invalidateQueries({ queryKey: [kind === "plugin" ? "plugins" : "mods", serverId] })
       void queryClient.invalidateQueries({ queryKey: ["extension-updates", serverId] })
@@ -239,12 +242,12 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
         setDependencySelection({ versionId: "", excludedProjectIds: [] })
       }}
       dismissible={!installing}
-      icon={dialogProject && <ModrinthProjectIcon project={dialogProject} />}
+      icon={dialogProject && <ModrinthProjectIcon project={dialogProject} size="sm" />}
       title={dialogProject?.title ?? `Install ${kind}`}
       description={dialogProject ? `by ${dialogProject.author} · Pick a compatible release, beta, or alpha version.` : undefined}
       footer={<>
         <ModalClose disabled={installing} />
-        <Button variant="primary" loading={installing} disabled={!versionId || versions.isFetching || versions.isError} onClick={() => install.mutate()}>{installedFiles.length > 0 && !chosenInstalled ? `Replace ${kind}` : `Install ${kind}`}</Button>
+        <Button variant="primary" loading={installing} disabled={!versionId || versions.isFetching || versions.isError} onClick={() => install.mutate(action)}>{`${installActionVerb[action]} ${kind}`}</Button>
       </>}
     >
       {versions.isSuccess && !versions.data.length
@@ -257,14 +260,21 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
             loading={versions.isPending}
             placeholder="Choose version"
             disabled={installing}
-            items={(versions.data ?? []).map((version) => ({ value: version.id, label: `${version.versionNumber} · ${version.versionType}` }))}
+            items={(versions.data ?? []).map((version) => ({
+              value: version.id,
+              label: `${version.versionNumber} · ${version.versionType}${installedVersionIds.has(version.id) ? " · installed" : ""}`,
+            }))}
             value={versionId}
             onValueChange={(value) => value && setSelectedVersionId(value as string)}
           />}
       {installedFiles.length > 0 && <p className="text-sm text-kumo-subtle" role="status">
-        {chosenInstalled
-          ? `This version is already installed: ${projectInstalledSummary}.`
-          : `Installed: ${projectInstalledSummary}. Installing this version replaces it in place.`}
+        {action === "reinstall"
+          ? `This version is installed: ${projectInstalledSummary}. Reinstalling downloads it again and replaces the file in place.`
+          : action === "update"
+            ? `Installed: ${projectInstalledSummary}. This version is newer; updating replaces it in place.`
+            : action === "downgrade"
+              ? `Installed: ${projectInstalledSummary}. This version is older; downgrading replaces it in place.`
+              : `Installed: ${projectInstalledSummary}. Replacing swaps it for this version in place.`}
       </p>}
       {required.length > 0 && <div className="flex flex-col gap-3 rounded-lg bg-kumo-elevated p-4 ring ring-kumo-hairline">
         <div>

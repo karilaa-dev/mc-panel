@@ -226,11 +226,346 @@ public sealed class ExtensionIndexServiceTests : IDisposable
             Assert.Equal(JobState.Completed, (await WaitForJobAsync(queue, job.Id)).State);
             Assert.Equal(["sodium-0.5.jar"], Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)).ToArray()!);
             Assert.Equal(OldBytes, await File.ReadAllBytesAsync(Path.Combine(fixture.Folder, "sodium-0.5.jar")));
+            Assert.Contains("Downgraded sodium 0.5.0 from 0.6.0 to 0.5.0 from Modrinth.", await ConsoleTextAsync(fixture));
         }
         finally
         {
             await queue.StopAsync(CancellationToken.None);
         }
+    }
+
+    [Fact]
+    public async Task Reinstalling_the_installed_version_downloads_and_swaps_it_through_the_journal()
+    {
+        var fixture = await CreateAsync(ServerKind.Fabric);
+        Directory.CreateDirectory(fixture.Folder);
+        // The installed copy has another name, so a real replacement is visible on disk.
+        var installed = Path.Combine(fixture.Folder, "sodium-renamed.jar");
+        await File.WriteAllBytesAsync(installed, OldBytes);
+        var (queue, installer) = await InstallerAsync(fixture);
+        await queue.StartAsync(CancellationToken.None);
+        try
+        {
+            // Without the reinstall flag the same version is left alone.
+            var plain = await WaitForJobAsync(queue, (await installer.QueueAsync(fixture.ServerId, new("sodium", "sodium-old"), CancellationToken.None)).Id);
+            Assert.Equal(JobState.Completed, plain.State);
+            Assert.DoesNotContain(fixture.Handler.Downloads, x => x.EndsWith("sodium-0.5.jar", StringComparison.Ordinal));
+            Assert.Equal(["sodium-renamed.jar"], Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)).ToArray()!);
+
+            var job = await installer.QueueAsync(fixture.ServerId, new("sodium", "sodium-old", Reinstall: true), CancellationToken.None);
+            Assert.Equal(JobState.Completed, (await WaitForJobAsync(queue, job.Id)).State);
+            Assert.Single(fixture.Handler.Downloads, x => x.EndsWith("sodium-0.5.jar", StringComparison.Ordinal));
+            Assert.Equal(["sodium-0.5.jar"], Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)).ToArray()!);
+            Assert.Equal(OldBytes, await File.ReadAllBytesAsync(Path.Combine(fixture.Folder, "sodium-0.5.jar")));
+            Assert.False(ExtensionReplacement.HasPending(fixture.Paths.Staging, fixture.ServerId));
+            Assert.Contains("Reinstalled sodium 0.5.0 (0.5.0) from Modrinth.", await ConsoleTextAsync(fixture));
+            var row = Assert.Single(await fixture.Index.ReconcileAsync(fixture.ServerId, CancellationToken.None));
+            Assert.Equal(("sodium-0.5.jar", "sodium-old"), (row.FileName, row.VersionId));
+
+            // Reinstalling over a file of the same name overwrites it in place.
+            var target = Path.Combine(fixture.Folder, "sodium-0.5.jar");
+            var aged = DateTime.UtcNow.AddDays(-1);
+            File.SetLastWriteTimeUtc(target, aged);
+            await fixture.Index.ReconcileAsync(fixture.ServerId, CancellationToken.None);
+            job = await installer.QueueAsync(fixture.ServerId, new("sodium", "sodium-old", Reinstall: true), CancellationToken.None);
+            Assert.Equal(JobState.Completed, (await WaitForJobAsync(queue, job.Id)).State);
+            Assert.Equal(2, fixture.Handler.Downloads.Count(x => x.EndsWith("sodium-0.5.jar", StringComparison.Ordinal)));
+            Assert.True(File.GetLastWriteTimeUtc(target) > aged.AddHours(1));
+            Assert.Equal(["sodium-0.5.jar"], Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)).ToArray()!);
+        }
+        finally
+        {
+            await queue.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Catalog_versions_report_when_each_installed_copy_was_published()
+    {
+        var fixture = await CreateAsync(ServerKind.Fabric);
+        Directory.CreateDirectory(fixture.Folder);
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "sodium-0.6.jar"), NewBytes);
+        fixture.Handler.Responses["/v2/project/sodium/version"] = $"[{NewVersion},{OldVersion}]";
+
+        var versions = await fixture.Modrinth.VersionsAsync("sodium", fixture.ServerId, "mod", null, null, CancellationToken.None);
+
+        Assert.Equal(2, versions.Count);
+        Assert.All(versions, version =>
+        {
+            var copy = Assert.Single(version.InstalledVersions);
+            Assert.Equal(("sodium-new", "sodium-0.6.jar", (DateTimeOffset?)DateTimeOffset.Parse("2026-07-01T00:00:00Z")),
+                (copy.VersionId, copy.FileName, copy.PublishedAt));
+        });
+    }
+
+    [Fact]
+    public async Task Identified_projects_get_their_https_icon_once_and_keep_it_across_installs()
+    {
+        var fixture = await CreateAsync(ServerKind.Fabric);
+        Directory.CreateDirectory(fixture.Folder);
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "sodium-0.5.jar"), OldBytes);
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "lib-a.jar"), LibABytes);
+        fixture.Handler.Identities[Sha512(LibABytes)] = LibA1;
+        fixture.Handler.Responses["/v2/projects"] = """
+            [{"id":"sodium","title":"Sodium","icon_url":"https://cdn.modrinth.com/data/sodium/icon.png"},
+             {"id":"lib-a","title":"Lib A","icon_url":"http://insecure.example/icon.png"}]
+            """;
+
+        var rows = await fixture.Index.IdentifyAsync(fixture.ServerId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("https://cdn.modrinth.com/data/sodium/icon.png", Assert.Single(rows, x => x.ProjectId == "sodium").ProjectIconUrl);
+        Assert.Null(Assert.Single(rows, x => x.ProjectId == "lib-a").ProjectIconUrl);
+        Assert.All(rows, row => Assert.NotNull(row.ProjectCheckedAt));
+        await fixture.Index.IdentifyAsync(fixture.ServerId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, fixture.Handler.Count("/v2/projects"));
+
+        var listed = await fixture.Metadata.ListAsync(fixture.ServerId, CancellationToken.None);
+        Assert.Equal("https://cdn.modrinth.com/data/sodium/icon.png", Assert.Single(listed, x => x.FileName == "sodium-0.5.jar").Modrinth!.IconUrl);
+
+        // A replacement keeps the project's icon without asking Modrinth again.
+        var (queue, installer) = await InstallerAsync(fixture);
+        await queue.StartAsync(CancellationToken.None);
+        try
+        {
+            var job = await installer.QueueAsync(fixture.ServerId, new("sodium", "sodium-new"), CancellationToken.None);
+            Assert.Equal(JobState.Completed, (await WaitForJobAsync(queue, job.Id)).State);
+        }
+        finally
+        {
+            await queue.StopAsync(CancellationToken.None);
+        }
+        rows = await fixture.Index.ReconcileAsync(fixture.ServerId, CancellationToken.None);
+        Assert.Equal("https://cdn.modrinth.com/data/sodium/icon.png", Assert.Single(rows, x => x.FileName == "sodium-0.6.jar").ProjectIconUrl);
+        Assert.Contains("Updated sodium 0.6.0 from 0.5.0 to 0.6.0 from Modrinth.", await ConsoleTextAsync(fixture));
+    }
+
+    [Fact]
+    public async Task Identifying_new_files_releases_the_index_lock_before_looking_up_project_icons()
+    {
+        // Regression: the identity write used to hold the non-reentrant index lock while the icon
+        // lookup took it again, so a list with new files never returned.
+        var fixture = await CreateAsync(ServerKind.Fabric);
+        Directory.CreateDirectory(fixture.Folder);
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "sodium-0.5.jar"), OldBytes);
+        fixture.Handler.Responses["/v2/projects"] = """[{"id":"sodium","icon_url":"https://cdn.modrinth.com/data/sodium/icon.png"}]""";
+        var lockFreeDuringLookup = false;
+        fixture.Handler.BeforeResponse = async path =>
+        {
+            if (path != "/v2/projects") return;
+            // Another index writer must get through while Modrinth is being asked.
+            await fixture.Index.ReconcileAsync(fixture.ServerId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+            lockFreeDuringLookup = true;
+        };
+
+        var rows = await fixture.Index.IdentifyAsync(fixture.ServerId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(lockFreeDuringLookup);
+        var row = Assert.Single(rows);
+        Assert.Equal(("sodium-old", "https://cdn.modrinth.com/data/sodium/icon.png"), (row.VersionId, row.ProjectIconUrl));
+        Assert.Equal(1, fixture.Handler.Count("/v2/version_files"));
+        Assert.Equal(1, fixture.Handler.Count("/v2/projects"));
+
+        // Concurrent callers on fresh content finish too.
+        fixture.Handler.BeforeResponse = null;
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "lib-a.jar"), LibABytes);
+        fixture.Handler.Identities[Sha512(LibABytes)] = LibA1;
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => fixture.Index.IdentifyAsync(fixture.ServerId, CancellationToken.None)))
+            .WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public async Task Project_icons_are_read_again_after_the_refresh_interval_so_changed_art_replaces_the_cache()
+    {
+        var fixture = await CreateAsync(ServerKind.Fabric);
+        Directory.CreateDirectory(fixture.Folder);
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "sodium-0.5.jar"), OldBytes);
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "lib-a.jar"), LibABytes);
+        fixture.Handler.Identities[Sha512(LibABytes)] = LibA1;
+        // lib-a has no icon yet (a cached miss); sodium has one (a cached hit).
+        fixture.Handler.Responses["/v2/projects"] = """[{"id":"sodium","icon_url":"https://cdn.modrinth.com/data/sodium/old.png"},{"id":"lib-a","icon_url":null}]""";
+        await fixture.Index.IdentifyAsync(fixture.ServerId, CancellationToken.None);
+
+        fixture.Handler.Responses["/v2/projects"] = """[{"id":"sodium","icon_url":"https://cdn.modrinth.com/data/sodium/new.png"},{"id":"lib-a","icon_url":"https://cdn.modrinth.com/data/lib-a/icon.png"}]""";
+        fixture.Clock.Now += ExtensionIndexService.ProjectRefreshInterval - TimeSpan.FromMinutes(1);
+        var rows = await fixture.Index.IdentifyAsync(fixture.ServerId, CancellationToken.None);
+        Assert.Equal(1, fixture.Handler.Count("/v2/projects"));
+        Assert.Equal("https://cdn.modrinth.com/data/sodium/old.png", Assert.Single(rows, x => x.ProjectId == "sodium").ProjectIconUrl);
+        Assert.Null(Assert.Single(rows, x => x.ProjectId == "lib-a").ProjectIconUrl);
+
+        fixture.Clock.Now += TimeSpan.FromMinutes(1);
+        rows = await fixture.Index.IdentifyAsync(fixture.ServerId, CancellationToken.None);
+        Assert.Equal(2, fixture.Handler.Count("/v2/projects"));
+        Assert.Equal("https://cdn.modrinth.com/data/sodium/new.png", Assert.Single(rows, x => x.ProjectId == "sodium").ProjectIconUrl);
+        Assert.Equal("https://cdn.modrinth.com/data/lib-a/icon.png", Assert.Single(rows, x => x.ProjectId == "lib-a").ProjectIconUrl);
+        var listed = await fixture.Metadata.ListAsync(fixture.ServerId, CancellationToken.None);
+        Assert.Equal("https://cdn.modrinth.com/data/sodium/new.png", Assert.Single(listed, x => x.FileName == "sodium-0.5.jar").Modrinth!.IconUrl);
+    }
+
+    [Theory]
+    [InlineData("https://cdn.modrinth.com/data/a/icon.png", "https://cdn.modrinth.com/data/a/icon.png")]
+    [InlineData("HTTPS://CDN.modrinth.com/data/a/icon.png", "https://cdn.modrinth.com/data/a/icon.png")]
+    [InlineData("http://cdn.modrinth.com/icon.png", null)]
+    [InlineData("https://user:pass@cdn.modrinth.com/icon.png", null)]
+    [InlineData("/data/icon.png", null)]
+    [InlineData("javascript:alert(1)", null)]
+    [InlineData("", null)]
+    public void Only_canonical_https_icon_addresses_are_kept(string value, string? expected) =>
+        Assert.Equal(expected, ExtensionIndexService.SafeIconUrl(value));
+
+    [Fact]
+    public void An_icon_address_whose_canonical_form_outgrows_the_column_is_dropped()
+    {
+        // 500 characters as given, but each space escapes to three characters.
+        var raw = "https://cdn.modrinth.com/" + new string(' ', 20) + new string('a', 500 - 25 - 20);
+        Assert.Equal(500, raw.Length);
+        Assert.Null(ExtensionIndexService.SafeIconUrl(raw));
+        var fits = "https://cdn.modrinth.com/" + new string('a', ExtensionIndexService.MaximumIconUrlLength - 25);
+        Assert.Equal(fits, ExtensionIndexService.SafeIconUrl(fits));
+        Assert.Null(ExtensionIndexService.SafeIconUrl(fits + "a"));
+    }
+
+    [Fact]
+    public async Task A_new_install_and_its_dependencies_get_project_icons_before_the_job_completes_without_holding_the_server_lock()
+    {
+        var fixture = await DependencyFixtureAsync($"[{Dependency("lib-c")}]");
+        fixture.Handler.Responses["/v2/projects"] = """
+            [{"id":"sodium","icon_url":"https://cdn.modrinth.com/data/sodium/icon.png"},
+             {"id":"lib-a","icon_url":null},{"id":"lib-b","icon_url":null},
+             {"id":"lib-c","icon_url":"https://cdn.modrinth.com/data/lib-c/icon.png"}]
+            """;
+        // Forget what the fixture's refresh learned, so the installed projects are new to the index.
+        await using (var db = await fixture.State.CreateDbContextAsync())
+            await db.ExtensionFiles.ExecuteUpdateAsync(x => x.SetProperty(p => p.ProjectCheckedAt, (DateTimeOffset?)null).SetProperty(p => p.ProjectIconUrl, (string?)null));
+        File.Delete(Path.Combine(fixture.Folder, "sodium-0.5.jar"));
+        await fixture.Index.ReconcileAsync(fixture.ServerId, CancellationToken.None);
+        var serverLock = new AsyncKeyedLock();
+        var lookupsUnderLock = 0;
+        fixture.Handler.BeforeResponse = path =>
+        {
+            if (path == "/v2/projects")
+            {
+                using var held = serverLock.TryAcquire(fixture.ServerId);
+                if (held is null) Interlocked.Increment(ref lookupsUnderLock);
+            }
+            return Task.CompletedTask;
+        };
+        var (queue, installer) = await InstallerAsync(fixture, serverLock);
+        await queue.StartAsync(CancellationToken.None);
+        try
+        {
+            var job = await installer.QueueAsync(fixture.ServerId, new("sodium", "sodium-new", ["lib-c"]), CancellationToken.None);
+            Assert.Equal(JobState.Completed, (await WaitForJobAsync(queue, job.Id)).State);
+        }
+        finally
+        {
+            await queue.StopAsync(CancellationToken.None);
+        }
+
+        Assert.Equal(0, lookupsUnderLock);
+        Assert.True(fixture.Handler.Count("/v2/projects") >= 1);
+        // The inventory, which never contacts Modrinth, already shows both new icons.
+        var listed = (await fixture.Metadata.ListAsync(fixture.ServerId, CancellationToken.None)).ToDictionary(x => x.FileName);
+        Assert.Equal("https://cdn.modrinth.com/data/sodium/icon.png", listed["sodium-0.6.jar"].Modrinth!.IconUrl);
+        Assert.Equal("https://cdn.modrinth.com/data/lib-c/icon.png", listed["lib-c.jar"].Modrinth!.IconUrl);
+    }
+
+    [Fact]
+    public async Task An_install_still_completes_when_the_icon_lookup_fails_after_the_commit()
+    {
+        var fixture = await CreateAsync(ServerKind.Fabric);
+        fixture.Handler.Responses["/v2/project/sodium/version"] = $"[{NewVersion}]";
+        fixture.Handler.BeforeResponse = path => path == "/v2/projects" ? throw new HttpRequestException("offline") : Task.CompletedTask;
+        var (queue, installer) = await InstallerAsync(fixture);
+        await queue.StartAsync(CancellationToken.None);
+        try
+        {
+            var job = await installer.QueueAsync(fixture.ServerId, new("sodium", "sodium-new"), CancellationToken.None);
+            Assert.Equal(JobState.Completed, (await WaitForJobAsync(queue, job.Id)).State);
+        }
+        finally
+        {
+            await queue.StopAsync(CancellationToken.None);
+        }
+        Assert.Equal(NewBytes, await File.ReadAllBytesAsync(Path.Combine(fixture.Folder, "sodium-0.6.jar")));
+        var row = Assert.Single(await fixture.Index.ReconcileAsync(fixture.ServerId, CancellationToken.None));
+        // Asked about again later.
+        Assert.Null(row.ProjectCheckedAt);
+    }
+
+    [Theory]
+    [InlineData("sodium-new", false)]
+    [InlineData("sodium-old", true)]
+    public async Task A_replacement_rejects_a_file_changed_outside_the_panel_with_the_same_size_and_time(string versionId, bool reinstall)
+    {
+        var fixture = await CreateAsync(ServerKind.Fabric);
+        Directory.CreateDirectory(fixture.Folder);
+        var installed = Path.Combine(fixture.Folder, "sodium-0.5.jar");
+        await File.WriteAllBytesAsync(installed, OldBytes);
+        await fixture.Index.IdentifyAsync(fixture.ServerId, CancellationToken.None);
+        var stamp = File.GetLastWriteTimeUtc(installed);
+        // Same length as OldBytes, different content.
+        var tampered = Encoding.UTF8.GetBytes("sodium 0.5 BUILD");
+        Assert.Equal(OldBytes.Length, tampered.Length);
+        fixture.Handler.BeforeResponse = async path =>
+        {
+            if (!path.EndsWith(".jar", StringComparison.Ordinal)) return;
+            await File.WriteAllBytesAsync(installed, tampered);
+            File.SetLastWriteTimeUtc(installed, stamp);
+        };
+        var (queue, installer) = await InstallerAsync(fixture);
+        await queue.StartAsync(CancellationToken.None);
+        try
+        {
+            var job = await installer.QueueAsync(fixture.ServerId, new("sodium", versionId, Reinstall: reinstall), CancellationToken.None);
+            var failed = await WaitForJobAsync(queue, job.Id);
+            Assert.Equal(JobState.Failed, failed.State);
+            Assert.Contains("changed on disk", failed.Error, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await queue.StopAsync(CancellationToken.None);
+        }
+        // Nothing moved, no journal was left, and the index now knows the real content.
+        Assert.Equal(["sodium-0.5.jar"], Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)).ToArray()!);
+        Assert.Equal(tampered, await File.ReadAllBytesAsync(installed));
+        Assert.False(ExtensionReplacement.HasPending(fixture.Paths.Staging, fixture.ServerId));
+        await using var db = await fixture.State.CreateDbContextAsync();
+        var row = await db.ExtensionFiles.SingleAsync(x => x.ServerId == fixture.ServerId);
+        Assert.Equal((Sha512(tampered), (string?)null), (row.Sha512, row.ProjectId));
+        await using var state = await fixture.State.CreateDbContextAsync();
+        Assert.False((await state.Servers.SingleAsync(x => x.Id == fixture.ServerId)).RecoveryRequired);
+    }
+
+    private static ModrinthVersion At(string id, string? published) => new(
+        id, "sodium", id, id, "release", published is null ? DateTimeOffset.MinValue : DateTimeOffset.Parse(published),
+        ["1.21.1"], ["fabric"], [], []);
+
+    private static InstalledModrinthArtifact Copy(string versionId, string? published) => new(
+        "sodium", versionId, versionId, $"{versionId}.jar", published is null ? null : DateTimeOffset.Parse(published));
+
+    [Theory]
+    // No copy, only the same version, newer than all, older than all.
+    [InlineData("v2", "2026-02-01", "", "Install")]
+    [InlineData("v2", "2026-02-01", "v2@2026-02-01", "Reinstall")]
+    [InlineData("v2", "2026-02-01", "v1@2026-01-01", "Update")]
+    [InlineData("v1", "2026-01-01", "v2@2026-02-01", "Downgrade")]
+    // The same version beside an older copy is an update of the other copy.
+    [InlineData("v2", "2026-02-01", "v1@2026-01-01,v2@2026-02-01", "Update")]
+    // No direction: a tie, copies on both sides, or a missing date.
+    [InlineData("v2", "2026-02-01", "v1@2026-02-01", "Replace")]
+    [InlineData("v2", "2026-02-01", "v1@2026-01-01,v3@2026-03-01", "Replace")]
+    [InlineData("v2", "2026-02-01", "v1@", "Replace")]
+    [InlineData("v2", "2026-02-01", "v1@2026-01-01,v0@", "Replace")]
+    public void The_change_is_classified_against_every_installed_copy(string selected, string published, string copies, string expected)
+    {
+        var installed = copies.Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .Select(x => x.Split('@')).Select(x => Copy(x[0], x[1].Length == 0 ? null : x[1])).ToList();
+        Assert.Equal(expected, ModrinthModInstallerService.Change(At(selected, published), installed).ToString());
+    }
+
+    private static async Task<string> ConsoleTextAsync(Fixture fixture)
+    {
+        await using var db = await fixture.Console.CreateDbContextAsync();
+        return string.Join('\n', await db.Lines.Where(x => x.ServerId == fixture.ServerId).Select(x => x.Text).ToListAsync());
     }
 
     [Fact]
@@ -678,6 +1013,8 @@ public sealed class ExtensionIndexServiceTests : IDisposable
         public ConcurrentDictionary<string, string> Responses { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, byte[]> Jars { get; } = new(StringComparer.Ordinal);
         public int Count(string path) => _requests.Count(x => x.Path == path);
+        /// <summary>Runs before each response, while the caller awaits it.</summary>
+        public Func<string, Task>? BeforeResponse { get; set; }
         public List<JsonElement> Bodies(string path) => _requests.Where(x => x.Path == path)
             .Select(x => JsonDocument.Parse(x.Body!).RootElement.Clone()).ToList();
 
@@ -686,6 +1023,7 @@ public sealed class ExtensionIndexServiceTests : IDisposable
             var path = request.RequestUri!.AbsolutePath;
             var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
             _requests.Enqueue((path, body));
+            if (BeforeResponse is { } hook) await hook(path);
             if (path.EndsWith(".jar", StringComparison.Ordinal))
             {
                 Downloads.Add(path);

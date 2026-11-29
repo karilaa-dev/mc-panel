@@ -248,13 +248,23 @@ public sealed record ModDeclarationDto(
 public sealed record ModFileDto(
     string FileName, long Size, string? MetadataFormat, ModParseStatus Status,
     string? Message, string? License, IReadOnlyList<ModDeclarationDto> Mods,
-    ExtensionIdentityDto? Modrinth = null);
+    ExtensionIdentityDto? Modrinth = null)
+{
+    /// <summary>True when the JAR's own metadata names a PNG or JPEG logo the panel can serve.</summary>
+    public bool HasIcon { get; init; }
+    /// <summary>Changes with the logo's content; part of the icon URL so a cached copy is never stale.</summary>
+    public string? IconRevision { get; init; }
+}
 public enum ExtensionIdentityStatus { Pending, Identified, Unlisted }
 public sealed record ExtensionUpdateDto(
     string VersionId, string VersionNumber, string? VersionName, DateTimeOffset? PublishedAt, bool Seen);
 public sealed record ExtensionIdentityDto(
     ExtensionIdentityStatus Status, string? ProjectId, string? VersionId, string? VersionNumber,
-    DateTimeOffset? CheckedAt, ExtensionUpdateDto? Update);
+    DateTimeOffset? CheckedAt, ExtensionUpdateDto? Update)
+{
+    /// <summary>The Modrinth project's icon, once the panel has looked the project up.</summary>
+    public string? IconUrl { get; init; }
+}
 /// <summary>Update counts for the server's single extension folder (mods or plugins); Unseen drives the unread indicator.</summary>
 public sealed record ExtensionUpdatesDto(
     string? Folder, int Available, int Unseen, int Pending, DateTimeOffset? CheckedAt);
@@ -278,7 +288,7 @@ public sealed record ModrinthProjectDto(
 public sealed record ModrinthSearchDto(
     IReadOnlyList<ModrinthProjectDto> Projects, int Offset, int Limit, int Total);
 public sealed record InstalledModrinthVersionDto(
-    string VersionId, string VersionNumber, string FileName);
+    string VersionId, string VersionNumber, string FileName, DateTimeOffset? PublishedAt = null);
 public sealed record ModrinthDependencyDto(
     string Type, string? ProjectId, string? VersionId, string? FileName,
     string? ProjectTitle, string? ProjectUrl,
@@ -310,11 +320,13 @@ public sealed record CreateModpackServerRequest(
 public sealed record InstallModrinthModRequest(
     string ProjectId,
     string VersionId,
-    IReadOnlyCollection<string>? SelectedDependencyProjectIds = null);
+    IReadOnlyCollection<string>? SelectedDependencyProjectIds = null,
+    bool Reinstall = false);
 public sealed record InstallModrinthPluginRequest(
     string ProjectId,
     string VersionId,
-    IReadOnlyCollection<string>? SelectedDependencyProjectIds = null);
+    IReadOnlyCollection<string>? SelectedDependencyProjectIds = null,
+    bool Reinstall = false);
 
 public enum ModpackChangeStatus { Added, Modified, Removed }
 public sealed record ModpackChangeDto(

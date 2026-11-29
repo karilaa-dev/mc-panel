@@ -85,10 +85,31 @@ the next check runs at once with the new criteria. Each inventory entry carries
 counts updates not shown yet. Opening the list calls `POST /extension-updates/seen` with
 `{ "updates": [{ "fileName", "versionId" }] }` for the updates it displayed. Only those
 pairs are marked, so an update found after the list loaded stays unread.
+An identified entry's `modrinth.iconUrl` is the project's canonical HTTPS icon (at most
+512 characters, no user info), read in a batch (`GET /v2/projects`) after identification
+and again after 7 days, so changed art replaces the cached answer. A completed Modrinth
+install looks up its new projects, dependencies included, after its commit and outside the
+server lock, so the inventory shows their icons when the job completes; a failed lookup
+never fails the job. A mod entry with `hasIcon` true names a PNG or JPEG logo in its own
+metadata (Fabric or Quilt `icon`, the largest plain positive size key; Forge or NeoForge
+`logoFile`), served by `GET /servers/{id}/mods/icon?file=<name>.jar&v=<iconRevision>`
+(at most 1 MiB, magic bytes checked, 404 otherwise). `iconRevision` changes with the
+logo's bytes, so a cached response never shows other art. Catalog versions list
+`installedVersions` with each installed copy's `publishedAt`. The selected version is an
+Install with no copy, a Reinstall when every copy is that version, an Update when it is
+newer than every other copy, a Downgrade when older than every other copy, and otherwise
+(a tie, copies on both sides, or a missing date) a neutral Replace. The finished job
+describes its change by the same rule.
 
 Installing a Modrinth version of a project that is already installed, from the catalog
 or with `POST /servers/{id}/{mods|plugins}/updates` and `{ "fileName", "versionId" }`,
-replaces the installed file in place, so a project is never installed twice. Dependencies
+replaces the installed file in place, so a project is never installed twice. The same
+version already installed is left alone unless the catalog request sets `"reinstall": true`;
+then the installed copy is downloaded again, verified, and swapped through the same
+journaled replacement. Every replaced file must still hold the SHA-512 the index recorded
+for it: the journal hashes its saved copy before anything moves, so a change that kept the
+file's size and time fails the job with `UPDATE_CHANGED`, leaves the folder as it was, and
+records the real content in the index. Dependencies
 may be shared by other files, so they are never replaced. A catalog install whose selected
 dependency, direct or transitive, is installed at another version returns
 `PROJECT_ALREADY_INSTALLED` (409). An update request names the version shown; when a
