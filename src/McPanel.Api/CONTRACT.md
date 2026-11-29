@@ -37,8 +37,9 @@ All paths below use the `/api/v1` prefix.
 | `/servers/{id}/backups` | Backup creation, download, restore, and deletion |
 | `/servers/{id}/schedules` | Timed server actions |
 | `/servers/{id}/mods` | Mod inventory and Modrinth installation |
-| `/servers/{id}/plugins` | Paper plugin inventory and Modrinth installation |
+| `/servers/{id}/plugins` | Paper and Velocity plugin inventory, Modrinth installation, JAR upload (`POST /upload`) and copy from Files (`POST /files`) |
 | `/servers/{id}/gate` | Gate configuration, updates, backends, and secrets |
+| `/servers/{id}/velocity` | Velocity backends, connection order, forced hosts, forwarding, and secret |
 | `/modrinth` | Project search, versions, and modpack imports |
 | `/java` | Runtime discovery and custom executable validation |
 | `/catalog` | Minecraft distributions, versions, and builds |
@@ -58,6 +59,16 @@ both. `POST /servers/{id}/software/change` requires a stopped non-Gate server,
 can create a backup before staging, and returns a durable `ChangeSoftware` job.
 Manual changes preserve instance content and clear Modrinth pack linkage.
 
+Paper and Velocity accept a local plugin JAR from `POST /servers/{id}/plugins/upload`
+(one multipart `file`) or `POST /servers/{id}/plugins/files` with `{ "path" }` naming
+a JAR the Files rules can read. Both copy the JAR into `plugins/` and return
+`PluginInstallResultDto` synchronously instead of a job. The JAR must declare a plugin
+for the server's platform (`velocity-plugin.json`, or `plugin.yml`/`paper-plugin.yml`).
+An identical JAR returns `alreadyInstalled`, even under another filename. A different
+JAR with the same filename (`PLUGIN_FILE_EXISTS`) or plugin ID (`PLUGIN_ALREADY_INSTALLED`) returns 409.
+The Velocity secret is never a source or target (`PLUGIN_TARGET_PROTECTED`), and a
+proxy whose velocity.toml needs repair returns `VELOCITY_CONFIG_REPAIR_REQUIRED`.
+
 Writes that can race with another browser or filesystem change use an expected
 revision. A stale revision returns a conflict instead of overwriting newer
 data. File operations reject paths outside the selected server and reject
@@ -65,6 +76,25 @@ symlink escapes.
 
 Gate is a normal server kind. Each Gate has its own listener, configuration,
 backends, secrets, logs, and rollback copy.
+
+`Velocity` is a Java server kind created with `POST /servers` (`eulaAccepted`
+may be false). `/catalog` adds `velocity`, `velocityBuilds` and `velocityJava`.
+`GET /servers/{id}/velocity` reads the managed parts of `velocity.toml`;
+`PUT` writes them with the expected `revision` (a SHA-256 of the file) and
+returns `409 CONFIGURATION_CHANGED` when the file changed, or
+`409 VELOCITY_CONFIG_UNSUPPORTED` when its layout cannot be edited safely.
+`POST /servers/{id}/velocity/secret/reveal` and `/secret/generate` return the
+forwarding secret with `Cache-Control: no-store`, or
+`409 VELOCITY_CONFIG_UNSUPPORTED` when `forwarding-secret-file` is absolute, leaves
+the instance, passes through a link or names a directory or `velocity.toml`. An
+absolute path inside the instance is still protected from Files and plugin installs. The
+secret file is hidden from `/files`, which keeps working when `velocity.toml`
+is invalid. `server.properties` endpoints return `404 VELOCITY_PAGE_UNAVAILABLE`.
+`/servers/{id}/runtime` always reports `useAikarFlags: false` for Velocity and
+ignores `true` on save, because the preset is never applied to a proxy. A save
+clears a flag stored earlier.
+Software changes cannot convert between Velocity and Minecraft cores. See
+[Velocity proxies](../../deploy/VELOCITY.md).
 
 Inventory reads return Minecraft's most recent saved file, which may lag behind
 an online player. Inventory restores require that player to be offline. MC
@@ -88,7 +118,11 @@ console API.
 Schedules support `Once`, `Interval`, `Daily`, `Weekly`, and restricted
 five-field `Cron` triggers. Actions are `Start`, `Stop`, `Restart`, `Backup`,
 `InventoryBackup`, `Update`, or `Command`. Commands must fit on one line.
-Missed and overlapping runs are not replayed.
+Velocity returns `409 ACTION_UNAVAILABLE` when a write adds an
+`InventoryBackup` step. Existing steps can be removed or retained. Running a
+legacy inventory step records a failed run because inventory data belongs to
+the backend server. An enabled backup-only schedule may catch up once after
+downtime. Overlapping runs are skipped.
 
 ## Error codes
 

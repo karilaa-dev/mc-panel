@@ -1,12 +1,15 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { Navigate, useParams } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
-import { Badge, Banner, Button, Table, Tabs, cn } from "@cloudflare/kumo"
-import { AlertTriangleFilledIcon, CubeIcon, PackageIcon, RefreshIcon } from "@/components/icons"
+import { Badge, Banner, Button, LinkButton, Table, Tabs, cn } from "@cloudflare/kumo"
+import { AlertTriangleFilledIcon, CubeIcon, FolderIcon, PackageIcon, RefreshIcon, UploadIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import type { ModFileDto, ModParseStatus, ServerKind } from "@/lib/contracts"
 import { useBelowWidth } from "@/hooks/use-mobile"
 import { useRetained } from "@/hooks/use-retained"
+import { usePluginFileInstall } from "@/hooks/use-plugin-file-install"
+import { canEditServer } from "@/lib/server-lifecycle"
+import { HintButton } from "@/components/controls"
 import { EmptyState, ErrorBanner, SectionSkeleton, Skeleton } from "@/components/feedback"
 import { Sheet } from "@/components/modal"
 import { ModrinthBrowser } from "@/components/modrinth-browser"
@@ -62,6 +65,31 @@ function DetailsContent({ file, kind }: { file: ModFileDto; kind: ExtensionKind 
   </div>
 }
 
+/** Fixed Plugins page actions: upload a local JAR and reach Files, where a JAR can be copied in with Install plugin. */
+function PluginSources({ serverId, canModify, modifyHint }: { serverId: string; canModify: boolean; modifyHint?: string }) {
+  const uploadRef = useRef<HTMLInputElement>(null)
+  const install = usePluginFileInstall(serverId)
+  return <>
+    <input
+      ref={uploadRef}
+      className="sr-only"
+      type="file"
+      accept=".jar,application/java-archive"
+      tabIndex={-1}
+      aria-hidden="true"
+      data-testid="plugin-jar-input"
+      disabled={!canModify}
+      onChange={(event) => {
+        const file = event.target.files?.[0]
+        if (file) install.mutate({ kind: "upload", file })
+        event.target.value = ""
+      }}
+    />
+    <LinkButton href={`/servers/${serverId}/files`} variant="secondary" icon={FolderIcon}>Open Files</LinkButton>
+    <HintButton variant="primary" icon={UploadIcon} loading={install.isPending} disabled={!canModify || install.isPending} hint={modifyHint} onClick={() => uploadRef.current?.click()}>Upload plugin JAR</HintButton>
+  </>
+}
+
 function ChangesTab({ serverId }: { serverId: string }) {
   const changes = useQuery({ queryKey: ["modpack-changes", serverId], queryFn: () => api.modpackChanges(serverId) })
   if (changes.isLoading) return <SectionSkeleton rows={3} />
@@ -99,9 +127,13 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
   const [sheetOpen, setSheetOpen] = useState(false)
   const server = useQuery({ queryKey: ["server", serverId], queryFn: () => api.server(serverId) })
   const supportsMods = server.data ? moddedKinds.has(server.data.kind) : false
-  const supportsPlugins = server.data?.kind === "Paper"
+  const supportsPlugins = server.data?.kind === "Paper" || server.data?.kind === "Velocity"
   const supported = kind === "plugin" ? supportsPlugins : supportsMods || Boolean(server.data?.modpack)
   const canBrowse = kind === "plugin" ? supportsPlugins : supportsMods
+  const canModify = canEditServer(server.data?.state)
+  const modifyHint = canModify ? undefined : server.data
+    ? `Plugins cannot be changed while the server is ${server.data.state.toLowerCase()}.`
+    : "Plugin changes are unavailable while the server state loads."
   const plural = kind === "plugin" ? "plugins" : "mods"
   const title = kind === "plugin" ? "Plugins" : "Mods"
   const inventory = useQuery({
@@ -158,7 +190,14 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
             })}</Table.Body>
           </Table>
         </Section>
-        : <EmptyState icon={<PackageIcon />} title={`No ${plural} found`} description={canBrowse ? `Install a ${kind} from Modrinth or place a JAR in this instance’s ${plural} directory.` : "This loader-free modpack does not contain server mods."} />
+        : <EmptyState
+          icon={<PackageIcon />}
+          title={`No ${plural} found`}
+          description={kind === "plugin"
+            ? "Choose a Modrinth download, upload a JAR, or open Files to install a JAR already on this server."
+            : canBrowse ? `Install a ${kind} from Modrinth or place a JAR in this instance’s ${plural} directory.` : "This loader-free modpack does not contain server mods."}
+          action={kind === "plugin" && canBrowse ? <Button variant="secondary" onClick={() => setTab("browse")}>Browse Modrinth</Button> : undefined}
+        />
 
   const tabs = [
     { value: "installed", label: <span className="flex items-center gap-1.5">Installed{inventory.data && <span className="text-xs text-kumo-subtle tabular-nums">{inventory.data.length}</span>}</span> },
@@ -166,9 +205,12 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
     ...(kind === "mod" ? [{ value: "changes", label: "Changes" }] : []),
   ]
 
-  return <Page title={title} description={kind === "plugin"
-    ? "Installed Paper plugins and compatible Modrinth downloads."
-    : "Installed files, compatible Modrinth downloads, and modpack drift."}
+  return <Page
+    title={title}
+    description={kind === "plugin"
+      ? `Installed ${server.data?.kind === "Velocity" ? "Velocity" : "Paper"} plugins. Installing from Files copies the JAR and keeps the original.`
+      : "Installed files, compatible Modrinth downloads, and modpack drift."}
+    actions={kind === "plugin" && supportsPlugins ? <PluginSources serverId={serverId} canModify={canModify} modifyHint={modifyHint} /> : undefined}
   >
     <Tabs variant="underline" value={tab} onValueChange={setTab} tabs={tabs} />
     <div role="tabpanel">

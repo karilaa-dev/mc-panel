@@ -137,7 +137,7 @@ public sealed class ModMetadataServiceTests : IDisposable
             ("paper-plugin.yml", """
                 name: ExamplePlugin
                 version: "2.3.4"
-                description: A Paper fixture
+                description: "A Paper fixture #1" # package note
                 authors:
                   - Ada
                   - Grace
@@ -150,7 +150,22 @@ public sealed class ModMetadataServiceTests : IDisposable
         var plugin = Assert.Single(file.Mods);
         Assert.Equal("ExamplePlugin", plugin.Name);
         Assert.Equal("2.3.4", plugin.Version);
+        Assert.Equal("A Paper fixture #1", plugin.Description);
         Assert.Equal(["Ada", "Grace"], plugin.Authors);
+    }
+
+    [Fact]
+    public async Task Duplicate_yaml_keys_mark_only_the_malformed_plugin_invalid()
+    {
+        var (service, paths, serverId) = CreateService(ServerKind.Paper);
+        var directory = Path.Combine(paths.Instance(serverId), "plugins");
+        CreateJar(Path.Combine(directory, "duplicate.jar"), ("plugin.yml", "name: One\nname: Two\nversion: 1"));
+        CreateJar(Path.Combine(directory, "ok.jar"), ("plugin.yml", "name: Other\nversion: 1"));
+
+        var files = await service.ListPluginsAsync(serverId, CancellationToken.None);
+
+        Assert.Contains(files, file => file.FileName == "duplicate.jar" && file.Status == ModParseStatus.Invalid);
+        Assert.Contains(files, file => file.FileName == "ok.jar" && file.Status == ModParseStatus.Parsed);
     }
 
     [Fact]

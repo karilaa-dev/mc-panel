@@ -270,7 +270,8 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
             var installersTask = GetFabricChoicesAsync("installer", cancellationToken);
             var forgeBuildsTask = GetForgeBuildsAsync(cancellationToken);
             var neoForgeBuildsTask = GetNeoForgeBuildsAsync(cancellationToken);
-            await Task.WhenAll(mojangTask, paperTask, fabricGamesTask, loadersTask, installersTask, forgeBuildsTask, neoForgeBuildsTask);
+            var velocityTask = GetVelocityCatalogAsync(cancellationToken);
+            await Task.WhenAll(mojangTask, paperTask, fabricGamesTask, loadersTask, installersTask, forgeBuildsTask, neoForgeBuildsTask, velocityTask);
             var mojang = await mojangTask;
             // Mojang's Piston metadata first exposes a dedicated server artifact at 1.2.5.
             // Later manifest entries (including snapshots) are artifact-bearing; older client-only
@@ -289,9 +290,13 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
                 try { paperBuilds[version] = await GetPaperBuildsAsync(version, true, token); }
                 catch (Exception exception) { logger.LogDebug(exception, "Paper builds unavailable for {Version}", version); }
             });
+            var velocity = await velocityTask;
             var value = new CatalogDto(
                 artifactMojang.Select(x => x.Id).ToList(), paper, fabric, forge, neoForge,
-                paperBuilds, await loadersTask, await installersTask, forgeBuilds, neoForgeBuilds, DateTimeOffset.UtcNow);
+                paperBuilds, await loadersTask, await installersTask, forgeBuilds, neoForgeBuilds, DateTimeOffset.UtcNow,
+                velocity.Select(x => x.Version).ToList(),
+                velocity.ToDictionary(x => x.Version, x => x.Builds, StringComparer.Ordinal),
+                velocity.ToDictionary(x => x.Version, x => x.RequiredJava, StringComparer.Ordinal));
             _cache = (value, DateTimeOffset.UtcNow.AddMinutes(15));
             var fabricGames = (await fabricGamesTask).ToDictionary(x => x.Version, x => x.Stable, StringComparer.Ordinal);
             var releaseVersions = artifactMojang.Where(x => x.Type == "release").Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
@@ -301,7 +306,8 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
                 Paper = value.Paper.Where(version => paperBuilds.TryGetValue(version, out var builds) && builds.Any(build => !build.Experimental)).ToList(),
                 Fabric = value.Fabric.Where(version => releaseVersions.Contains(version) && fabricGames.GetValueOrDefault(version)).ToList(),
                 Forge = value.Forge.Where(version => releaseVersions.Contains(version) && forgeBuilds.GetValueOrDefault(version)?.Any(build => !build.Experimental) == true).ToList(),
-                NeoForge = value.NeoForge.Where(version => releaseVersions.Contains(version) && neoForgeBuilds.GetValueOrDefault(version)?.Any(build => !build.Experimental) == true).ToList()
+                NeoForge = value.NeoForge.Where(version => releaseVersions.Contains(version) && neoForgeBuilds.GetValueOrDefault(version)?.Any(build => !build.Experimental) == true).ToList(),
+                Velocity = velocity.Where(x => x.Supported && x.Builds.Any(build => !build.Experimental)).Select(x => x.Version).ToList()
             };
             return experimental ? value : _stableCache!;
         }
@@ -320,6 +326,7 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
             ServerKind.Fabric => await ResolveFabricAsync(version, loader, installer, includeExperimental, cancellationToken),
             ServerKind.Forge => await ResolveForgeAsync(version, loader, includeExperimental, cancellationToken),
             ServerKind.NeoForge => await ResolveNeoForgeAsync(version, loader, includeExperimental, cancellationToken),
+            ServerKind.Velocity => await ResolveVelocityAsync(version, build, includeExperimental, cancellationToken),
             _ => throw PanelProblems.Validation("Unsupported server distribution.")
         };
     }
@@ -359,6 +366,91 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
             new DownloadArtifact(url, "sha256", hash, size, download.TryGetProperty("name", out var n) ? n.GetString() ?? "server.jar" : "server.jar"),
             idValue, Experimental: !channelValue.Equals("STABLE", StringComparison.OrdinalIgnoreCase));
     }
+
+    private const string VelocityProject = "https://fill.papermc.io/v3/projects/velocity";
+
+    private async Task<InstallPlan> ResolveVelocityAsync(string version, string? requestedBuild, bool includeExperimental, CancellationToken cancellationToken)
+    {
+        if (!IsSupportedVelocityVersion(version))
+            throw PanelProblems.Validation("MC Panel supports Velocity 3.0 and newer.");
+        using var metadata = await http.JsonAsync(new Uri($"{VelocityProject}/versions/{Uri.EscapeDataString(version)}"), cancellationToken);
+        var requiredJava = VelocityJava(metadata.RootElement);
+        using var document = await http.JsonAsync(new Uri($"{VelocityProject}/versions/{Uri.EscapeDataString(version)}/builds"), cancellationToken);
+        if (document.RootElement.ValueKind != JsonValueKind.Array) throw new PanelException(502, "UPSTREAM_UNAVAILABLE", "Velocity returned unexpected metadata.");
+        JsonElement? selected = null;
+        foreach (var item in document.RootElement.EnumerateArray())
+        {
+            var id = ReadString(item, "id");
+            if (!includeExperimental && !IsStableVelocityChannel(ReadString(item, "channel"))) continue;
+            if (requestedBuild is null || id == requestedBuild) { selected = item.Clone(); break; }
+        }
+        if (selected is null) throw PanelProblems.Validation("The selected Velocity build does not exist or is experimental.");
+        var chosen = selected.Value;
+        var download = chosen.GetProperty("downloads").GetProperty("server:default");
+        var url = new Uri(download.GetProperty("url").GetString()!);
+        var hash = download.GetProperty("checksums").GetProperty("sha256").GetString()!;
+        var size = download.TryGetProperty("size", out var sizeElement) ? sizeElement.GetInt64() : (long?)null;
+        return new InstallPlan(ServerKind.Velocity, version, requiredJava,
+            new DownloadArtifact(url, "sha256", hash, size, "velocity.jar"),
+            ReadString(chosen, "id"), Experimental: !IsStableVelocityChannel(ReadString(chosen, "channel")));
+    }
+
+    private sealed record VelocityCatalogEntry(string Version, int RequiredJava, bool Supported, IReadOnlyList<PaperBuildDto> Builds);
+
+    private async Task<IReadOnlyList<VelocityCatalogEntry>> GetVelocityCatalogAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var document = await http.JsonAsync(new Uri($"{VelocityProject}/versions"), cancellationToken);
+            var candidates = document.RootElement.GetProperty("versions").EnumerateArray().Select(item =>
+            {
+                var version = item.GetProperty("version");
+                var id = ReadString(version, "id");
+                var status = version.TryGetProperty("support", out var support) && support.TryGetProperty("status", out var value) ? value.GetString() : null;
+                return (Id: id, Java: VelocityJava(item), Supported: !string.Equals(status, "UNSUPPORTED", StringComparison.OrdinalIgnoreCase));
+            }).Where(x => IsSupportedVelocityVersion(x.Id)).ToList();
+            var builds = new ConcurrentDictionary<string, IReadOnlyList<PaperBuildDto>>(StringComparer.Ordinal);
+            await Parallel.ForEachAsync(candidates, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken }, async (candidate, token) =>
+            {
+                try
+                {
+                    using var response = await http.JsonAsync(new Uri($"{VelocityProject}/versions/{Uri.EscapeDataString(candidate.Id)}/builds"), token);
+                    builds[candidate.Id] = response.RootElement.EnumerateArray().Select(x =>
+                    {
+                        var channel = ReadString(x, "channel");
+                        var name = x.TryGetProperty("downloads", out var downloads) && downloads.TryGetProperty("server:default", out var server) && server.TryGetProperty("name", out var n) ? n.GetString() : null;
+                        return new PaperBuildDto(ReadString(x, "id"), channel, !IsStableVelocityChannel(channel), name);
+                    }).ToList();
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException || !token.IsCancellationRequested)
+                { logger.LogDebug(exception, "Velocity builds unavailable for {Version}", candidate.Id); }
+            });
+            return candidates.Where(x => builds.TryGetValue(x.Id, out var list) && list.Count > 0)
+                .Select(x => new VelocityCatalogEntry(x.Id, x.Java, x.Supported, builds[x.Id])).ToList();
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // Velocity metadata is optional for the Minecraft catalog; an outage only hides the proxy choices.
+            logger.LogWarning(exception, "Velocity catalog unavailable");
+            return [];
+        }
+    }
+
+    // Fill reports Java on version metadata as either the root or the nested "version" object.
+    internal static int VelocityJava(JsonElement element)
+    {
+        var version = element.TryGetProperty("version", out var nested) && nested.ValueKind == JsonValueKind.Object ? nested : element;
+        return version.TryGetProperty("java", out var java) && java.TryGetProperty("version", out var javaVersion) &&
+               javaVersion.TryGetProperty("minimum", out var minimum) && minimum.TryGetInt32(out var value) && value >= 8
+            ? value : 17;
+    }
+
+    internal static bool IsStableVelocityChannel(string channel) =>
+        channel.Equals("STABLE", StringComparison.OrdinalIgnoreCase) || channel.Equals("RECOMMENDED", StringComparison.OrdinalIgnoreCase);
+
+    // Velocity 1.x predates the shutdown aliases and modern configuration the panel manages.
+    internal static bool IsSupportedVelocityVersion(string version) =>
+        version.Length <= 64 && int.TryParse(version.Split('.', '-')[0], out var major) && major >= 3;
 
     private async Task<InstallPlan> ResolveFabricAsync(string version, string? requestedLoader, string? requestedInstaller, bool includeExperimental, CancellationToken cancellationToken)
     {
@@ -603,6 +695,7 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
     private static CatalogDto FilterStable(CatalogDto value) => value with
     {
         PaperBuilds = value.PaperBuilds.ToDictionary(x => x.Key, x => (IReadOnlyList<PaperBuildDto>)x.Value.Where(y => !y.Experimental).ToList()),
+        VelocityBuilds = value.VelocityBuilds?.ToDictionary(x => x.Key, x => (IReadOnlyList<PaperBuildDto>)x.Value.Where(y => !y.Experimental).ToList(), StringComparer.Ordinal),
         FabricLoaders = value.FabricLoaders.Where(x => x.Stable).ToList(), FabricInstallers = value.FabricInstallers.Where(x => x.Stable).ToList(),
         ForgeBuilds = FilterStableBuilds(value.ForgeBuilds), NeoForgeBuilds = FilterStableBuilds(value.NeoForgeBuilds)
     };

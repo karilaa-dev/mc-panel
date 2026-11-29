@@ -9,6 +9,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Tomlyn;
 using Tomlyn.Model;
+using YamlDotNet.Core;
+using YamlDotNet.RepresentationModel;
 
 namespace McPanel.Api.Services;
 
@@ -31,13 +33,14 @@ public sealed class ModMetadataService(
             ?? throw PanelProblems.NotFound("Server");
         if (!plugin && server.Kind is not (ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge))
             throw PanelProblems.Validation("Mods are available only for Fabric, Forge, and NeoForge servers.");
-        if (plugin && server.Kind != ServerKind.Paper)
-            throw PanelProblems.Validation("Plugins are available only for Paper servers.");
+        if (plugin && server.Kind is not (ServerKind.Paper or ServerKind.Velocity))
+            throw PanelProblems.Validation("Plugins are available only for Paper and Velocity servers.");
 
-        var directory = Path.Combine(paths.Instance(serverId), plugin ? "plugins" : "mods");
-        if (!Directory.Exists(directory)) return [];
-        var files = Directory.EnumerateFiles(directory, "*.jar", SearchOption.TopDirectoryOnly)
-            .Where(IsRegularFile)
+        var root = paths.Instance(serverId);
+        var directory = Path.Combine(root, plugin ? "plugins" : "mods");
+        // A Velocity forwarding secret may be configured inside plugins/; never open it.
+        var velocity = plugin && server.Kind == ServerKind.Velocity ? VelocityProxyService.SecretScope(root) : null;
+        var files = ExtensionDirectory.VisibleJars(directory, velocity)
             .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
             .ToList();
         var result = new List<ModFileDto>(files.Count);
@@ -45,7 +48,7 @@ public sealed class ModMetadataService(
         {
             cancellationToken.ThrowIfCancellationRequested();
             result.Add(plugin
-                ? await ReadPluginFileAsync(file, cancellationToken)
+                ? await ReadPluginFileAsync(file, cancellationToken, server.Kind == ServerKind.Velocity)
                 : await ReadFileAsync(server.Kind, file, cancellationToken));
         }
         return result;
@@ -71,7 +74,7 @@ public sealed class ModMetadataService(
         }
     }
 
-    internal async Task<ModFileDto> ReadPluginFileAsync(string path, CancellationToken cancellationToken)
+    internal async Task<ModFileDto> ReadPluginFileAsync(string path, CancellationToken cancellationToken, bool velocity = false)
     {
         var info = new FileInfo(path);
         if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)
@@ -81,18 +84,24 @@ public sealed class ModMetadataService(
             using var archive = ZipFile.OpenRead(path);
             if (archive.Entries.Count > options.Value.MaxArchiveEntries)
                 return Invalid(info, "The JAR contains too many archive entries.");
+            if (velocity)
+            {
+                var velocityDescriptor = FindEntry(archive, "velocity-plugin.json");
+                if (velocityDescriptor is null) return Unrecognized(info, "No Velocity plugin descriptor was found.");
+                using var json = JsonDocument.Parse(await ReadTextAsync(velocityDescriptor, cancellationToken));
+                var root = json.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return Invalid(info, "velocity-plugin.json must contain a JSON object.");
+                var id = JsonString(root, "id");
+                return Parsed(info, velocityDescriptor.FullName, null, [new ModDeclarationDto(
+                    id, JsonString(root, "name") ?? id, JsonString(root, "version"), JsonString(root, "description"), ReadJsonAuthors(root))]);
+            }
             var descriptor = FindEntry(archive, "paper-plugin.yml") ?? FindEntry(archive, "plugin.yml");
             if (descriptor is null) return Unrecognized(info, "No Paper or Bukkit plugin descriptor was found.");
-            var values = ParsePluginDescriptor(await ReadTextAsync(descriptor, cancellationToken));
-            var name = Value(values, "name");
-            var version = Value(values, "version");
-            var description = Value(values, "description");
-            var authors = Values(values, "authors", "author");
-            var declaration = new ModDeclarationDto(name, name, version, description, authors);
+            var declaration = ParsePluginDescriptor(await ReadTextAsync(descriptor, cancellationToken));
             return Parsed(info, descriptor.FullName, null, [declaration]);
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException or JsonException or YamlException or DecoderFallbackException)
         {
             return Invalid(info, CleanMessage(exception.Message));
         }
@@ -272,7 +281,8 @@ public sealed class ModMetadataService(
             return value.EnumerateArray().Select(x => x.ValueKind switch
                 {
                     JsonValueKind.String => x.GetString(),
-                    JsonValueKind.Object when x.TryGetProperty("name", out var authorName) => authorName.GetString(),
+                    JsonValueKind.Object when x.TryGetProperty("name", out var authorName)
+                        && authorName.ValueKind == JsonValueKind.String => authorName.GetString(),
                     _ => null
                 })
                 .Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x!).ToList();
@@ -284,53 +294,25 @@ public sealed class ModMetadataService(
         ? []
         : value.Split([',', ';'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
 
-    private static IReadOnlyDictionary<string, IReadOnlyList<string>> ParsePluginDescriptor(string text)
+    private static ModDeclarationDto ParsePluginDescriptor(string text)
     {
-        var values = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        string? listKey = null;
-        foreach (var sourceLine in text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(text));
+        if (yaml.Documents.Count != 1 || yaml.Documents[0].RootNode is not YamlMappingNode fields)
+            throw new InvalidDataException("A Paper plugin descriptor must contain one YAML mapping.");
+
+        YamlNode? Field(string key) => fields.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value : null;
+        string? Scalar(string key) => (Field(key) as YamlScalarNode)?.Value;
+
+        var name = Scalar("name");
+        var authors = (Field("authors") ?? Field("author")) switch
         {
-            var line = sourceLine.TrimEnd();
-            var trimmed = line.TrimStart();
-            if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
-            if (line.Length != trimmed.Length)
-            {
-                if (listKey is not null && trimmed.StartsWith("- ", StringComparison.Ordinal))
-                    values[listKey].Add(Unquote(trimmed[2..].Trim()));
-                continue;
-            }
-            var separator = line.IndexOf(':');
-            if (separator <= 0) { listKey = null; continue; }
-            var key = line[..separator].Trim();
-            var raw = line[(separator + 1)..].Trim();
-            if (!values.TryGetValue(key, out var items)) values[key] = items = [];
-            items.Clear();
-            if (raw.Length == 0) { listKey = key; continue; }
-            listKey = null;
-            if (raw.StartsWith('[') && raw.EndsWith(']'))
-                items.AddRange(raw[1..^1].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(Unquote));
-            else items.Add(Unquote(raw));
-        }
-        return values.ToDictionary(x => x.Key, x => (IReadOnlyList<string>)x.Value, StringComparer.OrdinalIgnoreCase);
-    }
-
-    private static string? Value(IReadOnlyDictionary<string, IReadOnlyList<string>> values, string key) =>
-        values.TryGetValue(key, out var items) ? items.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) : null;
-
-    private static IReadOnlyList<string> Values(
-        IReadOnlyDictionary<string, IReadOnlyList<string>> values, params string[] keys)
-    {
-        foreach (var key in keys)
-            if (values.TryGetValue(key, out var items) && items.Count > 0)
-                return items.Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
-        return [];
-    }
-
-    private static string Unquote(string value)
-    {
-        value = value.Trim();
-        return value.Length >= 2 && ((value[0] == '"' && value[^1] == '"') || (value[0] == '\'' && value[^1] == '\''))
-            ? value[1..^1] : value;
+            YamlSequenceNode list => list.Children.OfType<YamlScalarNode>().Select(node => node.Value)
+                .OfType<string>().Where(value => !string.IsNullOrWhiteSpace(value)).ToArray(),
+            YamlScalarNode { Value: { Length: > 0 } author } => [author],
+            _ => Array.Empty<string>()
+        };
+        return new ModDeclarationDto(name, name, Scalar("version"), Scalar("description"), authors);
     }
 
     private static string? ReadJsonStringOrArray(JsonElement root, string name)
@@ -362,15 +344,5 @@ public sealed class ModMetadataService(
     private static long SafeLength(FileInfo file) { try { return file.Length; } catch { return 0; } }
     private static bool IsMissingOrUnresolved(string? value) =>
         string.IsNullOrWhiteSpace(value) || value.StartsWith("${", StringComparison.Ordinal);
-    private static bool IsRegularFile(string path)
-    {
-        try
-        {
-            var file = new FileInfo(path);
-            return file.Exists && (file.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0 && file.LinkTarget is null;
-        }
-        catch (IOException) { return false; }
-        catch (UnauthorizedAccessException) { return false; }
-    }
     private static string CleanMessage(string value) => string.IsNullOrWhiteSpace(value) ? "The mod metadata could not be read." : value.Length <= 256 ? value : value[..256];
 }

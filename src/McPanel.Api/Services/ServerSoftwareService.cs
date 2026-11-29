@@ -50,6 +50,7 @@ public sealed class ServerSoftwareService(
             var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
                 ?? throw PanelProblems.NotFound("Server");
             EnsureRegular(server);
+            EnsureCompatibleCore(server, request.Kind);
             EnsureStopped(server);
             if (request.Kind == ServerKind.CustomJar && request.CustomJarImportToken is { Length: > 0 } token)
                 await customJars.InspectAsync(token, cancellationToken);
@@ -64,6 +65,7 @@ public sealed class ServerSoftwareService(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.FindAsync([serverId], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         EnsureRegular(server);
+        EnsureCompatibleCore(server, request.Kind);
         EnsureStopped(server);
         var original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(server);
         var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == request.JavaRuntimeId, cancellationToken)
@@ -180,7 +182,9 @@ public sealed class ServerSoftwareService(
             try
             {
                 await console.AppendAsync(serverId, "system",
-                    $"Changed server core to {(request.Kind == ServerKind.CustomJar ? "Custom JAR" : request.Kind)} for Minecraft {server.Version}. Existing worlds and content were preserved.",
+                    request.Kind == ServerKind.Velocity
+                        ? $"Changed Velocity to {server.Version} build {server.DistributionBuild}. velocity.toml, plugins and other files were preserved."
+                        : $"Changed server core to {(request.Kind == ServerKind.CustomJar ? "Custom JAR" : request.Kind)} for Minecraft {server.Version}. Existing worlds and content were preserved.",
                     cancellationToken);
             }
             catch (Exception exception) { logger.LogWarning(exception, "Could not append server core change log for {ServerId}", serverId); }
@@ -256,10 +260,19 @@ public sealed class ServerSoftwareService(
             throw PanelProblems.Conflict("GATE_SOFTWARE_UNSUPPORTED", "Gate proxy configuration is managed from the Gate page.");
     }
 
+    // A proxy and a world server keep different files, so neither can become the other in place.
+    private static void EnsureCompatibleCore(ServerEntity server, ServerKind target)
+    {
+        if ((server.Kind == ServerKind.Velocity) != (target == ServerKind.Velocity))
+            throw PanelProblems.Conflict("VELOCITY_SOFTWARE_UNSUPPORTED", server.Kind == ServerKind.Velocity
+                ? "A Velocity proxy can only change to another Velocity version."
+                : "Create a separate Velocity proxy instead of converting a Minecraft server.");
+    }
+
     private static void EnsureJava(int actual, int required, ServerKind kind, string version)
     {
         if (actual < required || kind == ServerKind.Forge && required == 8 && actual != 8)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Minecraft {version} requires Java {required}{(kind == ServerKind.Forge && required == 8 ? " exactly" : " or newer")}.");
+            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{(kind == ServerKind.Velocity ? "Velocity" : "Minecraft")} {version} requires Java {required}{(kind == ServerKind.Forge && required == 8 ? " exactly" : " or newer")}.");
     }
 
     private static void Validate(ChangeServerSoftwareRequest request)

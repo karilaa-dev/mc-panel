@@ -11,7 +11,7 @@ import {
   Badge, Banner, Button, Checkbox, ClipboardText, CommandPalette, Input, InputArea, InputGroup, Label,
   LinkButton, Select, Switch, Tabs, cn,
 } from "@cloudflare/kumo"
-import { AlertCircleFilledIcon, AlertTriangleFilledIcon, ArrowRightIcon, CheckIcon, CircleCheckFilledIcon, CpuIcon, CubeIcon, DatabaseIcon, EyeIcon, EyeOffIcon, HistoryIcon, InfoCircleFilledIcon, MemoryIcon, PlayerPlayIcon, PlayerStopIcon, PlusIcon, RefreshIcon, SearchIcon, Terminal2Icon, ShareIcon, TrashIcon, UsersIcon } from "@/components/icons"
+import { AlertCircleFilledIcon, AlertTriangleFilledIcon, ArrowRightIcon, CheckIcon, CircleCheckFilledIcon, CpuIcon, CubeIcon, DatabaseIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, HistoryIcon, InfoCircleFilledIcon, MemoryIcon, PlayerPlayIcon, PlayerStopIcon, PlusIcon, RefreshIcon, SearchIcon, Terminal2Icon, ShareIcon, TrashIcon, UsersIcon } from "@/components/icons"
 import { ApiError, api } from "@/lib/api"
 import { createClientRequestId } from "@/lib/client-request-id"
 import { recommendedJavaMajor } from "@/lib/java-version"
@@ -23,7 +23,7 @@ import {
   memoryLimitMb,
 } from "@/lib/memory-allocation"
 import type { ModpackInspectionDto, RuntimeConfigurationDto, ServerKind, ServerPropertiesDto, ServerPropertyDefinitionDto, ServerPropertyDto, ServerState, ServerSummaryDto } from "@/lib/contracts"
-import { serverKindLabel } from "@/lib/server-kind"
+import { isProxyKind, serverKindLabel } from "@/lib/server-kind"
 import { toast } from "@/lib/toast"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { pendingLifecycleLabels, useServerLifecycle } from "@/hooks/use-server-lifecycle"
@@ -45,7 +45,7 @@ const gigabytes = (value: number) => new Intl.NumberFormat(undefined, { maximumF
 const usage = (used: number, total: number) => `${gigabytes(used)} / ${gigabytes(total)} GB`
 const duration = (seconds: number) => seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`
 const gib = (mb: number) => `${(mb / 1024).toFixed(1)} GiB`
-const kindDescription = (server: Pick<ServerSummaryDto, "kind" | "version">) => server.kind === "Gate" ? `Gate Proxy · ${server.version}` : `${serverKindLabel(server.kind)} · Minecraft ${server.version}`
+const kindDescription = (server: Pick<ServerSummaryDto, "kind" | "version">) => isProxyKind(server.kind) ? `${serverKindLabel(server.kind)} · ${server.version}` : `${serverKindLabel(server.kind)} · Minecraft ${server.version}`
 
 function needsAttention(server: ServerSummaryDto) {
   return server.state === "Crashed" || server.state === "Error" || server.restartRequired
@@ -120,7 +120,7 @@ export function DashboardPage() {
             </table>
           </div>
             : attentionOnly ? <EmptyState title="No servers need attention" action={<Button size="sm" onClick={() => setAttentionOnly(false)}>Show all servers</Button>} />
-            : <EmptyState icon={<CubeIcon />} title="No servers yet" description="Create a Minecraft server or a Gate proxy to get started." action={<LinkButton href="/create" variant="primary" icon={PlusIcon}>Create your first server</LinkButton>} />}
+            : <EmptyState icon={<CubeIcon />} title="No servers yet" description="Create a Minecraft server or a proxy to get started." action={<LinkButton href="/create" variant="primary" icon={PlusIcon}>Create your first server</LinkButton>} />}
     </section>
     <section aria-labelledby="host-heading" className="flex flex-col gap-3">
       <h2 id="host-heading" className="text-lg font-semibold text-kumo-strong">Host</h2>
@@ -147,7 +147,8 @@ export function DashboardPage() {
 const createSchema = z.object({
   name: z.string().min(2, "Use at least 2 characters.").max(48, "Use at most 48 characters.").regex(/^[a-zA-Z0-9 _-]+$/, "Use letters, numbers, spaces, - or _."),
   port: z.number({ error: "Enter a port number." }).int().min(1024, "Use port 1024 or higher.").max(65535, "Use port 65535 or lower."),
-  eulaAccepted: z.boolean().refine((value) => value, "You must accept the Minecraft EULA."),
+  // Required for Minecraft servers only; Velocity runs no Mojang software. Checked in submit().
+  eulaAccepted: z.boolean(),
 })
 type CreateFields = z.infer<typeof createSchema>
 type ServerCategory = "Regular" | "Proxy"
@@ -155,8 +156,15 @@ type InstallSource = "Official" | "CustomJar" | "Modpack"
 
 const categoryOptions = [
   { value: "Regular", title: "Regular server", description: "Runs a Minecraft world players join directly.", icon: <CubeIcon size={18} /> },
-  { value: "Proxy", title: "Proxy", description: "Minekube Gate routes players to one or more servers.", icon: <ShareIcon size={18} /> },
+  { value: "Proxy", title: "Proxy", description: "Velocity or Minekube Gate routes players to one or more servers.", icon: <ShareIcon size={18} /> },
 ] as const
+type ProxySoftware = "Velocity" | "Gate"
+const proxyOptions = [
+  { value: "Velocity", title: "Velocity", description: "PaperMC’s Java proxy, with plugins and modern forwarding." },
+  { value: "Gate", title: "Minekube Gate", description: "A lightweight Go proxy with Lite and Classic modes." },
+] as const
+const VELOCITY_MEMORY_MB = 512
+const VELOCITY_HEAP_GUIDE_URL = "https://docs.papermc.io/velocity/tuning/#allocate-enough-heap"
 const sourceOptions = [
   { value: "Official", title: "Official server core", description: "Verified Vanilla, Paper, Fabric, Forge, or NeoForge downloads." },
   { value: "CustomJar", title: "Custom JAR", description: "Upload your own executable server JAR." },
@@ -211,15 +219,25 @@ const creationSteps = {
   gate: { title: "Name and install", description: "Pick a verified Gate release and its listener." },
 }
 type CreationStep = keyof typeof creationSteps
-const creationPaths: Record<ServerCategory, CreationStep[]> = {
+type CreationPath = "Regular" | "Velocity" | "Gate"
+const creationPaths: Record<CreationPath, CreationStep[]> = {
   Regular: ["type", "version", "runtime", "confirm"],
-  Proxy: ["type", "gate"],
+  Velocity: ["type", "version", "runtime", "confirm"],
+  Gate: ["type", "gate"],
+}
+const velocityStepDescriptions: Partial<Record<CreationStep, string>> = {
+  version: "Select the Velocity version and build.",
+  runtime: "Assign a compatible Java runtime and RAM to the proxy.",
+  confirm: "Name the proxy and choose its listener port.",
 }
 
 export function CreateServerPage() {
   const navigate = useNavigate()
   const [step, setStep] = useState<CreationStep>("type")
   const [category, setCategory] = useState<ServerCategory>("Regular")
+  const [proxySoftware, setProxySoftware] = useState<ProxySoftware>("Velocity")
+  const creationPath: CreationPath = category === "Regular" ? "Regular" : proxySoftware
+  const velocity = creationPath === "Velocity"
   const [source, setSource] = useState<InstallSource>("Official")
   const [kind, setKind] = useState<ServerKind>("Paper")
   const jarUpload = useCustomJarUpload()
@@ -234,7 +252,7 @@ export function CreateServerPage() {
   const [memoryMb, setMemoryMb] = useState(4096)
   const [showExperimental, setShowExperimental] = useState(false)
   const [gateVersion, setGateVersion] = useState("")
-  const gateVersions = useQuery({ queryKey: ["gate-versions"], queryFn: api.gateVersions, enabled: category === "Proxy" })
+  const gateVersions = useQuery({ queryKey: ["gate-versions"], queryFn: api.gateVersions, enabled: creationPath === "Gate" })
   const selectedGateVersion = gateVersions.data?.includes(gateVersion) ? gateVersion : (gateVersions.data?.[0] ?? "")
   const [gateName, setGateName] = useState("Gate Proxy")
   const [gatePort, setGatePort] = useState(25565)
@@ -247,20 +265,22 @@ export function CreateServerPage() {
   })
   const { data: java = [] } = useQuery({ queryKey: ["java"], queryFn: api.java })
   const { data: systemInfo } = useQuery({ queryKey: ["system-info"], queryFn: api.systemInfo })
-  const serverKind: ServerKind = source === "Modpack" ? (packInspection?.kind ?? "Vanilla") : source === "CustomJar" ? "CustomJar" : kind
+  const serverKind: ServerKind = velocity ? "Velocity" : source === "Modpack" ? (packInspection?.kind ?? "Vanilla") : source === "CustomJar" ? "CustomJar" : kind
   const versions = useMemo(
     () => {
       if (!catalog || serverKind === "Gate" || serverKind === "CustomJar") return []
+      if (serverKind === "Velocity") return catalog.velocity ?? []
       if (serverKind === "NeoForge") return catalog.neoForge
       return catalog[serverKind.toLowerCase() as "vanilla" | "paper" | "fabric" | "forge"]
     },
     [catalog, serverKind],
   )
-  const version = source === "Modpack"
+  const version = velocity ? (versions.includes(selectedVersion) ? selectedVersion : (versions[0] ?? ""))
+    : source === "Modpack"
     ? (packInspection?.minecraftVersion ?? "")
     : source === "CustomJar" ? selectedVersion.trim()
       : versions.includes(selectedVersion) ? selectedVersion : (versions[0] ?? "")
-  const requiredJava = recommendedJavaMajor(version, serverKind)
+  const requiredJava = recommendedJavaMajor(version, serverKind, catalog?.velocityJava)
   const compatibleJava = java.filter((runtime) => serverKind === "Forge" && requiredJava === 8
     ? runtime.major === requiredJava
     : runtime.major >= requiredJava)
@@ -268,7 +288,8 @@ export function CreateServerPage() {
     ? selectedJavaId
     : (compatibleJava[0]?.id ?? "")
   const selectedRuntime = java.find((runtime) => runtime.id === javaId)
-  const builds = serverKind === "Paper" ? (catalog?.paperBuilds[version] ?? []) : []
+  const builds = serverKind === "Paper" ? (catalog?.paperBuilds[version] ?? [])
+    : serverKind === "Velocity" ? (catalog?.velocityBuilds?.[version] ?? []) : []
   const visibleBuilds = showExperimental ? builds : builds.filter((build) => !build.experimental)
   const build = visibleBuilds.some((item) => item.id === selectedBuild)
     ? selectedBuild
@@ -294,23 +315,27 @@ export function CreateServerPage() {
     : memoryLimitMb(DEFAULT_MEMORY_LIMIT_MB * 1024 ** 2)
   const effectiveMemoryMb = clampMemoryMb(memoryMb, supportedMemoryLimitMb, MEMORY_MIN_MB)
   const memoryCapacityAvailable = supportedMemoryLimitMb >= MEMORY_MIN_MB
-  const { register, handleSubmit, control, setValue, formState: { errors, isSubmitting } } = useForm<CreateFields>({ resolver: zodResolver(createSchema), defaultValues: { name: "My server", port: 25565, eulaAccepted: false } })
+  const { register, handleSubmit, control, setValue, setError, formState: { errors, isSubmitting } } = useForm<CreateFields>({ resolver: zodResolver(createSchema), defaultValues: { name: "My server", port: 25565, eulaAccepted: false } })
   const eula = useWatch({ control, name: "eulaAccepted" })
-  const isGate = category === "Proxy"
-  const steps = creationPaths[category]
+  const isGate = creationPath === "Gate"
+  const steps = creationPaths[creationPath]
   const index = steps.indexOf(step)
   const previous = steps[index - 1]
   const next = steps[index + 1]
-  const distributionReady = source === "Modpack" ? Boolean(packInspection)
+  const distributionReady = velocity ? true : source === "Modpack" ? Boolean(packInspection)
     : source === "CustomJar" ? Boolean(customJar && version)
       : serverKind === "Fabric"
         ? Boolean(loaderVersion && installerVersion)
         : serverKind === "Forge" || serverKind === "NeoForge" ? Boolean(loaderVersion) : true
-  const canAdvance = step === "type" ? Boolean(source === "Modpack" || kind) : step === "version" ? Boolean(version && distributionReady) : step === "runtime" ? Boolean(javaId) && memoryCapacityAvailable : eula
+  const canAdvance = step === "type" ? Boolean(velocity || source === "Modpack" || kind) : step === "version" ? Boolean(version && distributionReady) : step === "runtime" ? Boolean(javaId) && memoryCapacityAvailable : eula || velocity
 
   async function submit(values: CreateFields) {
+    if (!velocity && !values.eulaAccepted) {
+      setError("eulaAccepted", { message: "You must accept the Minecraft EULA." })
+      return
+    }
     try {
-      const job = source === "Modpack" && packInspection
+      const job = !velocity && source === "Modpack" && packInspection
         ? await api.createModpackServer({
           ...values,
           eulaAccepted: true,
@@ -322,7 +347,7 @@ export function CreateServerPage() {
         })
         : await api.createServer({
           ...values,
-          eulaAccepted: true,
+          eulaAccepted: !velocity,
           kind: serverKind,
           version,
           javaRuntimeId: javaId,
@@ -330,7 +355,7 @@ export function CreateServerPage() {
           clientRequestId,
           includeExperimental: showExperimental,
           ...(serverKind === "CustomJar" && customJar ? { customJarImportToken: customJar.token } : {}),
-          ...(serverKind === "Paper" && build ? { build } : {}),
+          ...((serverKind === "Paper" || serverKind === "Velocity") && build ? { build } : {}),
           ...(serverKind === "Fabric" ? { loaderVersion, installerVersion } : {}),
           ...((serverKind === "Forge" || serverKind === "NeoForge") ? { loaderVersion } : {}),
         })
@@ -358,26 +383,38 @@ export function CreateServerPage() {
 
   const footer = <>
     <Button disabled={!previous || isSubmitting || gateSubmitting} onClick={() => previous && setStep(previous)}>Back</Button>
-    {next ? <Button variant="primary" disabled={!canAdvance} onClick={() => setStep(next)}>Continue<ArrowRightIcon size={18} /></Button>
+    {next ? <Button key="continue" type="button" variant="primary" disabled={!canAdvance} onClick={() => setStep(next)}>Continue<ArrowRightIcon size={18} /></Button>
       : isGate ? <Button variant="primary" loading={gateSubmitting} disabled={!selectedGateVersion || gateVersions.isError} onClick={() => void submitGate()}>Create Gate server</Button>
-        : <Button variant="primary" form="create-form" type="submit" loading={isSubmitting} disabled={!eula}>Create server</Button>}
+        : <Button variant="primary" form="create-form" type="submit" loading={isSubmitting} disabled={!eula && !velocity}>{velocity ? "Create proxy" : "Create server"}</Button>}
   </>
 
   return <Page
     size="narrow"
-    title={step === "gate" ? "Create Gate Proxy" : "Create server"}
-    description={isGate ? "Install a verified Minekube Gate proxy as a managed server." : "Install a verified server core, a custom JAR, or a Modrinth modpack."}
+    title={step === "gate" ? "Create Gate Proxy" : velocity && step !== "type" ? "Create Velocity proxy" : "Create server"}
+    description={isGate ? "Install a verified Minekube Gate proxy as a managed server." : velocity ? "Install a verified PaperMC Velocity proxy as a managed server." : "Install a verified server core, a custom JAR, or a Modrinth modpack."}
   >
     <div className="flex w-full max-w-3xl flex-col gap-5">
       <Stepper steps={steps.map((id) => creationSteps[id].title)} current={index + 1} />
-      <Section title={creationSteps[step].title} description={creationSteps[step].description} footer={<div className="flex w-full items-center justify-between gap-3">{footer}</div>}>
+      <Section title={creationSteps[step].title} description={(velocity && velocityStepDescriptions[step]) || creationSteps[step].description} footer={<div className="flex w-full items-center justify-between gap-3">{footer}</div>}>
         <div>
           {step === "type" && <FormStack>
-            <ChoiceField label="Server category">{(labelId) => <ChoiceCards aria-labelledby={labelId} value={category} options={categoryOptions} onValueChange={(next) => { setCategory(next); if (next === "Regular") setSource("Official") }} />}</ChoiceField>
+            <ChoiceField label="Server category">{(labelId) => <ChoiceCards aria-labelledby={labelId} value={category} options={categoryOptions} onValueChange={(next) => {
+              setCategory(next)
+              if (next === "Regular") { setSource("Official"); setMemoryMb(4096) }
+              else if (proxySoftware === "Velocity") setMemoryMb(VELOCITY_MEMORY_MB)
+            }} />}</ChoiceField>
             {category === "Regular" ? <>
               <ChoiceField label="Installation source">{(labelId) => <ChoiceCards aria-labelledby={labelId} className="@2xl/section:grid-cols-3" value={source} options={sourceOptions} onValueChange={setSource} />}</ChoiceField>
               {source === "Official" && <ChoiceField label="Server core">{(labelId) => <ChoiceCards aria-labelledby={labelId} className="@2xl/section:grid-cols-3" value={kind as (typeof coreOptions)[number]["value"]} options={coreOptions} onValueChange={setKind} />}</ChoiceField>}
-            </> : <Banner icon={<InfoCircleFilledIcon />} title="Minekube Gate" description="Gate uses a separate two-step setup and keeps its files and forwarding secrets private." />}
+            </> : <>
+              <ChoiceField label="Proxy software">{(labelId) => <ChoiceCards aria-labelledby={labelId} value={proxySoftware} options={proxyOptions} onValueChange={(next) => {
+                setProxySoftware(next)
+                setMemoryMb(next === "Velocity" ? VELOCITY_MEMORY_MB : 4096)
+              }} />}</ChoiceField>
+              <Banner icon={<InfoCircleFilledIcon />} title={proxySoftware === "Velocity" ? "Velocity" : "Minekube Gate"} description={proxySoftware === "Velocity"
+                ? "Velocity installs from PaperMC’s verified downloads and runs on Java. Add backends and player forwarding after it is created."
+                : "Gate uses a separate two-step setup and keeps its files and forwarding secrets private."} />
+            </>}
           </FormStack>}
 
           {step === "gate" && <FormStack>
@@ -397,15 +434,24 @@ export function CreateServerPage() {
             <SwitchField id="gate-start-on-boot" label="Start on boot" description="Start this Gate instance whenever the managed runtime starts." checked={gateStartOnBoot} onCheckedChange={setGateStartOnBoot} />
           </FormStack>}
 
-          {step === "version" && source === "Modpack" && <ModpackPicker inspection={packInspection} selectedOptionalFiles={selectedOptionalFiles} onChange={(value, optional) => { setPackInspection(value); setSelectedOptionalFiles(optional) }} />}
+          {step === "version" && !velocity && source === "Modpack" && <ModpackPicker inspection={packInspection} selectedOptionalFiles={selectedOptionalFiles} onChange={(value, optional) => { setPackInspection(value); setSelectedOptionalFiles(optional) }} />}
 
-          {step === "version" && source === "CustomJar" && <FormStack>
+          {step === "version" && !velocity && source === "CustomJar" && <FormStack>
             <Input label="Minecraft version" placeholder="For example, 1.21.8" value={selectedVersion} onChange={(event) => setSelectedVersion(event.target.value)} description="Required for Java compatibility and server metadata." />
             <FileInput label="Executable server JAR" accept=".jar,application/java-archive" pending={jarUpload.isPending} fileName={customJar?.fileName} onFile={(file) => jarUpload.mutate(file)} description="A readable ZIP-format JAR with a Main-Class manifest. Uploads expire after one hour and can only be used once." />
             {customJar && <Banner icon={<CircleCheckFilledIcon />} title={customJar.fileName} description="Ready to install as Custom JAR." />}
           </FormStack>}
 
-          {step === "version" && source === "Official" && <FormStack>
+          {step === "version" && velocity && <FormStack>
+            <SwitchField id="experimental" label="Show experimental versions" description="Includes snapshot versions and beta builds." checked={showExperimental} onCheckedChange={setShowExperimental} />
+            {showExperimental && <Banner variant="alert" icon={<AlertTriangleFilledIcon />} title="Experimental proxy build" description="Snapshot and beta builds can break plugins or disconnect players. Back up velocity.toml before using them." />}
+            {!catalogLoading && !versions.length
+              ? <ErrorBanner title="Velocity versions unavailable" description="PaperMC’s download service could not be reached. Check the panel’s network connection and retry." />
+              : <Select label="Velocity version" className="w-full" loading={catalogLoading} placeholder="Choose a version" items={versions.map((item) => ({ value: item, label: item }))} value={version} onValueChange={(value) => value && setSelectedVersion(value as string)} />}
+            {visibleBuilds.length > 0 && <Select label="Velocity build" className="w-full" items={visibleBuilds.map((item) => ({ value: item.id, label: `${item.id} · ${item.channel}${item.experimental ? " (experimental)" : ""}` }))} value={build} onValueChange={(value) => value && setSelectedBuild(value as string)} />}
+          </FormStack>}
+
+          {step === "version" && !velocity && source === "Official" && <FormStack>
             <SwitchField id="experimental" label="Show experimental versions" description="Includes snapshots, unstable loader tools, and non-recommended builds." checked={showExperimental} onCheckedChange={setShowExperimental} />
             {showExperimental && <Banner variant="alert" icon={<AlertTriangleFilledIcon />} title="Experimental server core" description="Snapshots and unstable builds can corrupt worlds or break plugins. Back up important data before using them." />}
             {!catalogLoading && !versions.length
@@ -424,20 +470,27 @@ export function CreateServerPage() {
               ? <Select label="Java runtime" className="w-full" placeholder="Choose Java" items={compatibleJava.map((item) => ({ value: item.id, label: `Java ${item.major} · ${item.vendor}` }))} value={javaId} onValueChange={(value) => value && setSelectedJavaId(value as string)} />
               : <ErrorBanner title={`Java ${requiredJava}+ is required`} description="Install a compatible Java runtime on the host, then rescan from the Java page." />}
             {selectedRuntime && <Banner icon={<CircleCheckFilledIcon />} title="Compatible runtime found" description={<span className="font-mono text-sm [overflow-wrap:anywhere]">{selectedRuntime.path} · Java {selectedRuntime.major}</span>} />}
-            {memoryCapacityAvailable ? <MemoryField valueMb={effectiveMemoryMb} limitMb={supportedMemoryLimitMb} onChange={(value) => setMemoryMb(clampMemoryMb(value, supportedMemoryLimitMb, MEMORY_MIN_MB))} description={`Sets both Xms and Xmx to this exact value. Java can use additional memory outside the heap. Maximum selectable RAM: ${gib(supportedMemoryLimitMb)}.`} />
+            {memoryCapacityAvailable ? <MemoryField valueMb={effectiveMemoryMb} limitMb={supportedMemoryLimitMb} onChange={(value) => setMemoryMb(clampMemoryMb(value, supportedMemoryLimitMb, MEMORY_MIN_MB))} description={<>
+              {`Sets both Xms and Xmx to this exact value. Java can use additional memory outside the heap. Maximum selectable RAM: ${gib(supportedMemoryLimitMb)}.`}
+              {velocity && <span className="mt-2 block">
+                {gib(VELOCITY_MEMORY_MB)} is the starting heap for a small proxy. Increase it for more players or heavier plugins.{" "}
+                <a className="inline-flex items-center gap-1 font-medium text-kumo-link hover:underline" href={VELOCITY_HEAP_GUIDE_URL} target="_blank" rel="noreferrer">Velocity heap guidance<ExternalLinkIcon aria-hidden="true" /><span className="sr-only"> (opens in a new tab)</span></a>
+              </span>}
+            </>} />
               : <ErrorBanner title="Not enough allocatable host RAM" description={`A server needs at least a 0.5 GiB heap, but the host has ${gib(hostTotalMemoryLimitMb)}.`} />}
           </FormStack>}
 
           {step === "confirm" && <form id="create-form" onSubmit={handleSubmit(submit)} noValidate className="flex flex-col gap-5">
             <div className="grid gap-5 @xl/section:grid-cols-[minmax(0,1fr)_10rem]">
               <Input label="Server name" error={errors.name?.message} {...register("name")} />
-              <Input label="Game port" type="number" error={errors.port?.message} {...register("port", { valueAsNumber: true })} />
+              <Input label={velocity ? "Listener port" : "Game port"} type="number" error={errors.port?.message} {...register("port", { valueAsNumber: true })} />
             </div>
-            <div className="flex flex-col gap-1.5 rounded-lg bg-kumo-elevated p-4 ring ring-kumo-hairline">
+            {velocity ? <Banner icon={<InfoCircleFilledIcon />} title="No EULA required" description="Velocity is open-source proxy software and runs no Minecraft world. Each backend server keeps its own EULA." />
+              : <div className="flex flex-col gap-1.5 rounded-lg bg-kumo-elevated p-4 ring ring-kumo-hairline">
               <Checkbox label="I accept the Minecraft EULA" checked={eula} variant={errors.eulaAccepted ? "error" : "default"} onCheckedChange={(checked) => setValue("eulaAccepted", checked === true, { shouldValidate: true })} />
               <p className="pl-6 text-sm text-kumo-subtle">This writes eula=true for this server. MC Panel never bundles Minecraft server files.</p>
               {errors.eulaAccepted && <p className="pl-6 text-sm text-kumo-danger">{errors.eulaAccepted.message}</p>}
-            </div>
+            </div>}
           </form>}
         </div>
       </Section>
@@ -445,7 +498,7 @@ export function CreateServerPage() {
   </Page>
 }
 
-function MemoryField({ valueMb, limitMb, onChange, description, disabled }: { valueMb: number; limitMb: number; onChange: (value: number) => void; description: string; disabled?: boolean }) {
+function MemoryField({ valueMb, limitMb, onChange, description, disabled }: { valueMb: number; limitMb: number; onChange: (value: number) => void; description: ReactNode; disabled?: boolean }) {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-baseline justify-between gap-3">
@@ -604,7 +657,7 @@ export function ServerOverviewPage() {
       </Section>
       <Section title="Runtime details" actions={<LinkButton size="sm" variant="ghost" icon={Terminal2Icon} href={`/servers/${server.id}/console`}>Open console</LinkButton>}>
         <DetailList className="grid-cols-2" items={[
-          { label: "Game port", value: String(server.port) },
+          { label: server.kind === "Velocity" ? "Listener port" : "Game port", value: String(server.port) },
           { label: "Start on boot", value: server.startOnBoot ? "Enabled" : "Disabled" },
         ]} />
       </Section>
@@ -617,7 +670,7 @@ export function ServerOverviewPage() {
           onOpenChange={(open) => { setDeleteOpen(open); if (!open) setDeleteError(undefined) }}
           trigger={<Button variant="destructive" icon={TrashIcon}>Delete server</Button>}
           title={`Delete ${server.name}?`}
-          description="Its panel-managed files and backups are permanently removed. Gate instances also lose their private forwarding secrets."
+          description={server.kind === "Velocity" || server.kind === "Gate" ? "Its panel-managed proxy files, forwarding secrets, and backups are permanently removed." : "Its panel-managed files and backups are permanently removed."}
           confirmLabel={remove.isPending ? "Deleting…" : "Delete server"}
           tone="danger"
           pending={remove.isPending}
@@ -902,7 +955,9 @@ export function RuntimeSettingsPage() {
 function RuntimeSettingsEditor({ serverId, serverState, serverKind, initial, java, memoryLimitMb }: { serverId: string; serverState: ServerState; serverKind: ServerKind; initial: RuntimeConfigurationDto; java: Awaited<ReturnType<typeof api.java>>; memoryLimitMb: number }) {
   const queryClient = useQueryClient()
   const heapMemoryMb = clampMemoryMb(initial.maximumMemoryMb, memoryLimitMb, MEMORY_MIN_MB)
-  const [form, setForm] = useState<RuntimeConfigurationDto>({ ...initial, totalMemoryMb: heapMemoryMb, maximumMemoryMb: heapMemoryMb, initialMemoryMb: heapMemoryMb })
+  // The Aikar preset tunes a Minecraft world workload, so a proxy never offers or sends it.
+  const velocity = serverKind === "Velocity"
+  const [form, setForm] = useState<RuntimeConfigurationDto>({ ...initial, totalMemoryMb: heapMemoryMb, maximumMemoryMb: heapMemoryMb, initialMemoryMb: heapMemoryMb, useAikarFlags: velocity ? false : initial.useAikarFlags })
   const [confirmAikar, setConfirmAikar] = useState(false)
   const canSave = canEditServer(serverState)
   const memoryValid = form.maximumMemoryMb >= MEMORY_MIN_MB && form.maximumMemoryMb <= memoryLimitMb && form.maximumMemoryMb % MEMORY_STEP_MB === 0
@@ -924,27 +979,27 @@ function RuntimeSettingsEditor({ serverId, serverState, serverKind, initial, jav
     if (checked && serverKind !== "Paper") setConfirmAikar(true)
     else update("useAikarFlags", checked)
   }
-  return <Page title="Runtime" description="Server core, Java, RAM, startup behavior, and JVM arguments." actions={<HintButton variant="primary" loading={save.isPending} disabled={!canSave || !memoryValid} hint={canSave ? undefined : `Runtime settings cannot be saved while the server is ${serverState.toLowerCase()}.`} onClick={() => save.mutate()}>Save runtime settings</HintButton>}>
+  return <Page title="Runtime" description={velocity ? "Velocity version, Java, heap, startup behavior and JVM arguments." : "Server core, Java, RAM, startup behavior, and JVM arguments."} actions={<HintButton variant="primary" loading={save.isPending} disabled={!canSave || !memoryValid} hint={canSave ? undefined : `Runtime settings cannot be saved while the ${velocity ? "proxy" : "server"} is ${serverState.toLowerCase()}.`} onClick={() => save.mutate()}>Save runtime settings</HintButton>}>
     <Section title="Java and memory" description="Choose one RAM value; MC Panel applies it equally to Xms and Xmx.">
       <Select label="Java runtime" className="w-full" items={java.map((runtime) => ({ value: runtime.id, label: `Java ${runtime.major} · ${runtime.vendor}` }))} value={form.javaRuntimeId} onValueChange={(value) => value && update("javaRuntimeId", value as string)} />
       <MemoryField valueMb={form.maximumMemoryMb} limitMb={memoryLimitMb} onChange={changeMemory} description="Both Xms and Xmx use this exact value. Java can use additional memory outside the heap." />
     </Section>
-    <Section title="Startup and JVM" description="How the server process starts and recovers.">
+    <Section title="Startup and JVM" description={velocity ? "How the proxy process starts and recovers." : "How the server process starts and recovers."}>
       <div className="flex flex-col gap-5">
-        <SwitchField id="aikar-flags" label="Use Aikar flags" description="Adds PaperMC’s canonical non-memory JVM preset before your custom arguments." checked={form.useAikarFlags} onCheckedChange={changeAikar} />
+        {!velocity && <SwitchField id="aikar-flags" label="Use Aikar flags" description="Adds PaperMC’s canonical non-memory JVM preset before your custom arguments." checked={form.useAikarFlags} onCheckedChange={changeAikar} />}
         <SwitchField id="start-boot" label="Start on panel boot" description="Servers start one at a time after MC Panel is ready." checked={form.startOnBoot} onCheckedChange={(checked) => update("startOnBoot", checked)} />
         <SwitchField id="crash-recovery" label="Crash recovery" description="Retry unexpected exits up to three times." checked={form.crashRecovery} onCheckedChange={(checked) => update("crashRecovery", checked)} />
-        <InputArea label="Additional JVM arguments" className="font-mono text-sm" rows={3} maxLength={2048} value={form.jvmArguments} onChange={(event) => update("jvmArguments", event.target.value)} description="Custom arguments follow the Aikar preset. -jar, Xms/Xmx, and control characters are rejected." />
+        <InputArea label="Additional JVM arguments" className="font-mono text-sm" rows={3} maxLength={2048} value={form.jvmArguments} onChange={(event) => update("jvmArguments", event.target.value)} description={velocity ? "Custom arguments follow the heap flags. -jar, Xms/Xmx and control characters are rejected." : "Custom arguments follow the Aikar preset. -jar, Xms/Xmx, and control characters are rejected."} />
       </div>
     </Section>
     <ServerCoreSettingsSection />
-    <ConfirmDialog
+    {!velocity && <ConfirmDialog
       open={confirmAikar}
       onOpenChange={setConfirmAikar}
       title={`Enable Aikar flags for ${serverKind}?`}
       description={`The preset is designed for Paper. It can be used with ${serverKind}, but test performance and compatibility before relying on it.`}
       confirmLabel="Enable flags"
       onConfirm={() => update("useAikarFlags", true)}
-    />
+    />}
   </Page>
 }

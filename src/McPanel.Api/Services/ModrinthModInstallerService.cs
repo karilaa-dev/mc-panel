@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using McPanel.Api.Configuration;
 using McPanel.Api.Contracts;
 using McPanel.Api.Data;
@@ -16,9 +15,11 @@ public sealed class ModrinthModInstallerService(
     IDbContextFactory<StateDbContext> stateFactory,
     IServerProcessStatus processStatus,
     ConsoleService console,
+    ModMetadataService metadata,
     InstancePermissionService? permissions = null)
 {
     private const long MaximumCombinedArtifactBytes = 1_073_741_824;
+    private static readonly SafePathResolver Resolver = new();
 
     public Task<JobDto> QueueAsync(
         Guid serverId, InstallModrinthModRequest request, CancellationToken cancellationToken)
@@ -177,16 +178,20 @@ public sealed class ModrinthModInstallerService(
                 if (installables.Remove(dependency.File.FileName))
                     alreadyInstalledDependencyCount++;
             }
-            var directory = Path.Combine(paths.Instance(serverId), plugin ? "plugins" : "mods");
-            Directory.CreateDirectory(directory);
+            // Same destination rules as the local plugin installer: confined, link-free, never the Velocity secret.
+            var root = paths.Instance(serverId);
+            var folder = plugin ? "plugins" : "mods";
+            var velocity = server.Kind == ServerKind.Velocity ? VelocityProxyService.SecretScope(root) : null;
+            var directory = ExtensionDirectory.Prepare(Resolver, root, folder, velocity);
             var activations = new List<(string Source, string Destination)>();
             foreach (var item in installables.Values)
             {
-                var destination = Path.Combine(directory, item.File.FileName);
+                var targetName = plugin ? ExtensionDirectory.NormalizeJarName(item.File.FileName) : item.File.FileName;
+                var destination = ExtensionDirectory.Target(Resolver, root, folder, targetName, velocity);
                 if (File.Exists(destination))
                 {
                     if (!string.Equals(
-                            await Sha512Async(destination, cancellationToken),
+                            await ExtensionDirectory.Sha512Async(destination, cancellationToken),
                             item.File.Sha512,
                             StringComparison.OrdinalIgnoreCase))
                         throw PanelProblems.Conflict(
@@ -195,6 +200,25 @@ public sealed class ModrinthModInstallerService(
                     continue;
                 }
                 activations.Add((Path.Combine(stage, item.File.FileName), destination));
+            }
+            // A local build need not have a Modrinth fingerprint. The loader still identifies it by its declared id.
+            if (plugin && activations.Count > 0)
+            {
+                var ids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var installedFile in await metadata.ListPluginsAsync(serverId, cancellationToken))
+                    foreach (var declaration in installedFile.Mods)
+                        if (!string.IsNullOrWhiteSpace(declaration.Id)) ids.TryAdd(declaration.Id, installedFile.FileName);
+                foreach (var (source, destination) in activations)
+                {
+                    var incoming = await metadata.ReadPluginFileAsync(source, cancellationToken, server.Kind == ServerKind.Velocity);
+                    foreach (var declaration in incoming.Mods)
+                    {
+                        if (string.IsNullOrWhiteSpace(declaration.Id)) continue;
+                        if (!ids.TryAdd(declaration.Id, Path.GetFileName(destination)))
+                            throw PanelProblems.Conflict("PLUGIN_ALREADY_INSTALLED",
+                                $"Plugin '{declaration.Id}' is already provided by {ids[declaration.Id]}.");
+                    }
+                }
             }
             if (activations.Count == 0)
             {
@@ -220,8 +244,8 @@ public sealed class ModrinthModInstallerService(
                 }
                 server.RestartRequired |= server.State == ServerState.Running;
                 server.UpdatedAt = DateTimeOffset.UtcNow;
-                await db.SaveChangesAsync(cancellationToken);
-                if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, moved, cancellationToken);
+                if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, [directory, .. moved], CancellationToken.None);
+                await db.SaveChangesAsync(CancellationToken.None);
             }
             catch
             {
@@ -239,9 +263,8 @@ public sealed class ModrinthModInstallerService(
                   (alreadyInstalledDependencyCount == 0
                       ? ""
                       : $" ({alreadyInstalledDependencyCount} already installed)");
-            await console.AppendAsync(serverId, "system",
-                $"Installed {version.Name} ({version.Number}) from Modrinth as a {artifact}{dependencyMessage}.",
-                cancellationToken);
+            await console.LogInstallAsync(serverId,
+                $"Installed {version.Name} ({version.Number}) from Modrinth as a {artifact}{dependencyMessage}.");
             var completedLabel = dependencies.Count == 0
                 ? $"{char.ToUpperInvariant(artifact[0]) + artifact[1..]} installed"
                 : $"{char.ToUpperInvariant(artifact[0]) + artifact[1..]} and selected dependencies installed";
@@ -266,10 +289,4 @@ public sealed class ModrinthModInstallerService(
             $"{requested.Name} is already installed as {versions}. Remove the existing {artifact} before installing a different version.");
     }
 
-    private static async Task<string> Sha512Async(string path, CancellationToken cancellationToken)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 128 * 1024,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        return Convert.ToHexString(await SHA512.HashDataAsync(stream, cancellationToken));
-    }
 }

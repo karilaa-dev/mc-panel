@@ -13,7 +13,7 @@ import { HubConnectionBuilder, LogLevel } from "@microsoft/signalr"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useParams } from "react-router-dom"
 import { Badge, Banner, Button, DropdownMenu, Input, InputGroup, LinkButton, Switch, Table, Tabs } from "@cloudflare/kumo"
-import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon, ShieldCheckIcon, Terminal2Icon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon } from "@/components/icons"
+import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, PackageIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon, ShieldCheckIcon, Terminal2Icon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import { imageFileType } from "@/lib/image-file"
 import { isConsoleError } from "@/lib/terminal-format"
@@ -29,6 +29,7 @@ import type {
 import { useRetained } from "@/hooks/use-retained"
 import { HintButton } from "@/components/controls"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
+import { usePluginFileInstall } from "@/hooks/use-plugin-file-install"
 import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
 import { FileImagePreview } from "@/components/file-image-preview"
 import { ConfirmDialog, Modal, ModalClose } from "@/components/modal"
@@ -260,7 +261,7 @@ function ConsoleSession({ serverId }: { serverId: string }) {
   return (
     <Page
       title="Console"
-      description={isGate ? "Follow Gate logs across reconnects. Warnings and errors are highlighted." : "Send Minecraft commands and follow logs across reconnects. Warnings and errors are highlighted."}
+      description={isGate ? "Follow Gate logs across reconnects. Warnings and errors are highlighted." : server.data?.kind === "Velocity" ? "Send Velocity commands and follow logs across reconnects. Warnings and errors are highlighted." : "Send Minecraft commands and follow logs across reconnects. Warnings and errors are highlighted."}
     >
       <Section
         title={isGate ? "Gate output" : "Server output"}
@@ -296,7 +297,7 @@ function ConsoleSession({ serverId }: { serverId: string }) {
           </div>
         </div>
         <div className="h-[clamp(10rem,calc(100dvh_-_31rem),42rem)] @xl/section:h-[clamp(12rem,calc(100dvh_-_28rem),42rem)] overflow-hidden rounded-lg bg-kumo-base p-3 ring ring-kumo-line">
-          <Suspense fallback={<Skeleton className="h-full" />}><TerminalView onReady={onTerminalReady} label={isGate ? "Gate proxy console output" : "Minecraft server console output"} /></Suspense>
+          <Suspense fallback={<Skeleton className="h-full" />}><TerminalView onReady={onTerminalReady} label={isGate ? "Gate proxy console output" : server.data?.kind === "Velocity" ? "Velocity proxy console output" : "Minecraft server console output"} /></Suspense>
         </div>
         {!isGate && <form onSubmit={submit}>
           <InputGroup disabled={sendCommand.isPending || !canSendCommand}>
@@ -304,7 +305,7 @@ function ConsoleSession({ serverId }: { serverId: string }) {
             <InputGroup.Input
               aria-label="Console command"
               className="font-mono"
-              placeholder={canSendCommand ? "Enter a Minecraft command without /" : "Start the server to send commands"}
+              placeholder={canSendCommand ? (server.data?.kind === "Velocity" ? "Enter a Velocity command, such as glist" : "Enter a Minecraft command without /") : "Start the server to send commands"}
               value={command}
               maxLength={4096}
               title={commandHint}
@@ -384,6 +385,11 @@ function ServerFiles({ serverId }: { serverId: string }) {
   const segments = path.split("/").filter(Boolean)
   const join = (name: string) => [path, name].filter(Boolean).join("/")
   const isGate = server.data?.kind === "Gate"
+  const supportsPlugins = server.data?.kind === "Paper" || server.data?.kind === "Velocity"
+  const pluginInstall = usePluginFileInstall(serverId)
+  // A JAR directly inside plugins/ is already where the loader reads it.
+  const canInstallPlugin = (entry: FileEntryDto) =>
+    supportsPlugins && !entry.isDirectory && entry.name.toLowerCase().endsWith(".jar") && path !== "plugins"
 
   async function openEditor(entry: FileEntryDto) {
     const request = { kind: "opening", path: entry.path } as const
@@ -447,7 +453,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
   return (
     <Page
       title="Files"
-      description={isGate ? "Manage this Gate instance’s files. Forwarding secrets remain protected." : "Manage files inside this server’s confined directory."}
+      description={isGate ? "Manage this Gate instance’s files. Forwarding secrets remain protected." : server.data?.kind === "Velocity" ? "Manage this proxy’s files, including velocity.toml. The forwarding secret stays protected." : "Manage files inside this server’s confined directory."}
       actions={<>
         <input
           ref={uploadRef}
@@ -471,7 +477,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
       {modifyHint && !server.isLoading && <Banner variant="secondary" icon={<InfoCircleFilledIcon />} title="File changes are paused" description={modifyHint} />}
       <Section
         title={breadcrumb}
-        description={isGate ? "Gate configuration, versions, rollback data, and logs are available here. The keys directory is intentionally hidden." : "Archives are extracted with traversal, symlink, size, and entry-count checks."}
+        description={isGate ? "Gate configuration, versions, rollback data, and logs are available here. The keys directory is intentionally hidden." : server.data?.kind === "Velocity" ? "Edit velocity.toml here for settings the Backends page does not manage. forwarding.secret is hidden; reveal it from Backends." : "Archives are extracted with traversal, symlink, size, and entry-count checks."}
         actions={<Button size="sm" variant="ghost" shape="square" icon={RefreshIcon} aria-label="Refresh files" loading={files.isFetching && !files.isLoading} onClick={() => void refresh()} />}
         flush
       >
@@ -507,6 +513,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
                             ? <DropdownMenu.Item icon={PhotoIcon} onClick={() => setDialog({ kind: "preview", path: entry.path })}>Preview image</DropdownMenu.Item>
                             : <DropdownMenu.Item icon={PencilIcon} onClick={() => void openEditor(entry)}>Edit text</DropdownMenu.Item>)}
                           {!entry.isDirectory && <DropdownMenu.LinkItem icon={DownloadIcon} href={api.fileDownloadUrl(serverId, entry.path)}>Download</DropdownMenu.LinkItem>}
+                          {canInstallPlugin(entry) && <DropdownMenu.Item icon={PackageIcon} disabled={!canModify || pluginInstall.isPending} onClick={() => pluginInstall.mutate({ kind: "files", path: entry.path })}>Install plugin (copy to plugins)</DropdownMenu.Item>}
                           {!entry.isDirectory && entry.name.toLowerCase().endsWith(".zip") && <DropdownMenu.Item icon={FileZipIcon} disabled={!canModify} onClick={() => mutate.mutate(() => api.extractFile(serverId, entry.path, path))}>Extract here</DropdownMenu.Item>}
                           <DropdownMenu.Item icon={ArrowsLeftRightIcon} disabled={!canModify} onClick={() => { setDialog({ kind: "operation", operation: { type: "move", entry }, value: entry.path }) }}>Move or rename</DropdownMenu.Item>
                           <DropdownMenu.Separator />
@@ -678,15 +685,17 @@ export function BackupsPage() {
   const [deleting, setDeleting] = useState<{ id: string; fileName: string }>()
   const shownDeleting = useRetained(deleting)
   const canCreate = server.data?.state === "Stopped" || server.data?.state === "Running"
+  const velocity = server.data?.kind === "Velocity"
+  const subject = velocity ? "proxy" : "server"
   const createHint = server.isLoading
     ? "Backup creation is unavailable while the server state loads."
     : canCreate
       ? undefined
-      : `A backup cannot be created while the server is ${server.data?.state.toLowerCase() ?? "unavailable"}.`
+      : `A backup cannot be created while the ${subject} is ${server.data?.state.toLowerCase() ?? "unavailable"}.`
   const canRestore = server.data?.state === "Stopped"
   const restoreHint = server.isLoading
     ? "Restore is unavailable while the server state loads."
-    : "Stop the server before restoring a backup."
+    : `Stop the ${subject} before restoring a backup.`
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["backups", serverId] })
   const exportServer = useMutation({ mutationFn: () => api.exportServer(serverId), onSuccess: () => toast.message("Export queued", { description: "Open Activity to follow progress and download it." }), onError: (error) => toast.error(error.message) })
   const create = useMutation({
@@ -707,12 +716,16 @@ export function BackupsPage() {
   })
 
   return (
-    <Page title="Backups" description="Consistent world backups with automatic save-off, flush, and save-on handling." actions={<>
-      <HintButton icon={FileExportIcon} loading={exportServer.isPending} disabled={!canCreate} hint={createHint} onClick={() => exportServer.mutate()}>Export server</HintButton>
+    <Page title="Backups" description={!server.data ? "Backup archives for this instance." : velocity
+      ? "Snapshot the proxy’s configuration, forwarding secret, plugins and their local data before making changes. Back up backend worlds from each server’s Backups page."
+      : "Consistent world backups with automatic save-off, flush, and save-on handling."} actions={<>
+      <HintButton icon={FileExportIcon} loading={exportServer.isPending} disabled={!canCreate} hint={createHint} onClick={() => exportServer.mutate()}>{velocity ? "Export proxy" : "Export server"}</HintButton>
       <HintButton variant="primary" icon={PlusIcon} loading={create.isPending} disabled={!canCreate} hint={createHint} onClick={() => create.mutate()}>Create backup</HintButton>
     </>}>
       {createHint && !server.isLoading && <Banner variant="secondary" icon={<InfoCircleFilledIcon />} title="Backups are paused" description={createHint} />}
-      <Section title="Backup archive" description={canRestore ? "Restoring always creates a safety backup first." : "Stop the server to restore a backup. Restoring always creates a safety backup first."} flush>
+      <Section title="Backup archive" description={velocity
+        ? (canRestore ? "A restore saves a safety copy, then replaces the proxy files and restores the recorded software settings." : "Stop the proxy to restore a backup. The panel saves a safety copy first.")
+        : (canRestore ? "Restoring always creates a safety backup first." : "Stop the server to restore a backup. Restoring always creates a safety backup first.")} flush>
         <QueryFeedback query={backups} />
         {backups.isLoading ? <div className="flex flex-col gap-3 p-4">{Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-10" />)}</div> : backups.isError && !backups.data ? null : backups.data?.length ? <Table className="record-table">
           <Table.Header><Table.Row><th scope="col">Created</th><th scope="col">Reason</th><th scope="col">Size</th><th scope="col">Status</th><th scope="col"><span className="sr-only">Actions</span></th></Table.Row></Table.Header>
@@ -726,7 +739,7 @@ export function BackupsPage() {
               <ConfirmDialog
                 trigger={<HintButton size="sm" icon={HistoryIcon} disabled={!canRestore} hint={canRestore ? undefined : restoreHint} aria-label={`Restore ${backup.fileName}`}>Restore</HintButton>}
                 title="Restore this backup?"
-                description="The server must be stopped. Current data is protected with a safety backup before files are replaced."
+                description={velocity ? "The proxy must be stopped. Its current files are saved in a safety backup before they are replaced." : "The server must be stopped. Current data is protected with a safety backup before files are replaced."}
                 confirmLabel="Restore backup"
                 onConfirm={() => restore.mutate(backup.id)}
               />
@@ -740,7 +753,7 @@ export function BackupsPage() {
               </DropdownMenu>
             </div></Table.Cell>
           </Table.Row>)}</Table.Body>
-        </Table> : <EmptyState inset size="sm" icon={<ArchiveIcon />} title="No backups yet" description="Create a manual backup or add one to a schedule." />}
+        </Table> : <EmptyState inset size="sm" icon={<ArchiveIcon />} title="No backups yet" description={velocity ? "Create an archive to keep a copy of your current proxy setup." : "Create a manual backup or add one to a schedule."} />}
       </Section>
       <ConfirmDialog
         open={Boolean(deleting)}

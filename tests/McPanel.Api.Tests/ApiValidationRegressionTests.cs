@@ -189,11 +189,13 @@ public sealed partial class ApiValidationRegressionTests : IAsyncLifetime
     public async Task Gate_backend_preview_uses_proposed_mode_without_saving_and_rejects_stale_or_missing_targets()
     {
         var gateId = Guid.NewGuid();
+        var velocityId = Guid.NewGuid();
         var settings = new GateSettingsEntity { ServerId = gateId, Mode = GateMode.Lite, ApiPort = 32127 };
         var factory = _factory!.Services.GetRequiredService<IDbContextFactory<StateDbContext>>();
         await using (var db = await factory.CreateDbContextAsync())
         {
             db.Servers.Add(new ServerEntity { Id = gateId, Name = "Gate preview", Version = "1", JavaRuntimeId = "", Kind = ServerKind.Gate, Port = 32126, State = ServerState.Stopped });
+            db.Servers.Add(new ServerEntity { Id = velocityId, Name = "Velocity preview", Version = "4.3.1", JavaRuntimeId = JavaId, Kind = ServerKind.Velocity, Port = 32128, State = ServerState.Stopped });
             db.GateSettings.Add(settings);
             await db.SaveChangesAsync();
         }
@@ -217,6 +219,8 @@ public sealed partial class ApiValidationRegressionTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
         using var proxyTarget = await Preview("Classic", settings.Revision, gateId);
         Assert.Equal(HttpStatusCode.BadRequest, proxyTarget.StatusCode);
+        using var velocityTarget = await Preview("Classic", settings.Revision, velocityId);
+        await AssertProblemAsync(velocityTarget, HttpStatusCode.BadRequest, "GATE_CONFIG_INVALID");
         await using var check = await factory.CreateDbContextAsync();
         var saved = await check.GateSettings.SingleAsync(x => x.ServerId == gateId);
         Assert.Equal(GateMode.Lite, saved.Mode);
@@ -332,6 +336,41 @@ public sealed partial class ApiValidationRegressionTests : IAsyncLifetime
         Assert.Single(persisted);
         Assert.Null(persisted[_serverId]);
         Assert.Null((await check.Servers.SingleAsync(x => x.Id == _serverId)).PublicHost);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Velocity_export_and_offline_import_protect_secret_permissions(bool multi)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var config = await ConvertToVelocityAsync();
+        var text = await File.ReadAllTextAsync(config);
+        var keyPath = Path.Combine(_paths!.Instance(_serverId), "backend.key");
+        var configuredPath = multi ? keyPath : "backend.key";
+        await File.WriteAllTextAsync(config, text.Replace("\"forwarding.secret\"", VelocityToml.Quote(configuredPath), StringComparison.Ordinal));
+        await File.WriteAllTextAsync(keyPath, "fixture");
+        var single = _factory!.Services.GetRequiredService<ServerExportService>();
+        var multiple = _factory.Services.GetRequiredService<InstanceExportService>();
+        var job = multi ? await multiple.QueueAsync(new(false, [_serverId]), default) : await single.QueueAsync(_serverId, default);
+        var outcome = await WaitForJobAsync(job.Id);
+        Assert.Equal("Completed", outcome.GetProperty("state").GetString());
+        var archive = multi ? multiple.FilePath(job.Id) : single.FilePath(job.Id);
+        var stage = Path.Combine(_root, "inspect-export");
+        var options = new PanelOptions { DataDirectory = Path.Combine(_root, "import-data"), ConfigDirectory = Path.Combine(_root, "import-config"), ReservedDiskBytes = 0 };
+        var manifest = await RecoveryArchive.ExtractAsync(archive, stage, options.MaxBackupBytes, options.MaxBackupEntries, 0, default);
+        var folder = multi ? Path.Combine(stage, "instances", _serverId.ToString("N")) : Path.Combine(stage, "instance");
+        var secret = Path.Combine(folder, "backend.key");
+        var ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        Assert.Equal(ownerOnly, File.GetUnixFileMode(secret));
+
+        // A previously produced archive can record a broader mode. Tighten it before publishing the import.
+        File.SetUnixFileMode(secret, ownerOnly | UnixFileMode.GroupRead);
+        var legacy = Path.Combine(_root, "previous-export.zip");
+        await RecoveryArchive.PackAsync(stage, legacy, manifest.Kind, manifest.CapturedAt, default);
+        var restored = new PanelPaths(options);
+        await ServerExportService.ImportAsync(legacy, restored, options, default);
+        Assert.Equal(ownerOnly, File.GetUnixFileMode(Path.Combine(restored.Instance(_serverId), "backend.key")));
     }
 
     [Fact]

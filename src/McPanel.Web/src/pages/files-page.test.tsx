@@ -15,6 +15,7 @@ vi.mock("@/lib/api", () => ({
     fileDownloadUrl: vi.fn(() => "/download-image"),
     readFile: vi.fn(),
     saveFile: vi.fn(),
+    installPluginFromFiles: vi.fn(),
   },
 }))
 
@@ -178,5 +179,36 @@ describe("File image preview", () => {
     await user.click(await screen.findByRole("button", { name: "server-icon.PNG" }))
     expect(await screen.findByText("Could not preview image")).toBeVisible()
     expect(screen.getByRole("link", { name: "Download image" })).toHaveAttribute("href", "/download-image")
+  })
+})
+
+describe("FilesPage plugin installation", () => {
+  const jar = { name: "motd.jar", path: "uploads/motd.jar", isDirectory: false, size: 2048, modifiedAt: new Date().toISOString() }
+
+  it("copies a JAR into plugins from its menu and refreshes the listing", async () => {
+    const user = userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Running", "Velocity"))
+    mockedApi.files.mockResolvedValue([jar])
+    mockedApi.installPluginFromFiles.mockResolvedValue({
+      fileName: "motd.jar", alreadyInstalled: false, restartRequired: true,
+      plugin: { fileName: "motd.jar", size: 2048, metadataFormat: "velocity-plugin.json", status: "Parsed", mods: [{ id: "motd", name: "MOTD", version: "1", description: null, authors: [] }] },
+    })
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Actions for motd.jar" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Install plugin (copy to plugins)" }))
+    await waitFor(() => expect(mockedApi.installPluginFromFiles).toHaveBeenCalledWith("server-1", "uploads/motd.jar"))
+    await waitFor(() => expect(mockedApi.files).toHaveBeenCalledTimes(2))
+  })
+
+  it("offers Install plugin only on servers that load plugins", async () => {
+    const user = userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Stopped", "Fabric"))
+    mockedApi.files.mockResolvedValue([jar])
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Actions for motd.jar" }))
+    expect(await screen.findByRole("menuitem", { name: "Move or rename" })).toBeVisible()
+    expect(screen.queryByRole("menuitem", { name: /Install plugin/ })).not.toBeInTheDocument()
   })
 })

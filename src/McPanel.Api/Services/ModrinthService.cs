@@ -32,6 +32,10 @@ public sealed class ModrinthService(
     {
         "paper", "purpur", "spigot", "bukkit"
     };
+    private static readonly HashSet<string> VelocityPluginLoaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "velocity"
+    };
     private static readonly HashSet<string> SupportedPackLoaders = new(StringComparer.OrdinalIgnoreCase)
     {
         "fabric", "forge", "neoforge", "minecraft"
@@ -58,13 +62,14 @@ public sealed class ModrinthService(
             var server = await ServerAsync(serverId.Value, cancellationToken);
             var defaultLoader = projectType == "mod"
                 ? Loader(server.Kind) ?? throw PanelProblems.Validation("Modrinth mod browsing is only available for Fabric, Forge, and NeoForge servers.")
-                : PluginLoader(server.Kind) ?? throw PanelProblems.Validation("Modrinth plugin browsing is only available for Paper servers.");
-            var selectedVersion = FilterValue(gameVersion, server.Version, "Minecraft version");
+                : PluginLoader(server.Kind) ?? throw PanelProblems.Validation("Modrinth plugin browsing is only available for Paper and Velocity servers.");
+            // Velocity's own version is not a Minecraft version, so its plugins are only filtered by game version on request.
+            var selectedVersion = GameVersionFilter(server, gameVersion);
             var selectedLoader = FilterValue(loader, defaultLoader, "loader").ToLowerInvariant();
-            var supported = projectType == "mod" ? SupportedModLoaders : SupportedPluginLoaders;
+            var supported = projectType == "mod" ? SupportedModLoaders : PluginLoaders(server.Kind);
             if (!supported.Contains(selectedLoader))
                 throw PanelProblems.Validation($"The selected Modrinth {projectType} loader is unsupported.");
-            facets.Add(new[] { $"versions:{selectedVersion}" });
+            if (selectedVersion is not null) facets.Add(new[] { $"versions:{selectedVersion}" });
             facets.Add(new[] { $"categories:{selectedLoader}" });
             facets.Add(new[] { "server_side!=unsupported" });
         }
@@ -107,13 +112,13 @@ public sealed class ModrinthService(
             var defaultLoader = projectType == "mod"
                 ? Loader(server.Kind) ?? throw PanelProblems.Validation("This server does not support mods.")
                 : PluginLoader(server.Kind) ?? throw PanelProblems.Validation("This server does not support plugins.");
-            var selectedVersion = FilterValue(gameVersion, server.Version, "Minecraft version");
+            var selectedVersion = GameVersionFilter(server, gameVersion);
             var selectedLoader = FilterValue(loader, defaultLoader, "loader").ToLowerInvariant();
-            var supported = projectType == "mod" ? SupportedModLoaders : SupportedPluginLoaders;
+            var supported = projectType == "mod" ? SupportedModLoaders : PluginLoaders(server.Kind);
             if (!supported.Contains(selectedLoader))
                 throw PanelProblems.Validation($"The selected Modrinth {projectType} loader is unsupported.");
-            suffix = $"?game_versions={Uri.EscapeDataString(JsonSerializer.Serialize(new[] { selectedVersion }))}" +
-                     $"&loaders={Uri.EscapeDataString(JsonSerializer.Serialize(new[] { selectedLoader }))}&include_changelog=false";
+            suffix = (selectedVersion is null ? "?" : $"?game_versions={Uri.EscapeDataString(JsonSerializer.Serialize(new[] { selectedVersion }))}&") +
+                     $"loaders={Uri.EscapeDataString(JsonSerializer.Serialize(new[] { selectedLoader }))}&include_changelog=false";
         }
         else suffix = "?include_changelog=false";
         var uri = new Uri($"https://api.modrinth.com/v2/project/{Uri.EscapeDataString(projectId.Trim())}/version{suffix}");
@@ -164,10 +169,11 @@ public sealed class ModrinthService(
         if (PluginLoader(server.Kind) is null)
             throw PanelProblems.Validation("This server does not support Modrinth plugins.");
         var version = await VersionAsync(versionId, cancellationToken);
+        var velocity = server.Kind == ServerKind.Velocity;
         if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) ||
-            !version.GameVersions.Contains(server.Version, StringComparer.Ordinal) ||
-            !version.Loaders.Any(SupportedPluginLoaders.Contains))
-            throw PanelProblems.Validation("The selected Modrinth version is not compatible with this Paper server.");
+            !velocity && !version.GameVersions.Contains(server.Version, StringComparer.Ordinal) ||
+            !version.Loaders.Any(PluginLoaders(server.Kind).Contains))
+            throw PanelProblems.Validation($"The selected Modrinth version is not compatible with this {(velocity ? "Velocity proxy" : "Paper server")}.");
         var file = InstallableJar(version);
         return (server, version, file);
     }
@@ -260,9 +266,11 @@ public sealed class ModrinthService(
     public async Task<IReadOnlyList<InstalledModrinthArtifact>> InstalledArtifactsAsync(
         Guid serverId, bool plugin, CancellationToken cancellationToken)
     {
-        var directory = Path.Combine(paths.Instance(serverId), plugin ? "plugins" : "mods");
-        if (!Directory.Exists(directory)) return [];
-        var files = Directory.EnumerateFiles(directory, "*.jar", SearchOption.TopDirectoryOnly)
+        var root = paths.Instance(serverId);
+        var directory = Path.Combine(root, plugin ? "plugins" : "mods");
+        var velocity = plugin && (await ServerAsync(serverId, cancellationToken)).Kind == ServerKind.Velocity
+            ? VelocityProxyService.SecretScope(root) : null;
+        var files = ExtensionDirectory.VisibleJars(directory, velocity)
             .Select(path => new FileInfo(path))
             .Where(IsRegularFile)
             .ToList();
@@ -322,7 +330,19 @@ public sealed class ModrinthService(
         _ => null
     };
 
-    internal static string? PluginLoader(ServerKind kind) => kind == ServerKind.Paper ? "paper" : null;
+    internal static string? PluginLoader(ServerKind kind) => kind switch
+    {
+        ServerKind.Paper => "paper",
+        ServerKind.Velocity => "velocity",
+        _ => null
+    };
+
+    private static HashSet<string> PluginLoaders(ServerKind kind) => kind == ServerKind.Velocity ? VelocityPluginLoaders : SupportedPluginLoaders;
+
+    private static string? GameVersionFilter(ServerEntity server, string? requested) =>
+        server.Kind == ServerKind.Velocity && string.IsNullOrWhiteSpace(requested)
+            ? null
+            : FilterValue(requested, server.Version, "Minecraft version");
 
     private static ModrinthVersion ParseVersion(JsonElement value)
     {

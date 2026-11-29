@@ -58,6 +58,7 @@ public sealed class InstanceExportService(PanelPaths paths, IDbContextFactory<St
                     var backup = await backups.CreateLockedAsync(server.Id, job, "Instance export", token);
                     await backups.ExtractForRecoveryAsync(Path.Combine(paths.ServerBackups(server.Id), backup.FileName), target, token);
                 }
+                InstancePermissionService.ProtectExportedSecrets(server.Kind, target, paths.Instance(server.Id));
                 if (Directory.Exists(paths.ServerModpack(server.Id)))
                     await ArchiveIO.CopyAsync(paths.ServerModpack(server.Id), Path.Combine(stage, "modpacks", server.Id.ToString("N")), token);
                 if (server.IconRevision is { } revision && ValidIcon(revision) && File.Exists(Path.Combine(paths.Icons, revision + ".png")))
@@ -125,6 +126,7 @@ public sealed class InstanceExportService(PanelPaths paths, IDbContextFactory<St
                 throw new InvalidDataException("The server launch target is missing.");
             if (Directory.Exists(paths.Instance(server.Id)) || Directory.Exists(paths.ServerModpack(server.Id)))
                 throw new IOException("Existing instance data would be replaced. No instances were imported.");
+            InstancePermissionService.ProtectExportedSecrets(server.Kind, source, paths.Instance(server.Id));
             server.State = ServerState.Stopped; server.ProcessId = null; server.StartedAt = null;
             server.StartOnBoot = false; server.CrashRecovery = false; server.CrashAttempts = 0;
             if (server.IconRevision is { } revision && !ValidIcon(revision)) throw new InvalidDataException("Invalid instance icon revision.");

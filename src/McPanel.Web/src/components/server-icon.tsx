@@ -15,7 +15,7 @@ import { ConfirmDialog, Modal, ModalClose } from "@/components/modal"
 const acceptedTypes = new Set(["image/png", "image/jpeg", "image/webp"])
 
 export function ServerAvatar({ server, className }: { server: Pick<ServerSummaryDto, "id" | "name" | "iconRevision"> & { kind?: ServerSummaryDto["kind"] }; className?: string }) {
-  const Glyph = server.kind === "Gate" ? ShareIcon : CubeIcon
+  const Glyph = server.kind === "Gate" || server.kind === "Velocity" ? ShareIcon : CubeIcon
   return (
     <Avatar.Root data-slot="avatar" data-shape="square" className={cn("relative inline-flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-[22%] bg-kumo-recessed text-kumo-subtle ring ring-kumo-hairline select-none", className)}>
       {server.iconRevision && <Avatar.Image src={api.serverIconUrl(server.id, server.iconRevision)} alt={`${server.name} icon`} className="size-full object-cover [image-rendering:pixelated]" />}

@@ -1,3 +1,4 @@
+import { isProxyKind } from "@/lib/server-kind"
 import { serverLifecycle } from "@/lib/server-lifecycle"
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react"
 import { Link, Outlet, useLocation } from "react-router-dom"
@@ -21,11 +22,14 @@ type NavigationItem = {
   label: string
   path: string
   icon: IconComponent
-  gateOnly?: boolean
-  minecraftOnly?: boolean
-  moddedOnly?: boolean
-  paperOnly?: boolean
+  /** Server kinds that offer the page. Omitted means every server type. */
+  kinds?: (server: ServerSummaryDto) => boolean
 }
+
+const isGate = (server: ServerSummaryDto) => server.kind === "Gate"
+const isVelocity = (server: ServerSummaryDto) => server.kind === "Velocity"
+const isJavaServer = (server: ServerSummaryDto) => server.kind !== "Gate"
+const isMinecraft = (server: ServerSummaryDto) => !isProxyKind(server.kind)
 
 const dashboardItem: NavigationItem = { label: "Dashboard", path: "/", icon: LayoutDashboardIcon }
 const createItem: NavigationItem = { label: "Create server", path: "/create", icon: PlusIcon }
@@ -34,17 +38,19 @@ const serverItems: NavigationItem[] = [
   { label: "Overview", path: "", icon: GaugeIcon },
   { label: "Console", path: "/console", icon: Terminal2Icon },
   { label: "Files", path: "/files", icon: FolderIcon },
-  { label: "Backends", path: "/backends", icon: SignRightIcon, gateOnly: true },
-  { label: "Gate settings", path: "/gate", icon: ShareIcon, gateOnly: true },
-  { label: "Players", path: "/players", icon: UsersIcon, minecraftOnly: true },
-  { label: "Backups", path: "/backups", icon: ArchiveIcon, minecraftOnly: true },
-  { label: "Schedules", path: "/schedules", icon: CalendarCheckIcon, minecraftOnly: true },
-  { label: "Server properties", path: "/properties", icon: AdjustmentsHorizontalIcon, minecraftOnly: true },
-  { label: "Server icon", path: "/icon", icon: PhotoIcon, minecraftOnly: true },
-  { label: "Runtime", path: "/runtime", icon: CpuIcon, minecraftOnly: true },
+  // Both proxies list their backends in the same row.
+  { label: "Backends", path: "/backends", icon: SignRightIcon, kinds: isGate },
+  { label: "Backends", path: "/velocity", icon: SignRightIcon, kinds: isVelocity },
+  { label: "Gate settings", path: "/gate", icon: ShareIcon, kinds: isGate },
+  { label: "Players", path: "/players", icon: UsersIcon, kinds: isMinecraft },
+  { label: "Backups", path: "/backups", icon: ArchiveIcon, kinds: isJavaServer },
+  { label: "Schedules", path: "/schedules", icon: CalendarCheckIcon, kinds: isJavaServer },
+  { label: "Server properties", path: "/properties", icon: AdjustmentsHorizontalIcon, kinds: isMinecraft },
+  { label: "Server icon", path: "/icon", icon: PhotoIcon, kinds: isJavaServer },
+  { label: "Runtime", path: "/runtime", icon: CpuIcon, kinds: isJavaServer },
   // Loader-specific pages go last, where their presence never moves the rows above.
-  { label: "Mods", path: "/mods", icon: PackageIcon, moddedOnly: true, minecraftOnly: true },
-  { label: "Plugins", path: "/plugins", icon: PlugIcon, paperOnly: true, minecraftOnly: true },
+  { label: "Mods", path: "/mods", icon: PackageIcon, kinds: (server) => isMinecraft(server) && isModded(server) },
+  { label: "Plugins", path: "/plugins", icon: PlugIcon, kinds: (server) => server.kind === "Paper" || server.kind === "Velocity" },
 ]
 const systemItems: NavigationItem[] = [
   { label: "Activity", path: "/activity", icon: ActivityIcon },
@@ -59,12 +65,8 @@ function isModded(server?: ServerSummaryDto) {
 
 /** The pages a server offers. Until its type is known, only the pages every server has. */
 function serverNavigation(server?: ServerSummaryDto) {
-  if (!server) return serverItems.filter((item) => !item.gateOnly && !item.minecraftOnly)
-  return serverItems.filter((item) =>
-    (!item.gateOnly || server.kind === "Gate") &&
-    (!item.minecraftOnly || server.kind !== "Gate") &&
-    (!item.moddedOnly || isModded(server)) &&
-    (!item.paperOnly || server.kind === "Paper"))
+  if (!server) return serverItems.filter((item) => !item.kinds)
+  return serverItems.filter((item) => !item.kinds || item.kinds(server))
 }
 
 function statusTone(state: ServerSummaryDto["state"]) {
@@ -218,7 +220,7 @@ function AppSidebar({ servers, serversLoading, currentServer, serverId }: { serv
               {currentServer?.name ?? (serversLoading ? <SkeletonLine className="my-[5px] h-2.5 w-24 rounded-full" /> : "Server")}
             </Sidebar.GroupLabel>
             <Sidebar.Menu>
-              {serverNavigation(currentServer).map((item) => <NavigationLink key={item.label} item={item} href={`/servers/${serverId}${item.path}`} />)}
+              {serverNavigation(currentServer).map((item) => <NavigationLink key={item.path} item={item} href={`/servers/${serverId}${item.path}`} />)}
             </Sidebar.Menu>
           </Sidebar.Group>
         )}

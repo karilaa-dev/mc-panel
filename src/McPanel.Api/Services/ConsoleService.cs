@@ -43,6 +43,13 @@ public sealed partial class ConsoleService(
         return dto;
     }
 
+    // The install has committed before this informational event is written.
+    internal async Task LogInstallAsync(Guid serverId, string message)
+    {
+        try { await AppendAsync(serverId, "system", message, CancellationToken.None); }
+        catch (Exception error) { logger.LogWarning(error, "Could not log a completed install for {ServerId}", serverId); }
+    }
+
     public async Task<IReadOnlyList<ConsoleEventDto>> ReadAsync(Guid serverId, long after, int limit, CancellationToken cancellationToken)
     {
         limit = Math.Clamp(limit, 1, 2_000);
@@ -125,8 +132,10 @@ public sealed partial class ConsoleService(
             var text = MinecraftLogText.SanitizeForParsing(line.Text);
             var joined = JoinedRegex().Match(text);
             if (!joined.Success) joined = LoggedInRegex().Match(text);
+            if (!joined.Success) joined = VelocityConnectedRegex().Match(text);
             var left = LeftRegex().Match(text);
             if (!left.Success) left = DisconnectedRegex().Match(text);
+            if (!left.Success) left = VelocityDisconnectedRegex().Match(text);
             var uuid = UuidRegex().Match(text);
             if (!joined.Success && !left.Success && !uuid.Success) return;
             var name = (joined.Success ? joined : left.Success ? left : uuid).Groups["name"].Value;
@@ -194,6 +203,11 @@ public sealed partial class ConsoleService(
     private static partial Regex LoggedInRegex();
     [GeneratedRegex(@"(?:^|\]: )(?<name>[A-Za-z0-9_]{1,16}) lost connection: ")]
     private static partial Regex DisconnectedRegex();
+    // Velocity logs "[connected player] Name (/address) has connected" and "... has disconnected[: reason]".
+    [GeneratedRegex(@"\[connected player\] (?<name>[A-Za-z0-9_]{1,16}) \([^\r\n]*\) has connected\s*$")]
+    private static partial Regex VelocityConnectedRegex();
+    [GeneratedRegex(@"\[connected player\] (?<name>[A-Za-z0-9_]{1,16}) \([^\r\n]*\) has disconnected(?::|\s*$)")]
+    private static partial Regex VelocityDisconnectedRegex();
     [GeneratedRegex(@"UUID of player (?<name>[A-Za-z0-9_]{1,16})(?![A-Za-z0-9_]) is (?<uuid>[0-9a-fA-F-]{32,36})")]
     private static partial Regex UuidRegex();
 }

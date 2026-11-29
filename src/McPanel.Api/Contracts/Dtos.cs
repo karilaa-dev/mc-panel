@@ -225,7 +225,22 @@ public sealed record CatalogDto(
     IReadOnlyList<FabricChoiceDto> FabricInstallers,
     IReadOnlyDictionary<string, IReadOnlyList<LoaderBuildDto>> ForgeBuilds,
     IReadOnlyDictionary<string, IReadOnlyList<LoaderBuildDto>> NeoForgeBuilds,
-    DateTimeOffset FetchedAt);
+    DateTimeOffset FetchedAt,
+    IReadOnlyList<string>? Velocity = null,
+    IReadOnlyDictionary<string, IReadOnlyList<PaperBuildDto>>? VelocityBuilds = null,
+    IReadOnlyDictionary<string, int>? VelocityJava = null);
+
+public sealed record VelocityBackendDto(string Name, string Address, Guid? ServerId, string? ServerName);
+public sealed record VelocityBackendWriteDto(string Name, string Address);
+public sealed record VelocityForcedHostDto(string Hostname, IReadOnlyList<string> Servers);
+public sealed record VelocityConfigurationDto(
+    Guid ServerId, string Revision, int Port, IReadOnlyList<VelocityBackendDto> Servers, IReadOnlyList<string> Try,
+    IReadOnlyList<VelocityForcedHostDto> ForcedHosts, string ForwardingMode, bool OnlineMode,
+    bool HasForwardingSecret, bool RestartRequired, IReadOnlyList<string> Warnings);
+public sealed record UpdateVelocityConfigurationRequest(
+    string ExpectedRevision, int Port, IReadOnlyList<VelocityBackendWriteDto> Servers, IReadOnlyList<string> Try,
+    IReadOnlyList<VelocityForcedHostDto> ForcedHosts, string ForwardingMode, bool OnlineMode);
+public sealed record VelocitySecretDto(string Secret);
 
 public enum ModParseStatus { Parsed, Partial, Invalid, Unrecognized }
 public sealed record ModDeclarationDto(
@@ -233,6 +248,10 @@ public sealed record ModDeclarationDto(
 public sealed record ModFileDto(
     string FileName, long Size, string? MetadataFormat, ModParseStatus Status,
     string? Message, string? License, IReadOnlyList<ModDeclarationDto> Mods);
+
+public sealed record InstallPluginFileRequest(string Path);
+public sealed record PluginInstallResultDto(
+    string FileName, bool AlreadyInstalled, bool RestartRequired, ModFileDto Plugin);
 
 public sealed record ModpackSummaryDto(
     string Name, string Version, string? ProjectId, string? VersionId, string Source);

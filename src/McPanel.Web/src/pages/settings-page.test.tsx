@@ -49,7 +49,7 @@ const runtime: RuntimeConfigurationDto = {
   crashRecovery: true,
 }
 
-function server(state: ServerState, kind: "Vanilla" | "Paper" | "Fabric" = "Paper") {
+function server(state: ServerState, kind: "Vanilla" | "Paper" | "Fabric" | "Velocity" = "Paper") {
   return {
     id: "server-1", name: "Test server", kind, version: "1.21.8", state, port: 25565,
     memoryMb: 4096, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0,
@@ -181,6 +181,31 @@ describe("RuntimeSettingsPage", () => {
       initialMemoryMb: 3072,
       maximumMemoryMb: 3072,
       useAikarFlags: true,
+      jvmArguments: "-Dcustom=true",
+    })))
+  })
+
+  it("hides Aikar flags for Velocity and never sends a stored flag", async () => {
+    mockedApi.server.mockResolvedValue({ ...server("Stopped", "Velocity"), version: "3.4.0", memoryMb: 512 })
+    mockedApi.runtime.mockResolvedValue({ ...runtime, initialMemoryMb: 512, maximumMemoryMb: 512, totalMemoryMb: 512, useAikarFlags: true })
+    mockedApi.software.mockResolvedValue({
+      kind: "Velocity", version: "3.4.0", build: "500", loaderVersion: null, installerVersion: null,
+      launchMode: "Jar", launchTarget: "server.jar", javaRuntimeId: "java-21", requiredJavaMajor: 17,
+      isExperimental: false, jarCandidates: [{ path: "server.jar", size: 123 }],
+    })
+    const user = userEvent.setup()
+    renderPage("runtime")
+
+    expect(await screen.findByRole("button", { name: "Save runtime settings" })).toBeInTheDocument()
+    expect(screen.queryByRole("switch", { name: "Use Aikar flags" })).not.toBeInTheDocument()
+    expect(screen.queryByText(/Aikar/)).not.toBeInTheDocument()
+    expect(screen.getByText("Custom arguments follow the heap flags. -jar, Xms/Xmx and control characters are rejected.")).toBeInTheDocument()
+    expect(screen.getByRole("textbox", { name: "Additional JVM arguments" })).toHaveValue("-Dcustom=true")
+    await user.click(screen.getByRole("button", { name: "Save runtime settings" }))
+
+    await waitFor(() => expect(mockedApi.saveRuntime).toHaveBeenCalledWith("server-1", expect.objectContaining({
+      maximumMemoryMb: 512,
+      useAikarFlags: false,
       jvmArguments: "-Dcustom=true",
     })))
   })

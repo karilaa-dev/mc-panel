@@ -85,6 +85,8 @@ public sealed partial class BackupService(
         var server = await db.Servers.FindAsync([serverId], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         var running = supervisor.IsRunning(serverId);
         EnsureCreateAllowed(server.State, running);
+        // A proxy has no world to flush; Velocity rejects save-off and the runtime save lease.
+        var pauseSaves = running && server.Kind != ServerKind.Velocity;
         var softwareMetadataJson = JsonSerializer.Serialize(
             SoftwareActivationService.SoftwareMetadataSnapshot.Capture(server), MetadataJsonOptions);
         var measured = ArchiveIO.Measure(paths.Instance(serverId));
@@ -108,7 +110,7 @@ public sealed partial class BackupService(
         {
             try
             {
-                if (running)
+                if (pauseSaves)
                 {
                     await operations.ProgressAsync(jobId, 10, "Pausing world saves", cancellationToken);
                     if (supervisor.UsesPersistentRuntime)
@@ -140,7 +142,7 @@ public sealed partial class BackupService(
                     if (!saved) throw new PanelException(504, "OPERATION_FAILED", "Minecraft did not confirm a flushed save within 30 seconds.");
                     }
                 }
-                await operations.ProgressAsync(jobId, 35, "Staging a consistent file snapshot", cancellationToken);
+                await operations.ProgressAsync(jobId, 35, ProgressText(server.Kind).Staging, cancellationToken);
                 var lastProgress = DateTimeOffset.MinValue;
                 await ArchiveIO.CopyAsync(paths.Instance(serverId), stage, snapshotCancellation.Token, async bytes =>
                 {
@@ -178,7 +180,7 @@ public sealed partial class BackupService(
                     await db.SaveChangesAsync(CancellationToken.None);
                 }
             }
-            await operations.ProgressAsync(jobId, 65, "Compressing snapshot after saves resumed", cancellationToken);
+            await operations.ProgressAsync(jobId, 65, ProgressText(server.Kind).Compressing, cancellationToken);
             var directory = paths.ServerBackups(serverId); Directory.CreateDirectory(directory);
             var fileName = $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{id:N}.zip";
             var destination = Path.Combine(directory, fileName);
@@ -231,6 +233,11 @@ public sealed partial class BackupService(
         }
     }
 
+    // Velocity never pauses saves, so its progress names proxy files rather than resumed world saves.
+    internal static (string Staging, string Compressing) ProgressText(ServerKind kind) => kind == ServerKind.Velocity
+        ? ("Copying proxy files", "Compressing proxy snapshot")
+        : ("Staging a consistent file snapshot", "Compressing snapshot after saves resumed");
+
     internal Task ExtractForRecoveryAsync(string archive, string stage, CancellationToken token)
     { Directory.CreateDirectory(stage); return ExtractSafeAsync(archive, stage, token); }
 
@@ -248,6 +255,7 @@ public sealed partial class BackupService(
         var targetMetadata = (backupMetadata ?? originalMetadata) with { RestartRequired = false };
         if (backupMetadata?.ModpackName is not null && !restoreModpack)
             targetMetadata = WithoutModpack(targetMetadata);
+        await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);
         var archivePath = Path.Combine(paths.ServerBackups(serverId), backup.FileName);
         if (!File.Exists(archivePath)) throw PanelProblems.NotFound("Backup file");
         if (backup.Sha256 is not null && await ArchiveIO.Sha256Async(archivePath, cancellationToken) != backup.Sha256)
@@ -269,6 +277,8 @@ public sealed partial class BackupService(
             var launchTarget = ProcessSupervisor.ResolveLaunchTarget(restore.Stage, targetMetadata.LaunchTarget);
             if (!File.Exists(launchTarget))
                 throw new PanelException(400, "OPERATION_FAILED", "The backup does not contain this server's launch target.");
+            // Another server's lock may have claimed the port while the safety backup ran.
+            await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);
             restore.Activate();
             if (permissions is not null) await permissions.NormalizeInstanceAsync(serverId, cancellationToken);
             targetMetadata.Restore(server);
@@ -313,14 +323,25 @@ public sealed partial class BackupService(
         }
     }
 
+    private static async Task EnsureRestoredPortAvailableAsync(StateDbContext db, ServerEntity server,
+        SoftwareActivationService.SoftwareMetadataSnapshot target, CancellationToken cancellationToken)
+    {
+        if (target.VelocityPort is not { } port || port == server.Port) return;
+        if (await db.Servers.AnyAsync(x => x.Id != server.Id && x.Port == port, cancellationToken))
+            throw PanelProblems.Conflict("PORT_IN_USE",
+                $"The backup's Velocity listener port {port} is now assigned to another server. Free that port, then restore again.");
+    }
+
     private static SoftwareActivationService.SoftwareMetadataSnapshot? ReadSoftwareMetadata(BackupEntity backup)
     {
         if (string.IsNullOrWhiteSpace(backup.SoftwareMetadataJson)) return null;
         try
         {
-            return JsonSerializer.Deserialize<SoftwareActivationService.SoftwareMetadataSnapshot>(
-                       backup.SoftwareMetadataJson, MetadataJsonOptions)
-                   ?? throw new JsonException("The metadata document is empty.");
+            var metadata = JsonSerializer.Deserialize<SoftwareActivationService.SoftwareMetadataSnapshot>(
+                               backup.SoftwareMetadataJson, MetadataJsonOptions)
+                           ?? throw new JsonException("The metadata document is empty.");
+            if (metadata.VelocityPort is < 1 or > 65535) throw new JsonException("The Velocity listener port is out of range.");
+            return metadata;
         }
         catch (JsonException)
         {

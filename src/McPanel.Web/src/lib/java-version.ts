@@ -1,6 +1,8 @@
 import type { ServerKind } from "@/lib/contracts"
 
-export function recommendedJavaMajor(version: string, kind?: ServerKind) {
+export function recommendedJavaMajor(version: string, kind?: ServerKind, velocityJava?: Record<string, number> | null) {
+  // Velocity versions are not Minecraft versions; Fill publishes each one's minimum Java.
+  if (kind === "Velocity") return velocityJava?.[version] ?? 17
   const match = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(version)
   if (!match) return 21
   const major = Number(match[1])

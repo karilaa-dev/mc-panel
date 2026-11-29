@@ -142,14 +142,22 @@ public sealed class ServerQueryService(
     private ServerSummaryDto Map(ServerEntity server, int playerCount, PanelSettingsEntity settings, bool hasGateHostnameRoute)
     {
         var runtime = supervisor.GetMetrics(server.Id);
-        var maxPlayers = 20;
-        var properties = Path.Combine(paths.Instance(server.Id), "server.properties");
+        var maxPlayers = server.Kind == ServerKind.Velocity ? 500 : 20;
         try
         {
-            if (File.Exists(properties))
+            if (server.Kind == ServerKind.Velocity)
             {
-                var document = PropertiesDocument.Parse(File.ReadAllText(properties));
-                if (int.TryParse(document.Get("max-players"), out var parsed)) maxPlayers = parsed;
+                // Invalid, oversized or linked configuration keeps Velocity's default instead of failing the summary.
+                if (VelocityProxyService.ShowMaxPlayers(paths.Instance(server.Id)) is { } shown) maxPlayers = shown;
+            }
+            else
+            {
+                var properties = Path.Combine(paths.Instance(server.Id), "server.properties");
+                if (File.Exists(properties))
+                {
+                    var document = PropertiesDocument.Parse(File.ReadAllText(properties));
+                    if (int.TryParse(document.Get("max-players"), out var parsed)) maxPlayers = parsed;
+                }
             }
         }
         catch { }

@@ -19,6 +19,7 @@ const pageModules = {
   management: () => import("@/pages/management-pages"),
   gateProxy: () => import("@/pages/gate-proxy-page"),
   gateBackends: () => import("@/pages/gate-backends-page"),
+  velocityBackends: () => import("@/pages/velocity-backends-page"),
 }
 
 const ActivityPage = lazy(() => pageModules.activity().then((module) => ({ default: module.ActivityPage })))
@@ -40,6 +41,7 @@ const JavaPage = lazy(() => pageModules.management().then((module) => ({ default
 const PanelSettingsPage = lazy(() => pageModules.management().then((module) => ({ default: module.PanelSettingsPage })))
 const GateProxyPage = lazy(() => pageModules.gateProxy().then((module) => ({ default: module.GateProxyPage })))
 const GateBackendsPage = lazy(() => pageModules.gateBackends().then((module) => ({ default: module.GateBackendsPage })))
+const VelocityBackendsPage = lazy(() => pageModules.velocityBackends().then((module) => ({ default: module.VelocityBackendsPage })))
 
 /** Warm every page chunk once the browser is idle so later navigation never waits on code. */
 function usePreloadPages(enabled: boolean) {
@@ -118,6 +120,7 @@ function AppRoutes() {
         <Route path="servers/:serverId/console" element={<ConsolePage />} />
         <Route path="servers/:serverId/backends" element={<GateBackendsPage />} />
         <Route path="servers/:serverId/gate" element={<GateProxyPage />} />
+        <Route path="servers/:serverId/velocity" element={<VelocityBackendsPage />} />
         <Route path="servers/:serverId/properties" element={<ServerPropertiesPage />} />
         <Route path="servers/:serverId/icon" element={<ServerIconPage />} />
         <Route path="servers/:serverId/runtime" element={<RuntimeSettingsPage />} />

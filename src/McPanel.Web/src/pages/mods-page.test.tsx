@@ -16,6 +16,7 @@ vi.mock("@/lib/api", () => ({ api: {
   modrinthVersions: vi.fn(),
   installModrinthMod: vi.fn(),
   installModrinthPlugin: vi.fn(),
+  uploadPlugin: vi.fn(),
   modpackChanges: vi.fn(),
   job: vi.fn(),
 } }))
@@ -52,10 +53,10 @@ function renderPage(kind: ServerKind = "Fabric") {
   return { ...view, client }
 }
 
-function renderPluginsPage() {
+function renderPluginsPage(kind: ServerKind = "Paper") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   mockedApi.server.mockResolvedValue({
-    id: "server-1", name: "Paper", kind: "Paper", version: "1.21.8", state: "Stopped", port: 25565,
+    id: "server-1", name: "Paper", kind, version: kind === "Velocity" ? "3.4.0" : "1.21.8", state: "Stopped", port: 25565,
     memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0,
     uptimeSeconds: 0, restartRequired: false, startOnBoot: false,
   })
@@ -316,5 +317,28 @@ describe("ModsPage", () => {
     expect(screen.getByText("mods/added.jar")).toBeVisible()
     expect(screen.getByText("1 modified")).toBeVisible()
     expect(screen.getByText("1 added mods")).toBeVisible()
+  })
+
+  it("keeps every plugin source reachable on an empty Velocity inventory and uploads a JAR", async () => {
+    const user = userEvent.setup()
+    mockedApi.plugins.mockResolvedValue([])
+    mockedApi.uploadPlugin.mockResolvedValue({
+      fileName: "motd.jar", alreadyInstalled: false, restartRequired: false,
+      plugin: { fileName: "motd.jar", size: 10, metadataFormat: "velocity-plugin.json", status: "Parsed", mods: [{ id: "motd", name: "MOTD", version: "1", description: null, authors: [] }] },
+    })
+    renderPluginsPage("Velocity")
+
+    expect(await screen.findByText("No plugins found")).toBeVisible()
+    expect(screen.getByRole("link", { name: "Open Files" })).toHaveAttribute("href", "/servers/server-1/files")
+    expect(screen.getByRole("tab", { name: "Browse Modrinth" })).toBeVisible()
+    const upload = screen.getByRole("button", { name: "Upload plugin JAR" })
+    await waitFor(() => expect(upload).not.toHaveAttribute("aria-disabled", "true"))
+    const jar = new File(["jar"], "motd.jar", { type: "application/java-archive" })
+    await user.upload(screen.getByTestId("plugin-jar-input"), jar)
+    await waitFor(() => expect(mockedApi.uploadPlugin).toHaveBeenCalledWith("server-1", jar))
+    await waitFor(() => expect(mockedApi.plugins).toHaveBeenCalledTimes(2))
+
+    await user.click(screen.getByRole("button", { name: "Browse Modrinth" }))
+    expect(screen.getByRole("tab", { name: "Browse Modrinth" })).toHaveAttribute("aria-selected", "true")
   })
 })
