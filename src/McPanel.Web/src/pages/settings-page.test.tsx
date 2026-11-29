@@ -165,13 +165,14 @@ describe("RuntimeSettingsPage", () => {
     })
   })
 
-  it("shows one RAM slider and applies it equally to Xms and Xmx", async () => {
+  it("shows one Java heap size slider and applies it equally to Xms and Xmx", async () => {
     const user = userEvent.setup()
     renderPage("runtime")
 
     await waitFor(() => expect(document.querySelectorAll('[data-slot="slider"] input[type="range"]')).toHaveLength(1))
     const slider = document.querySelector('[data-slot="slider"] input[type="range"]') as HTMLInputElement
-    expect(slider).toHaveAttribute("aria-label", "RAM")
+    expect(slider).toHaveAttribute("aria-label", "Java heap size")
+    expect(screen.queryByText(/both Xms and Xmx/i)).not.toBeInTheDocument()
     fireEvent.change(slider, { target: { value: "3072" } })
     await user.click(screen.getByRole("switch", { name: "Use Aikar flags" }))
     await user.click(screen.getByRole("button", { name: "Save runtime settings" }))
@@ -228,7 +229,7 @@ describe("RuntimeSettingsPage", () => {
     mockedApi.systemInfo.mockResolvedValue({ version: "1.0.0", dataDirectory: "/var/lib/mcpanel", instancesDirectory: "/var/lib/mcpanel/instances", memoryAllocationLimitBytes: 68 * 1024 ** 3 })
     renderPage("runtime")
 
-    expect(await screen.findByText("RAM: 64.0 GiB")).toBeInTheDocument()
+    expect(await screen.findByText("Java heap size: 64.0 GiB")).toBeInTheDocument()
     await userEvent.setup().click(screen.getByRole("button", { name: "Save runtime settings" }))
     await waitFor(() => expect(mockedApi.saveRuntime).toHaveBeenCalledWith("server-1", expect.objectContaining({
       totalMemoryMb: 65536,

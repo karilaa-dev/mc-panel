@@ -152,7 +152,7 @@ export function ChoiceCards<T extends string>({ value, onValueChange, options, c
 }
 
 /** Single-value slider built on Kumo's Base UI primitive. */
-export function Slider({ value, onValueChange, min, max, step, disabled, "aria-label": ariaLabel, className }: {
+export function Slider({ value, onValueChange, min, max, step, disabled, "aria-label": ariaLabel, "aria-valuetext": ariaValueText, className }: {
   value: number
   onValueChange: (value: number) => void
   min: number
@@ -160,6 +160,7 @@ export function Slider({ value, onValueChange, min, max, step, disabled, "aria-l
   step?: number
   disabled?: boolean
   "aria-label": string
+  "aria-valuetext"?: string
   className?: string
 }) {
   return (
@@ -180,6 +181,7 @@ export function Slider({ value, onValueChange, min, max, step, disabled, "aria-l
         </SliderPrimitive.Track>
         <SliderPrimitive.Thumb
           aria-label={ariaLabel}
+          aria-valuetext={ariaValueText}
           className="size-4.5 rounded-full bg-kumo-base shadow-[0_0_1px_0.5px_var(--color-kumo-shadow-edge),0_1px_3px_var(--color-kumo-shadow-drop)] ring ring-kumo-line transition-shadow outline-none select-none has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-kumo-brand"
         />
       </SliderPrimitive.Control>

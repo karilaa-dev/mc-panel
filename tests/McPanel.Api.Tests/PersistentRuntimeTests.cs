@@ -45,6 +45,26 @@ public sealed class PersistentRuntimeTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("inactive_file 300", 700)]
+    [InlineData("inactive_file 0", 1000)]
+    [InlineData("", 1000)]
+    [InlineData("inactive_file 1000", 1000)]
+    [InlineData("inactive_file 1200", 1000)]
+    public void Server_working_set_matches_docker_stats(string inactiveFileStat, long expected)
+    {
+        var workload = new CgroupWorkload(Guid.NewGuid(), _root, Path.Combine(_root, "cgroup.procs"));
+        File.WriteAllText(workload.File("memory.current"), "1000");
+        File.WriteAllText(workload.File("memory.stat"), $"file 600\n{inactiveFileStat}\n");
+        File.WriteAllText(workload.File("memory.events"), "oom_kill 0");
+        var cgroups = new CgroupMemoryService(new TestEnvironment(), NullLogger<CgroupMemoryService>.Instance);
+
+        var snapshot = Assert.IsType<CgroupMemorySnapshot>(cgroups.Read(workload));
+        Assert.Equal(expected, snapshot.WorkingSetBytes);
+        Assert.Equal(600, snapshot.FileBytes);
+        Assert.Equal(1000, snapshot.PeakBytes);
+    }
+
+    [Theory]
     [InlineData(512)]
     [InlineData(1_048_576)]
     public async Task Minecraft_uses_heap_settings_without_total_memory_admission(int heapMb)
