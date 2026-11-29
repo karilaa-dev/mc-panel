@@ -27,6 +27,8 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
   const queryClient = useQueryClient()
   const server = useQuery({ queryKey: ["server", serverId], queryFn: () => api.server(serverId), refetchInterval: 3_000 })
   const software = useQuery({ queryKey: ["software", serverId], queryFn: () => api.software(serverId) })
+  const velocity = (software.data?.kind ?? server.data?.kind) === "Velocity"
+  const changeLabel = velocity ? "Velocity version change" : "Server core change"
   const [experimental, setExperimental] = useState(false)
   const catalog = useQuery({ queryKey: ["catalog", experimental], queryFn: () => api.catalog(experimental) })
   const java = useQuery({ queryKey: ["java"], queryFn: api.java })
@@ -65,9 +67,9 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
       void queryClient.invalidateQueries({ queryKey: ["runtime", serverId] })
     } else {
       const outcome = changeJob.data.state.toLowerCase()
-      toast.error(`Server core change ${outcome}`, { description: changeJob.data.error ?? changeJob.data.message })
+      toast.error(`${changeLabel} ${outcome}`, { description: changeJob.data.error ?? changeJob.data.message })
     }
-  }, [changeJob.data, changeJobId, queryClient, serverId])
+  }, [changeJob.data, changeJobId, changeLabel, queryClient, serverId])
 
   useEffect(() => {
     if (jarClaim && changeJob.data?.state === "Completed" && jarClaim.jobId === changeJob.data.id && jarClaim.token === customJar?.token)
@@ -87,8 +89,6 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
       setExistingJar(software.data.launchTarget)
   }
 
-  // A Velocity proxy only changes between Velocity versions; the API rejects cross-type changes.
-  const velocity = software.data?.kind === "Velocity"
   const versions = useMemo(() => {
     if (!catalog.data) return []
     if (kind === "Velocity") return catalog.data.velocity ?? []
@@ -147,20 +147,20 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
       setRequestIdentity({ key: changeIntentKey, id: createClientRequestId() })
       setChangeJobId(job.id)
       setConfirmOpen(false)
-      toast.success("Server core change queued", { description: `Job ${job.id.slice(0, 8)}` })
+      toast.success(`${changeLabel} queued`, { description: `Job ${job.id.slice(0, 8)}` })
       void queryClient.invalidateQueries({ queryKey: ["server", serverId] })
     },
     onError: (error) => toast.error(error.message),
   })
 
   if (server.isLoading || software.isLoading) return <SectionSkeleton rows={5} />
-  if (!server.data || !software.data) return <ErrorBanner title="Server core details unavailable" description={software.error instanceof Error ? software.error.message : "The server could not be loaded."} />
+  if (!server.data || !software.data) return <ErrorBanner title={velocity ? "Velocity version details unavailable" : "Server core details unavailable"} description={software.error instanceof Error ? software.error.message : "Could not load the software settings."} />
 
   const javaLabel = (major: number, vendor: string) => `Java ${major} · ${vendor}`
   return <>
     {awaitingJob && (changeJob.isError
-      ? <ErrorBanner title="Server core change status unavailable" description={changeJob.error.message} onRetry={() => void changeJob.refetch()} />
-      : <Banner icon={<InfoCircleFilledIcon />} title="Server core change in progress" description={changeJob.data?.message ?? "Waiting for the operation result."} />)}
+      ? <ErrorBanner title={`${changeLabel} status unavailable`} description={changeJob.error.message} onRetry={() => void changeJob.refetch()} />
+      : <Banner icon={<InfoCircleFilledIcon />} title={`${changeLabel} in progress`} description={changeJob.data?.message ?? "Waiting for the operation result."} />)}
     <Section title={velocity ? "Installed proxy software" : "Current server core"} description="The active launcher recorded by MC Panel.">
       <DetailList className="@3xl/section:grid-cols-4" items={[
         { label: velocity ? "Proxy" : "Core", value: serverKindLabel(software.data.kind) },

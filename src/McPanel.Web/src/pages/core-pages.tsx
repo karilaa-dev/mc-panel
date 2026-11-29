@@ -979,7 +979,7 @@ function RuntimeSettingsEditor({ serverId, serverState, serverKind, initial, jav
     if (checked && serverKind !== "Paper") setConfirmAikar(true)
     else update("useAikarFlags", checked)
   }
-  return <Page title="Runtime" description={velocity ? "Velocity version, Java, heap, startup behavior and JVM arguments." : "Server core, Java, RAM, startup behavior, and JVM arguments."} actions={<HintButton variant="primary" loading={save.isPending} disabled={!canSave || !memoryValid} hint={canSave ? undefined : `Runtime settings cannot be saved while the server is ${serverState.toLowerCase()}.`} onClick={() => save.mutate()}>Save runtime settings</HintButton>}>
+  return <Page title="Runtime" description={velocity ? "Velocity version, Java, heap, startup behavior and JVM arguments." : "Server core, Java, RAM, startup behavior, and JVM arguments."} actions={<HintButton variant="primary" loading={save.isPending} disabled={!canSave || !memoryValid} hint={canSave ? undefined : `Runtime settings cannot be saved while the ${velocity ? "proxy" : "server"} is ${serverState.toLowerCase()}.`} onClick={() => save.mutate()}>Save runtime settings</HintButton>}>
     <Section title="Java and memory" description="Choose one RAM value; MC Panel applies it equally to Xms and Xmx.">
       <Select label="Java runtime" className="w-full" items={java.map((runtime) => ({ value: runtime.id, label: `Java ${runtime.major} · ${runtime.vendor}` }))} value={form.javaRuntimeId} onValueChange={(value) => value && update("javaRuntimeId", value as string)} />
       <MemoryField valueMb={form.maximumMemoryMb} limitMb={memoryLimitMb} onChange={changeMemory} description="Both Xms and Xmx use this exact value. Java can use additional memory outside the heap." />
