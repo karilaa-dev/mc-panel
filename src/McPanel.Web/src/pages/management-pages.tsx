@@ -31,6 +31,14 @@ const formatDate = (value?: string) => value
 
 const actionTypes: ScheduleActionType[] = ["Start", "Stop", "Restart", "Backup", "InventoryBackup", "Update", "Command"]
 const actionLabel = (action: ScheduleActionType) => action === "InventoryBackup" ? "All player inventories" : action
+// A Velocity proxy keeps no world or player data, so it is not offered inventory backups. A step
+// saved earlier stays selectable so old schedules can still be edited.
+const actionTypesFor = (proxy: boolean, current: ScheduleActionType | "") =>
+  proxy ? actionTypes.filter((action) => action !== "InventoryBackup" || action === current) : actionTypes
+
+// A new proxy step starts unselected, so a save never carries an action the user did not choose.
+type DraftAction = Omit<ScheduleActionDto, "action"> & { action: ScheduleActionType | "" }
+type ScheduleDraft = Omit<ScheduleWriteDto, "actions"> & { actions: DraftAction[] }
 const frequencies: ScheduleFrequency[] = ["Once", "Interval", "Daily", "Weekly", "Cron"]
 const weekDays = [
   { value: "1", label: "Mon" },
@@ -42,14 +50,14 @@ const weekDays = [
   { value: "0", label: "Sun" },
 ]
 
-function emptySchedule(): ScheduleWriteDto {
+function emptySchedule(proxy: boolean): ScheduleDraft {
   return {
     name: "New schedule",
     frequency: "Daily",
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     intervalMinutes: 60,
     timeOfDay: "04:00",
-    actions: [{ action: "Backup" }],
+    actions: [{ action: proxy ? "" : "Backup" }],
     enabled: true,
   }
 }
@@ -80,12 +88,12 @@ function describeTrigger(schedule: ScheduleDto) {
   return schedule.runAt ? `Once · ${formatDate(schedule.runAt)}` : "Once"
 }
 
-function ScheduleEditor({ initial, saving, onSave }: { initial: ScheduleWriteDto; saving: boolean; onSave: (value: ScheduleWriteDto) => void }) {
+function ScheduleEditor({ initial, proxy, saving, onSave }: { initial: ScheduleDraft; proxy: boolean; saving: boolean; onSave: (value: ScheduleWriteDto) => void }) {
   const [form, setForm] = useState(() => withFrequencyDefaults(initial, initial.frequency))
-  const update = <K extends keyof ScheduleWriteDto>(key: K, value: ScheduleWriteDto[K]) => {
+  const update = <K extends keyof ScheduleDraft>(key: K, value: ScheduleDraft[K]) => {
     setForm((current) => ({ ...current, [key]: value }))
   }
-  const updateAction = (index: number, patch: Partial<ScheduleActionDto>) => {
+  const updateAction = (index: number, patch: Partial<DraftAction>) => {
     update("actions", form.actions.map((action, current) => current === index ? { ...action, ...patch } : action))
   }
   const moveAction = (index: number, direction: -1 | 1) => {
@@ -99,7 +107,9 @@ function ScheduleEditor({ initial, saving, onSave }: { initial: ScheduleWriteDto
   function submit(event: FormEvent) {
     event.preventDefault()
     if (saving || !form.name.trim() || !form.actions.length) return
-    onSave(form)
+    const actions = form.actions.filter((action): action is ScheduleActionDto => action.action !== "")
+    if (actions.length !== form.actions.length) { toast.error("Choose an action for every step."); return }
+    onSave({ ...form, actions })
   }
 
   return (
@@ -128,8 +138,8 @@ function ScheduleEditor({ initial, saving, onSave }: { initial: ScheduleWriteDto
             {form.actions.map((action, index) => (
               <li key={`${index}-${action.action}`} className="flex flex-col gap-2 rounded-lg bg-kumo-elevated p-3 ring ring-kumo-hairline sm:flex-row sm:items-center">
                 <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-kumo-base text-xs font-semibold text-kumo-subtle tabular-nums ring ring-kumo-line" aria-hidden="true">{index + 1}</span>
-                <Select aria-label={`Action for step ${index + 1}`} className="w-full sm:w-56" items={actionTypes.map((value) => ({ value, label: actionLabel(value) }))} value={action.action} onValueChange={(value) => value && updateAction(index, { action: value as ScheduleActionType, command: value === "Command" ? action.command : undefined })} />
-                {action.action === "Command" && <Input aria-label={`Command for step ${index + 1}`} className="font-mono" maxLength={4096} value={action.command ?? ""} placeholder="say Backup complete" onChange={(event) => updateAction(index, { command: event.target.value.replace(/[\r\n]/g, "") })} />}
+                <Select aria-label={`Action for step ${index + 1}`} className="w-full sm:w-56" placeholder="Choose an action" items={actionTypesFor(proxy, action.action).map((value) => ({ value, label: actionLabel(value) }))} value={action.action || null} onValueChange={(value) => value && updateAction(index, { action: value as ScheduleActionType, command: value === "Command" ? action.command : undefined })} />
+                {action.action === "Command" && <Input aria-label={`Command for step ${index + 1}`} className="font-mono" maxLength={4096} value={action.command ?? ""} placeholder={proxy ? "glist all" : "say Backup complete"} onChange={(event) => updateAction(index, { command: event.target.value.replace(/[\r\n]/g, "") })} />}
                 <div className="flex gap-1 sm:ml-auto">
                   <Button type="button" variant="ghost" size="sm" shape="square" icon={<ArrowUpIcon size={16} />} aria-label="Move up" disabled={index === 0} onClick={() => moveAction(index, -1)} />
                   <Button type="button" variant="ghost" size="sm" shape="square" icon={<ArrowDownIcon size={16} />} aria-label="Move down" disabled={index === form.actions.length - 1} onClick={() => moveAction(index, 1)} />
@@ -138,7 +148,7 @@ function ScheduleEditor({ initial, saving, onSave }: { initial: ScheduleWriteDto
               </li>
             ))}
           </ol>
-          <Button type="button" className="self-start" icon={PlusIcon} onClick={() => update("actions", [...form.actions, { action: "Restart" }])}>Add action</Button>
+          <Button type="button" className="self-start" icon={PlusIcon} onClick={() => update("actions", [...form.actions, { action: proxy ? "" : "Restart" }])}>Add action</Button>
         </fieldset>
         <SwitchField id="schedule-enabled" label="Enabled" description="Disabled schedules stay saved but do not run." checked={form.enabled} onCheckedChange={(value) => update("enabled", value)} />
         <button className="sr-only" type="submit" tabIndex={-1}>Save</button>
@@ -156,6 +166,8 @@ export function SchedulesPage() {
 
 function ServerSchedules({ serverId }: { serverId: string }) {
   const queryClient = useQueryClient()
+  const server = useQuery({ queryKey: ["server", serverId], queryFn: () => api.server(serverId) })
+  const proxy = server.data?.kind === "Velocity"
   const [dialog, setDialog] = useState<
     { kind: "closed" } | ScheduleEditorDialog |
     { kind: "delete"; schedule: ScheduleDto } | { kind: "history"; id: string }
@@ -189,12 +201,13 @@ function ServerSchedules({ serverId }: { serverId: string }) {
     onError: (error) => toast.error(error.message),
   })
   const savingEditor = save.isPending && save.variables.target === dialog
-  const editorValue = shownEditing === "new" ? emptySchedule() : shownEditing ? toWrite(shownEditing) : undefined
+  // A new draft waits for the server kind, so a proxy never starts from the Minecraft default step.
+  const editorValue = server.data && shownEditing ? (shownEditing === "new" ? emptySchedule(proxy) : toWrite(shownEditing)) : undefined
   const historyName = schedules.data?.find((schedule) => schedule.id === shownHistoryId)?.name
 
   return (
-    <Page title="Schedules" description="Time-based automations that run ordered Minecraft server actions." actions={<Button variant="primary" icon={PlusIcon} onClick={() => setDialog({ kind: "edit", schedule: "new" })}>New schedule</Button>}>
-      <Section title="Schedules" description="Overlapping runs and runs missed during downtime are skipped." flush>
+    <Page title="Schedules" description={proxy ? "Choose which proxy actions to run and when." : "Schedule actions to run in order."} actions={<Button variant="primary" icon={PlusIcon} onClick={() => setDialog({ kind: "edit", schedule: "new" })}>New schedule</Button>}>
+      <Section title="Schedules" description="Overlapping runs are skipped. A backup-only schedule can catch up once after downtime." flush>
         <QueryFeedback query={schedules} />
         {schedules.isError && !schedules.data ? null : schedules.isLoading ? <div className="flex flex-col gap-3 p-4">{Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-10" />)}</div> : schedules.data?.length ? <Table className="record-table">
           <Table.Header><Table.Row><th scope="col">Name</th><th scope="col">Trigger</th><th scope="col">Steps</th><th scope="col">Next run</th><th scope="col">Last result</th><th scope="col">Enabled</th><th scope="col"><span className="sr-only">Actions</span></th></Table.Row></Table.Header>
@@ -218,7 +231,7 @@ function ServerSchedules({ serverId }: { serverId: string }) {
               </DropdownMenu>
             </Table.Cell>
           </Table.Row>)}</Table.Body>
-        </Table> : <EmptyState inset icon={<CalendarCheckIcon />} title="No schedules yet" description="Automate backups, restarts, updates, or console commands." action={<Button variant="primary" icon={PlusIcon} onClick={() => setDialog({ kind: "edit", schedule: "new" })}>New schedule</Button>} />}
+        </Table> : <EmptyState inset icon={<CalendarCheckIcon />} title="No schedules yet" description={proxy ? "Create a schedule to run a proxy command or automate maintenance." : "Automate backups, restarts, updates, or console commands."} action={<Button variant="primary" icon={PlusIcon} onClick={() => setDialog({ kind: "edit", schedule: "new" })}>New schedule</Button>} />}
       </Section>
       <Modal
         open={Boolean(historyId)}
@@ -238,9 +251,11 @@ function ServerSchedules({ serverId }: { serverId: string }) {
         size="xl"
         title={shownEditing === "new" ? "New schedule" : "Edit schedule"}
         description="Choose when this ordered action sequence should run."
-        footer={<><ModalClose /><Button variant="primary" form="schedule-form" type="submit" disabled={savingEditor} loading={savingEditor}>Save schedule</Button></>}
+        footer={<><ModalClose /><Button variant="primary" form="schedule-form" type="submit" disabled={savingEditor || !editorValue} loading={savingEditor}>Save schedule</Button></>}
       >
-        {editorValue && <ScheduleEditor key={shownEditing === "new" ? "new" : shownEditing?.id} initial={editorValue} saving={savingEditor} onSave={(value) => dialog.kind === "edit" && save.mutate({ target: dialog, value })} />}
+        {!server.data && <QueryFeedback query={server} title="Could not load server settings" />}
+        {server.isPending && <SectionSkeleton header={false} rows={3} />}
+        {editorValue && <ScheduleEditor key={shownEditing === "new" ? "new" : shownEditing?.id} initial={editorValue} proxy={proxy} saving={savingEditor} onSave={(value) => dialog.kind === "edit" && save.mutate({ target: dialog, value })} />}
       </Modal>
       <ConfirmDialog
         open={Boolean(deleting)}

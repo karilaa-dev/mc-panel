@@ -20,12 +20,12 @@ vi.mock("@/lib/api", () => ({
 
 const mockedApi = vi.mocked(api)
 
-function server(state: ServerState): ServerSummaryDto {
+function server(state: ServerState, kind: ServerSummaryDto["kind"] = "Paper"): ServerSummaryDto {
   return {
     id: "server-1",
     name: "Test server",
-    kind: "Paper",
-    version: "1.21.8",
+    kind,
+    version: kind === "Velocity" ? "3.4.0" : "1.21.8",
     state,
     port: 25565,
     memoryMb: 2048,
@@ -102,5 +102,24 @@ describe("BackupsPage restore availability", () => {
     await user.click(await screen.findByRole("button", { name: "Restore backup" }))
 
     await waitFor(() => expect(mockedApi.restoreBackup).toHaveBeenCalledWith("server-1", "backup-1"))
+  })
+})
+
+describe("BackupsPage for Velocity", () => {
+  beforeEach(() => {
+    mockedApi.backups.mockResolvedValue([])
+    mockedApi.backupDownloadUrl.mockReturnValue("/download/archive.zip")
+  })
+
+  it("describes an on-demand proxy snapshot instead of world saves", async () => {
+    mockedApi.server.mockResolvedValue(server("Running", "Velocity"))
+    renderPage()
+
+    expect(await screen.findByText(/Snapshot the proxy’s configuration, forwarding secret, plugins and their local data/)).toBeVisible()
+    expect(screen.queryByText(/save-off/)).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Export proxy" })).toBeVisible()
+    expect(screen.getByText(/Stop the proxy to restore a backup/)).toBeVisible()
+    expect(await screen.findByText("Create an archive to keep a copy of your current proxy setup.")).toBeVisible()
+    expect(screen.queryByText(/add one to a schedule/)).not.toBeInTheDocument()
   })
 })

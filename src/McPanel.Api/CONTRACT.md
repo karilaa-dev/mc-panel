@@ -90,6 +90,9 @@ the instance, passes through a link or names a directory or `velocity.toml`. An
 absolute path inside the instance is still protected from Files and plugin installs. The
 secret file is hidden from `/files`, which keeps working when `velocity.toml`
 is invalid. `server.properties` endpoints return `404 VELOCITY_PAGE_UNAVAILABLE`.
+`/servers/{id}/runtime` always reports `useAikarFlags: false` for Velocity and
+ignores `true` on save, because the preset is never applied to a proxy. A save
+clears a flag stored earlier.
 Software changes cannot convert between Velocity and Minecraft cores. See
 [Velocity proxies](../../deploy/VELOCITY.md).
 
@@ -115,7 +118,11 @@ console API.
 Schedules support `Once`, `Interval`, `Daily`, `Weekly`, and restricted
 five-field `Cron` triggers. Actions are `Start`, `Stop`, `Restart`, `Backup`,
 `InventoryBackup`, `Update`, or `Command`. Commands must fit on one line.
-Missed and overlapping runs are not replayed.
+Velocity returns `409 ACTION_UNAVAILABLE` when a write adds an
+`InventoryBackup` step. Existing steps can be removed or retained. Running a
+legacy inventory step records a failed run because inventory data belongs to
+the backend server. An enabled backup-only schedule may catch up once after
+downtime. Overlapping runs are skipped.
 
 ## Error codes
 

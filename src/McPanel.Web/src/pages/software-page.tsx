@@ -161,9 +161,9 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
     {awaitingJob && (changeJob.isError
       ? <ErrorBanner title="Server core change status unavailable" description={changeJob.error.message} onRetry={() => void changeJob.refetch()} />
       : <Banner icon={<InfoCircleFilledIcon />} title="Server core change in progress" description={changeJob.data?.message ?? "Waiting for the operation result."} />)}
-    <Section title="Current server core" description="The active launcher recorded by MC Panel.">
+    <Section title={velocity ? "Installed proxy software" : "Current server core"} description="The active launcher recorded by MC Panel.">
       <DetailList className="@3xl/section:grid-cols-4" items={[
-        { label: "Core", value: serverKindLabel(software.data.kind) },
+        { label: velocity ? "Proxy" : "Core", value: serverKindLabel(software.data.kind) },
         { label: velocity ? "Version" : "Minecraft", value: software.data.version },
         { label: "Launcher", value: software.data.launchTarget, mono: true },
         { label: "Java", value: java.data?.find((item) => item.id === software.data?.javaRuntimeId)?.version ?? software.data.javaRuntimeId },
@@ -173,11 +173,11 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
       title={velocity ? "Change Velocity version" : "Change server core"}
       description={velocity ? "Velocity builds are downloaded from PaperMC and checked against their SHA-256 checksums." : "Official cores are downloaded from verified catalogs. Custom JARs need an executable manifest."}
       footer={<div className="flex w-full flex-col items-start gap-2 @xl/section:flex-row @xl/section:items-center @xl/section:justify-between @xl/section:gap-4">
-        <p className="text-sm text-kumo-subtle">{stopped ? (velocity ? "velocity.toml, plugins, and the forwarding secret stay in place." : "Worlds, properties, plugins, and mods stay in place.") : "Stop the server to change its core."}</p>
-        <Button variant="primary" icon={ArrowsExchangeIcon} disabled={!stopped || !selectionsReady || jarUpload.isPending || awaitingJob} onClick={() => setConfirmOpen(true)}>Review server core change</Button>
+        <p className="text-sm text-kumo-subtle">{stopped ? (velocity ? "velocity.toml, plugins, and the forwarding secret stay in place." : "Worlds, properties, plugins, and mods stay in place.") : velocity ? "Stop the proxy to change its version." : "Stop the server to change its core."}</p>
+        <Button variant="primary" icon={ArrowsExchangeIcon} disabled={!stopped || !selectionsReady || jarUpload.isPending || awaitingJob} onClick={() => setConfirmOpen(true)}>{velocity ? "Review version change" : "Review server core change"}</Button>
       </div>}
     >
-      {!stopped && <Banner variant="alert" icon={<AlertTriangleFilledIcon />} title="Stop the server first" description="Server core changes are disabled until the server is fully stopped." />}
+      {!stopped && <Banner variant="alert" icon={<AlertTriangleFilledIcon />} title={velocity ? "Stop the proxy first" : "Stop the server first"} description={velocity ? "Velocity version changes require a stopped proxy." : "Server core changes are disabled until the server is fully stopped."} />}
       <div className="flex flex-col gap-5">
         {!velocity && <div className="flex flex-col gap-2">
           <Label>Source</Label>
@@ -211,7 +211,7 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
         </>}
         <Choice label="Java runtime" value={selectedJava} choices={compatibleJava.map((item) => ({ value: item.id, label: javaLabel(item.major, item.vendor) }))} onChange={setJavaRuntimeId} placeholder={`Choose Java ${requiredJava}+`} />
         <div className="flex flex-col gap-1 rounded-lg bg-kumo-elevated p-4 ring ring-kumo-hairline">
-          <Checkbox label="Create a backup before changing the server core" checked={createBackup} onCheckedChange={(checked) => setCreateBackup(checked === true)} />
+          <Checkbox label={velocity ? "Back up the proxy before changing its version" : "Create a backup before changing the server core"} checked={createBackup} onCheckedChange={(checked) => setCreateBackup(checked === true)} />
           <p className="pl-6 text-sm text-kumo-subtle">Enabled by default. A backup failure cancels the change.</p>
         </div>
         <Banner variant="secondary" icon={<CubeIcon />} title={velocity ? "Existing proxy files stay in place" : "Existing server content stays in place"} description={velocity ? "Only server.jar is replaced. Velocity migrates velocity.toml itself on its next start if the new version needs it." : "Worlds, properties, plugins, mods, and unused launch files are preserved. A manual change clears the Modrinth pack link."} />
@@ -221,9 +221,9 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
       open={confirmOpen}
       onOpenChange={(open) => { if (!change.isPending) setConfirmOpen(open) }}
       dismissible={!change.isPending}
-      title={`Change to ${serverKindLabel(targetKind)}?`}
+      title={velocity ? "Change Velocity version?" : `Change to ${serverKindLabel(targetKind)}?`}
       description={`${velocity ? "Velocity" : "Minecraft"} ${selectedVersion} · Java ${compatibleJava.find((item) => item.id === selectedJava)?.major ?? requiredJava}${targetDetail ? ` · ${targetDetail}` : ""}`}
-      footer={<><ModalClose disabled={change.isPending} /><Button variant="primary" icon={ArrowsExchangeIcon} loading={change.isPending} onClick={() => change.mutate({ ...changeIntent, clientRequestId: requestIdentity.id })}>Change server core</Button></>}
+      footer={<><ModalClose disabled={change.isPending} /><Button variant="primary" icon={ArrowsExchangeIcon} loading={change.isPending} onClick={() => change.mutate({ ...changeIntent, clientRequestId: requestIdentity.id })}>{velocity ? "Change Velocity version" : "Change server core"}</Button></>}
     >
       <Banner variant={createBackup ? "default" : "alert"} icon={<InfoCircleFilledIcon />} title={createBackup ? "Backup required before activation" : "No backup selected"} description={createBackup ? "The backup must complete successfully before any launch files change." : "The change starts without creating a new recovery point."} />
       <p className="text-sm text-kumo-subtle">MC Panel stages new launch files outside the instance, rolls activation back on failure, and preserves existing instance data.</p>

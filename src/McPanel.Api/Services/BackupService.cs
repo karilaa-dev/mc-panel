@@ -142,7 +142,7 @@ public sealed partial class BackupService(
                     if (!saved) throw new PanelException(504, "OPERATION_FAILED", "Minecraft did not confirm a flushed save within 30 seconds.");
                     }
                 }
-                await operations.ProgressAsync(jobId, 35, "Staging a consistent file snapshot", cancellationToken);
+                await operations.ProgressAsync(jobId, 35, ProgressText(server.Kind).Staging, cancellationToken);
                 var lastProgress = DateTimeOffset.MinValue;
                 await ArchiveIO.CopyAsync(paths.Instance(serverId), stage, snapshotCancellation.Token, async bytes =>
                 {
@@ -180,7 +180,7 @@ public sealed partial class BackupService(
                     await db.SaveChangesAsync(CancellationToken.None);
                 }
             }
-            await operations.ProgressAsync(jobId, 65, "Compressing snapshot after saves resumed", cancellationToken);
+            await operations.ProgressAsync(jobId, 65, ProgressText(server.Kind).Compressing, cancellationToken);
             var directory = paths.ServerBackups(serverId); Directory.CreateDirectory(directory);
             var fileName = $"{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{id:N}.zip";
             var destination = Path.Combine(directory, fileName);
@@ -232,6 +232,11 @@ public sealed partial class BackupService(
             if (Directory.Exists(modpackStage)) Directory.Delete(modpackStage, true);
         }
     }
+
+    // Velocity never pauses saves, so its progress names proxy files rather than resumed world saves.
+    internal static (string Staging, string Compressing) ProgressText(ServerKind kind) => kind == ServerKind.Velocity
+        ? ("Copying proxy files", "Compressing proxy snapshot")
+        : ("Staging a consistent file snapshot", "Compressing snapshot after saves resumed");
 
     internal Task ExtractForRecoveryAsync(string archive, string stage, CancellationToken token)
     { Directory.CreateDirectory(stage); return ExtractSafeAsync(archive, stage, token); }

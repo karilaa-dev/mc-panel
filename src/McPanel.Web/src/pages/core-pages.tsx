@@ -955,7 +955,9 @@ export function RuntimeSettingsPage() {
 function RuntimeSettingsEditor({ serverId, serverState, serverKind, initial, java, memoryLimitMb }: { serverId: string; serverState: ServerState; serverKind: ServerKind; initial: RuntimeConfigurationDto; java: Awaited<ReturnType<typeof api.java>>; memoryLimitMb: number }) {
   const queryClient = useQueryClient()
   const heapMemoryMb = clampMemoryMb(initial.maximumMemoryMb, memoryLimitMb, MEMORY_MIN_MB)
-  const [form, setForm] = useState<RuntimeConfigurationDto>({ ...initial, totalMemoryMb: heapMemoryMb, maximumMemoryMb: heapMemoryMb, initialMemoryMb: heapMemoryMb })
+  // The Aikar preset tunes a Minecraft world workload, so a proxy never offers or sends it.
+  const velocity = serverKind === "Velocity"
+  const [form, setForm] = useState<RuntimeConfigurationDto>({ ...initial, totalMemoryMb: heapMemoryMb, maximumMemoryMb: heapMemoryMb, initialMemoryMb: heapMemoryMb, useAikarFlags: velocity ? false : initial.useAikarFlags })
   const [confirmAikar, setConfirmAikar] = useState(false)
   const canSave = canEditServer(serverState)
   const memoryValid = form.maximumMemoryMb >= MEMORY_MIN_MB && form.maximumMemoryMb <= memoryLimitMb && form.maximumMemoryMb % MEMORY_STEP_MB === 0
@@ -977,27 +979,27 @@ function RuntimeSettingsEditor({ serverId, serverState, serverKind, initial, jav
     if (checked && serverKind !== "Paper") setConfirmAikar(true)
     else update("useAikarFlags", checked)
   }
-  return <Page title="Runtime" description="Server core, Java, RAM, startup behavior, and JVM arguments." actions={<HintButton variant="primary" loading={save.isPending} disabled={!canSave || !memoryValid} hint={canSave ? undefined : `Runtime settings cannot be saved while the server is ${serverState.toLowerCase()}.`} onClick={() => save.mutate()}>Save runtime settings</HintButton>}>
+  return <Page title="Runtime" description={velocity ? "Velocity version, Java, heap, startup behavior and JVM arguments." : "Server core, Java, RAM, startup behavior, and JVM arguments."} actions={<HintButton variant="primary" loading={save.isPending} disabled={!canSave || !memoryValid} hint={canSave ? undefined : `Runtime settings cannot be saved while the server is ${serverState.toLowerCase()}.`} onClick={() => save.mutate()}>Save runtime settings</HintButton>}>
     <Section title="Java and memory" description="Choose one RAM value; MC Panel applies it equally to Xms and Xmx.">
       <Select label="Java runtime" className="w-full" items={java.map((runtime) => ({ value: runtime.id, label: `Java ${runtime.major} · ${runtime.vendor}` }))} value={form.javaRuntimeId} onValueChange={(value) => value && update("javaRuntimeId", value as string)} />
       <MemoryField valueMb={form.maximumMemoryMb} limitMb={memoryLimitMb} onChange={changeMemory} description="Both Xms and Xmx use this exact value. Java can use additional memory outside the heap." />
     </Section>
-    <Section title="Startup and JVM" description="How the server process starts and recovers.">
+    <Section title="Startup and JVM" description={velocity ? "How the proxy process starts and recovers." : "How the server process starts and recovers."}>
       <div className="flex flex-col gap-5">
-        <SwitchField id="aikar-flags" label="Use Aikar flags" description="Adds PaperMC’s canonical non-memory JVM preset before your custom arguments." checked={form.useAikarFlags} onCheckedChange={changeAikar} />
+        {!velocity && <SwitchField id="aikar-flags" label="Use Aikar flags" description="Adds PaperMC’s canonical non-memory JVM preset before your custom arguments." checked={form.useAikarFlags} onCheckedChange={changeAikar} />}
         <SwitchField id="start-boot" label="Start on panel boot" description="Servers start one at a time after MC Panel is ready." checked={form.startOnBoot} onCheckedChange={(checked) => update("startOnBoot", checked)} />
         <SwitchField id="crash-recovery" label="Crash recovery" description="Retry unexpected exits up to three times." checked={form.crashRecovery} onCheckedChange={(checked) => update("crashRecovery", checked)} />
-        <InputArea label="Additional JVM arguments" className="font-mono text-sm" rows={3} maxLength={2048} value={form.jvmArguments} onChange={(event) => update("jvmArguments", event.target.value)} description="Custom arguments follow the Aikar preset. -jar, Xms/Xmx, and control characters are rejected." />
+        <InputArea label="Additional JVM arguments" className="font-mono text-sm" rows={3} maxLength={2048} value={form.jvmArguments} onChange={(event) => update("jvmArguments", event.target.value)} description={velocity ? "Custom arguments follow the heap flags. -jar, Xms/Xmx and control characters are rejected." : "Custom arguments follow the Aikar preset. -jar, Xms/Xmx, and control characters are rejected."} />
       </div>
     </Section>
     <ServerCoreSettingsSection />
-    <ConfirmDialog
+    {!velocity && <ConfirmDialog
       open={confirmAikar}
       onOpenChange={setConfirmAikar}
       title={`Enable Aikar flags for ${serverKind}?`}
       description={`The preset is designed for Paper. It can be used with ${serverKind}, but test performance and compatibility before relying on it.`}
       confirmLabel="Enable flags"
       onConfirm={() => update("useAikarFlags", true)}
-    />
+    />}
   </Page>
 }

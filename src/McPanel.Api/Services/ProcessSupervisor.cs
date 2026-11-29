@@ -802,6 +802,10 @@ public sealed class ProcessSupervisor(
                name.Equals("stop", StringComparison.OrdinalIgnoreCase);
     }
 
+    // The Aikar preset tunes a Minecraft server's world workload. Velocity is a proxy, so a
+    // flag stored before proxies hid the option is ignored rather than applied at launch.
+    internal static bool UsesAikarFlags(ServerEntity server) => server.UseAikarFlags && server.Kind != ServerKind.Velocity;
+
     internal static ProcessStartInfo BuildStartInfo(ServerEntity server, string javaPath, string instance)
     {
         var start = new ProcessStartInfo
@@ -811,7 +815,7 @@ public sealed class ProcessSupervisor(
         };
         start.ArgumentList.Add($"-Xms{server.MemoryMb}M");
         start.ArgumentList.Add($"-Xmx{server.MemoryMb}M");
-        if (server.UseAikarFlags)
+        if (UsesAikarFlags(server))
             foreach (var argument in AikarFlags) start.ArgumentList.Add(argument);
         foreach (var argument in JvmArgumentParser.Parse(server.JvmArguments)) start.ArgumentList.Add(argument);
         if (server.LaunchMode == LaunchMode.ArgumentFile) start.ArgumentList.Add("@" + server.LaunchTarget.Replace(Path.DirectorySeparatorChar, '/'));

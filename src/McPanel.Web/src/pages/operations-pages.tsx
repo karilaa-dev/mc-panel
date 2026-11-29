@@ -685,15 +685,17 @@ export function BackupsPage() {
   const [deleting, setDeleting] = useState<{ id: string; fileName: string }>()
   const shownDeleting = useRetained(deleting)
   const canCreate = server.data?.state === "Stopped" || server.data?.state === "Running"
+  const velocity = server.data?.kind === "Velocity"
+  const subject = velocity ? "proxy" : "server"
   const createHint = server.isLoading
     ? "Backup creation is unavailable while the server state loads."
     : canCreate
       ? undefined
-      : `A backup cannot be created while the server is ${server.data?.state.toLowerCase() ?? "unavailable"}.`
+      : `A backup cannot be created while the ${subject} is ${server.data?.state.toLowerCase() ?? "unavailable"}.`
   const canRestore = server.data?.state === "Stopped"
   const restoreHint = server.isLoading
     ? "Restore is unavailable while the server state loads."
-    : "Stop the server before restoring a backup."
+    : `Stop the ${subject} before restoring a backup.`
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["backups", serverId] })
   const exportServer = useMutation({ mutationFn: () => api.exportServer(serverId), onSuccess: () => toast.message("Export queued", { description: "Open Activity to follow progress and download it." }), onError: (error) => toast.error(error.message) })
   const create = useMutation({
@@ -714,12 +716,16 @@ export function BackupsPage() {
   })
 
   return (
-    <Page title="Backups" description="Consistent world backups with automatic save-off, flush, and save-on handling." actions={<>
-      <HintButton icon={FileExportIcon} loading={exportServer.isPending} disabled={!canCreate} hint={createHint} onClick={() => exportServer.mutate()}>Export server</HintButton>
+    <Page title="Backups" description={!server.data ? "Backup archives for this instance." : velocity
+      ? "Snapshot the proxy’s configuration, forwarding secret, plugins and their local data before making changes. Back up backend worlds from each server’s Backups page."
+      : "Consistent world backups with automatic save-off, flush, and save-on handling."} actions={<>
+      <HintButton icon={FileExportIcon} loading={exportServer.isPending} disabled={!canCreate} hint={createHint} onClick={() => exportServer.mutate()}>{velocity ? "Export proxy" : "Export server"}</HintButton>
       <HintButton variant="primary" icon={PlusIcon} loading={create.isPending} disabled={!canCreate} hint={createHint} onClick={() => create.mutate()}>Create backup</HintButton>
     </>}>
       {createHint && !server.isLoading && <Banner variant="secondary" icon={<InfoCircleFilledIcon />} title="Backups are paused" description={createHint} />}
-      <Section title="Backup archive" description={canRestore ? "Restoring always creates a safety backup first." : "Stop the server to restore a backup. Restoring always creates a safety backup first."} flush>
+      <Section title="Backup archive" description={velocity
+        ? (canRestore ? "A restore saves a safety copy, then replaces the proxy files and restores the recorded software settings." : "Stop the proxy to restore a backup. The panel saves a safety copy first.")
+        : (canRestore ? "Restoring always creates a safety backup first." : "Stop the server to restore a backup. Restoring always creates a safety backup first.")} flush>
         <QueryFeedback query={backups} />
         {backups.isLoading ? <div className="flex flex-col gap-3 p-4">{Array.from({ length: 3 }, (_, index) => <Skeleton key={index} className="h-10" />)}</div> : backups.isError && !backups.data ? null : backups.data?.length ? <Table className="record-table">
           <Table.Header><Table.Row><th scope="col">Created</th><th scope="col">Reason</th><th scope="col">Size</th><th scope="col">Status</th><th scope="col"><span className="sr-only">Actions</span></th></Table.Row></Table.Header>
@@ -733,7 +739,7 @@ export function BackupsPage() {
               <ConfirmDialog
                 trigger={<HintButton size="sm" icon={HistoryIcon} disabled={!canRestore} hint={canRestore ? undefined : restoreHint} aria-label={`Restore ${backup.fileName}`}>Restore</HintButton>}
                 title="Restore this backup?"
-                description="The server must be stopped. Current data is protected with a safety backup before files are replaced."
+                description={velocity ? "The proxy must be stopped. Its current files are saved in a safety backup before they are replaced." : "The server must be stopped. Current data is protected with a safety backup before files are replaced."}
                 confirmLabel="Restore backup"
                 onConfirm={() => restore.mutate(backup.id)}
               />
@@ -747,7 +753,7 @@ export function BackupsPage() {
               </DropdownMenu>
             </div></Table.Cell>
           </Table.Row>)}</Table.Body>
-        </Table> : <EmptyState inset size="sm" icon={<ArchiveIcon />} title="No backups yet" description="Create a manual backup or add one to a schedule." />}
+        </Table> : <EmptyState inset size="sm" icon={<ArchiveIcon />} title="No backups yet" description={velocity ? "Create an archive to keep a copy of your current proxy setup." : "Create a manual backup or add one to a schedule."} />}
       </Section>
       <ConfirmDialog
         open={Boolean(deleting)}

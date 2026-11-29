@@ -11,6 +11,7 @@ import { PanelSettingsPage, SchedulesPage } from "@/pages/management-pages"
 
 vi.mock("@/lib/api", () => ({
   api: {
+    server: vi.fn(),
     schedules: vi.fn(),
     createSchedule: vi.fn(),
     updateSchedule: vi.fn(),
@@ -25,6 +26,14 @@ vi.mock("@/lib/api", () => ({
 }))
 
 const mockedApi = vi.mocked(api)
+
+function serverOfKind(kind: "Paper" | "Velocity") {
+  return {
+    id: "server-1", name: "Test server", kind, version: kind === "Velocity" ? "3.4.0" : "1.21.8", state: "Stopped", port: 25565,
+    memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0,
+    restartRequired: false, startOnBoot: false,
+  } as const
+}
 
 function newClient() {
   return new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -44,6 +53,7 @@ function renderSchedules(client = newClient()) {
 
 describe("schedule defaults", () => {
   beforeEach(() => {
+    mockedApi.server.mockResolvedValue(serverOfKind("Paper"))
     mockedApi.schedules.mockResolvedValue([])
     mockedApi.players.mockResolvedValue([{ name: "Alex", uuid: "069a79f4-44e9-4726-a5be-fca90e38aaf5", online: false, whitelisted: false, operator: false, banned: false, inventoryAvailable: true }])
     mockedApi.createSchedule.mockImplementation(async (_id, schedule) => ({
@@ -120,6 +130,62 @@ describe("schedule defaults", () => {
       expect.objectContaining({
         actions: [{ action: "InventoryBackup", command: undefined }],
       }),
+    ))
+  })
+})
+
+describe("Velocity schedules", () => {
+  beforeEach(() => {
+    mockedApi.server.mockResolvedValue(serverOfKind("Velocity"))
+    mockedApi.schedules.mockResolvedValue([])
+    mockedApi.createSchedule.mockImplementation(async (_id, schedule) => ({ id: "schedule-1", ...schedule }))
+    mockedApi.updateSchedule.mockImplementation(async (_id, id, schedule) => ({ id, ...schedule }))
+  })
+
+  it("starts a new proxy schedule without a preselected action and offers no inventory step", async () => {
+    const user = userEvent.setup()
+    renderSchedules()
+    expect(await screen.findByText("Choose which proxy actions to run and when.")).toBeInTheDocument()
+
+    await user.click((await screen.findAllByRole("button", { name: "New schedule" }))[0])
+    const dialog = await screen.findByRole("dialog", { name: "New schedule" })
+    const step = await within(dialog).findByRole("combobox", { name: "Action for step 1" })
+    expect(step).toHaveTextContent("Choose an action")
+    await user.click(within(dialog).getByRole("button", { name: "Save schedule" }))
+    expect(mockedApi.createSchedule).not.toHaveBeenCalled()
+
+    await user.click(step)
+    expect(screen.queryByRole("option", { name: "All player inventories" })).not.toBeInTheDocument()
+    await user.click(await screen.findByRole("option", { name: "Command" }))
+    await user.type(within(dialog).getByRole("textbox", { name: "Command for step 1" }), "glist all")
+    await user.click(within(dialog).getByRole("button", { name: "Add action" }))
+    expect(within(dialog).getByRole("combobox", { name: "Action for step 2" })).toHaveTextContent("Choose an action")
+    await user.click(within(dialog).getAllByRole("button", { name: "Remove action" })[1])
+    await user.click(within(dialog).getByRole("button", { name: "Save schedule" }))
+
+    await waitFor(() => expect(mockedApi.createSchedule).toHaveBeenCalledWith(
+      "server-1",
+      expect.objectContaining({ actions: [{ action: "Command", command: "glist all" }] }),
+    ))
+  })
+
+  it("keeps an existing proxy schedule's inventory step editable", async () => {
+    mockedApi.schedules.mockResolvedValue([{
+      id: "legacy", name: "Old inventory", frequency: "Daily", timeZone: "UTC", timeOfDay: "04:00",
+      actions: [{ action: "Backup" }, { action: "InventoryBackup" }], enabled: true,
+    }])
+    const user = userEvent.setup()
+    renderSchedules()
+
+    await user.click(await screen.findByRole("button", { name: "Manage Old inventory" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }))
+    const dialog = await screen.findByRole("dialog", { name: "Edit schedule" })
+    expect(within(dialog).getByRole("combobox", { name: "Action for step 2" })).toHaveTextContent("All player inventories")
+    await user.click(within(dialog).getByRole("button", { name: "Save schedule" }))
+
+    await waitFor(() => expect(mockedApi.updateSchedule).toHaveBeenCalledWith(
+      "server-1", "legacy",
+      expect.objectContaining({ actions: [{ action: "Backup" }, { action: "InventoryBackup" }] }),
     ))
   })
 })

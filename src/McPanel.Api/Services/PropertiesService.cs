@@ -195,15 +195,18 @@ public sealed class PropertiesService(
         if (!await db.JavaRuntimes.AnyAsync(x => x.Id == dto.JavaRuntimeId, cancellationToken))
             throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
         var totalLimitMb = dto.MaximumMemoryMb;
+        // Velocity never launches with the Aikar preset, so a client that still sends the flag
+        // cannot store it, and saving clears a flag stored before the option was hidden.
+        var useAikarFlags = server.Kind != ServerKind.Velocity && dto.UseAikarFlags;
 
         var restartChanged = server.InitialMemoryMb != dto.MaximumMemoryMb || server.MemoryMb != dto.MaximumMemoryMb ||
-            server.JavaRuntimeId != dto.JavaRuntimeId || server.JvmArguments != dto.JvmArguments || server.UseAikarFlags != dto.UseAikarFlags;
+            server.JavaRuntimeId != dto.JavaRuntimeId || server.JvmArguments != dto.JvmArguments || ProcessSupervisor.UsesAikarFlags(server) != useAikarFlags;
         server.InitialMemoryMb = dto.MaximumMemoryMb;
         server.MemoryMb = dto.MaximumMemoryMb;
         server.MemoryLimitMb = totalLimitMb;
         server.JavaRuntimeId = dto.JavaRuntimeId;
         server.JvmArguments = dto.JvmArguments;
-        server.UseAikarFlags = dto.UseAikarFlags;
+        server.UseAikarFlags = useAikarFlags;
         server.StartOnBoot = dto.StartOnBoot;
         server.CrashRecovery = dto.CrashRecovery;
         server.RestartRequired |= server.State == ServerState.Running && restartChanged;
@@ -373,7 +376,7 @@ public sealed class PropertiesService(
         server.MemoryMb,
         server.JavaRuntimeId,
         server.JvmArguments,
-        server.UseAikarFlags,
+        ProcessSupervisor.UsesAikarFlags(server),
         server.StartOnBoot,
         server.CrashRecovery);
 

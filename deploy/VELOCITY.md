@@ -38,10 +38,29 @@ panel's conflict-checked port always wins. Readiness is Velocity's
 `shutdown`. Typing `shutdown`, `end` or `stop` (with or without `/`) in the
 console also performs a supervised stop, so it is not treated as a crash.
 
-Backups work while the proxy runs. A proxy has no world, so no save pause is
-requested. Player counts come from Velocity's `[connected player] … has
+**Runtime** sets the heap and any custom JVM arguments. It does not offer the
+Aikar flags, which tune a Minecraft world workload. A flag stored by an older
+panel is ignored at launch and cleared on the next save.
+
+Player counts come from Velocity's `[connected player] … has
 connected` and `has disconnected` log lines (`log-player-connections`, on by
 default), and the maximum shown is `show-max-players`.
+
+## Backups
+
+A Velocity backup includes `velocity.toml`, the forwarding secret, plugins
+and their local data, and other instance files. Create a backup before changing
+the configuration, plugins or Velocity version. You can capture it while the
+proxy runs. If plugins write data during operation, stop the proxy first for
+a consistent copy. Back up external plugin databases separately. The
+panel does not raise an hourly backup overdue incident for a proxy, but a failed
+backup still raises one. Schedules with a Backup step keep running, and new
+proxy schedules start without a preselected action.
+
+Restoring needs a stopped proxy and creates a safety backup first. It replaces
+the instance files and restores the recorded Velocity version and listener port.
+Older backups without port metadata retain the current listener assignment. It does not change backend servers, heap size, JVM
+arguments or startup options. Back up each backend server separately.
 
 ## Backends and forwarding
 

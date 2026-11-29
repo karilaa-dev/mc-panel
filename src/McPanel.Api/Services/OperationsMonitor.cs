@@ -72,9 +72,14 @@ public sealed class OperationsMonitor(IDbContextFactory<StateDbContext> factory,
         foreach (var server in await db.Servers.AsNoTracking().ToListAsync(token))
         {
             await SetIncidentAsync("RECOVERY_REQUIRED", server.Id, server.RecoveryReason ?? "Server recovery requires attention.", server.RecoveryRequired, token);
-            var backup = await db.Backups.Where(x => x.ServerId == server.Id && x.VerifiedAt != null).OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync(token);
-            if (server.Kind != ServerKind.Gate)
-                await SetIncidentAsync("BACKUP_OVERDUE", server.Id, "No verified server backup is available from the last hour.", backup is null || backup.CreatedAt < DateTimeOffset.UtcNow.AddHours(-1), token);
+            if (server.Kind == ServerKind.Gate) continue;
+            var expectsRecentBackup = server.Kind != ServerKind.Velocity;
+            var cutoff = DateTimeOffset.UtcNow.AddHours(-1);
+            var overdue = expectsRecentBackup && !await db.Backups.AnyAsync(
+                x => x.ServerId == server.Id && x.VerifiedAt != null && x.CreatedAt >= cutoff, token);
+            await SetIncidentAsync("BACKUP_OVERDUE", server.Id, expectsRecentBackup
+                ? "No verified server backup is available from the last hour."
+                : "Velocity proxy backups are optional.", overdue, token);
         }
         foreach (var schedule in await db.Schedules.AsNoTracking().ToListAsync(token))
             await SetIncidentAsync("SCHEDULE_" + schedule.Id.ToString("N"), schedule.ServerId,

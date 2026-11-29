@@ -113,6 +113,7 @@ public sealed class SchedulerService(
     {
         await EnsureServerAsync(serverId, cancellationToken);
         var normalized = Normalize(request);
+        if (InventoryStepCount(normalized.Actions) > 0) await EnsureNotVelocityAsync(serverId, cancellationToken);
         var now = DateTimeOffset.UtcNow;
         var next = request.Enabled ? ScheduleCalculator.Next(request.Frequency, normalized.Trigger, request.TimeZone, now) : null;
         var entity = new ScheduleEntity
@@ -130,6 +131,8 @@ public sealed class SchedulerService(
         var normalized = Normalize(request);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var entity = await db.Schedules.SingleOrDefaultAsync(x => x.ServerId == serverId && x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Schedule");
+        if (InventoryStepCount(normalized.Actions) > InventoryStepCount(Actions(entity)))
+            await EnsureNotVelocityAsync(serverId, cancellationToken);
         entity.Name = request.Name.Trim(); entity.Frequency = NormalizeFrequency(request.Frequency);
         entity.TimeZone = string.IsNullOrWhiteSpace(request.TimeZone) ? "UTC" : request.TimeZone; entity.Enabled = request.Enabled;
         entity.TriggerJson = JsonSerializer.Serialize(normalized.Trigger, JsonOptions); entity.ActionsJson = JsonSerializer.Serialize(normalized.Actions, JsonOptions);
@@ -262,6 +265,7 @@ public sealed class SchedulerService(
             case "command": await supervisor.CommandAsync(serverId, action.Command ?? throw PanelProblems.Validation("Command action needs a command."), cancellationToken); break;
             case "backup": await backups.RunScheduledAsync(serverId, cancellationToken); break;
             case "inventorybackup":
+                await EnsureNotVelocityAsync(serverId, cancellationToken);
                 await playerInventories.CreateScheduledBackupsAsync(serverId, cancellationToken);
                 break;
             case "update":
@@ -347,6 +351,16 @@ public sealed class SchedulerService(
         var trigger = Trigger(entity); var actions = Actions(entity); var first = actions.FirstOrDefault();
         return new(entity.Id, entity.Name, entity.Frequency, entity.TimeZone, entity.Enabled, trigger.RunAt, trigger.IntervalMinutes,
             trigger.TimeOfDay, trigger.DaysOfWeek, trigger.Cron, actions, entity.NextRunAt, entity.LastRunAt, entity.LastResult, first?.Action, first?.Command);
+    }
+
+    private static int InventoryStepCount(IReadOnlyList<ScheduleActionDto> actions) =>
+        actions.Count(step => step.Action.Equals("InventoryBackup", StringComparison.OrdinalIgnoreCase));
+
+    private async Task EnsureNotVelocityAsync(Guid id, CancellationToken cancellationToken)
+    {
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        if (await db.Servers.AnyAsync(x => x.Id == id && x.Kind == ServerKind.Velocity, cancellationToken))
+            throw PanelProblems.Conflict("ACTION_UNAVAILABLE", "Velocity proxies keep no player inventories. Remove the inventory step from this schedule.");
     }
 
     private async Task EnsureServerAsync(Guid id, CancellationToken cancellationToken)
