@@ -2,8 +2,12 @@
 
 MC Panel installs [PaperMC Velocity](https://docs.papermc.io/velocity/) 3.0 and
 newer as a managed Java server. Choose **Create server → Proxy → Velocity**,
-pick a version and build, a Java runtime, RAM (1 GiB by default), a name and a
-listener port. Velocity has no Minecraft EULA, so none is asked for.
+pick a version and build, a Java runtime, RAM, a name and a listener port. Velocity has no
+Minecraft EULA, so none is asked for.
+
+New proxies default to a 0.5 GiB (512 MiB) heap for a small network. Use the
+RAM slider to increase it for more players or heavier plugins. For larger
+networks, see [PaperMC’s heap guidance](https://docs.papermc.io/velocity/tuning/#allocate-enough-heap).
 
 ## Installation
 

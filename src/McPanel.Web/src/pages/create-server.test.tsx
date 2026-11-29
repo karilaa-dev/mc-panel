@@ -114,7 +114,9 @@ describe("CreateServerPage", () => {
     await user.click(screen.getByRole("button", { name: /continue/i }))
     // Fill reports Java 21 for 3.5.1, which the Java 21 runtime satisfies.
     expect(await screen.findByRole("combobox", { name: "Java runtime" })).toHaveTextContent("Java 21")
-    expect(screen.getByText("RAM: 1.0 GiB")).toBeInTheDocument()
+    expect(screen.getByText("RAM: 0.5 GiB")).toBeInTheDocument()
+    expect(screen.getByText(/0\.5 GiB is the starting heap for a small proxy/)).toBeInTheDocument()
+    expect(screen.getByRole("link", { name: /Velocity heap guidance/ })).toHaveAttribute("href", "https://docs.papermc.io/velocity/tuning/#allocate-enough-heap")
     const advance = screen.getByRole("button", { name: /continue/i })
     await user.click(advance)
     expect(advance).not.toBeInTheDocument()
@@ -124,8 +126,31 @@ describe("CreateServerPage", () => {
     await user.click(screen.getByRole("button", { name: "Create proxy" }))
 
     await waitFor(() => expect(mockedApi.createServer).toHaveBeenCalledWith(expect.objectContaining({
-      kind: "Velocity", version: "3.5.1", build: "615", javaRuntimeId: "java-21", memoryMb: 1024, eulaAccepted: false,
+      kind: "Velocity", version: "3.5.1", build: "615", javaRuntimeId: "java-21", memoryMb: 512, eulaAccepted: false,
     })))
+  })
+
+  it("lets a Velocity proxy raise its heap above the small-proxy default", async () => {
+    mockedApi.systemInfo.mockResolvedValue({ version: "1.0.0", dataDirectory: "/var/lib/mcpanel", instancesDirectory: "/var/lib/mcpanel/instances", memoryAllocationLimitBytes: 1024 ** 3 })
+    const user = userEvent.setup()
+    renderPage()
+    await user.click(screen.getByRole("button", { name: "Proxy" }))
+    await user.click(screen.getByRole("button", { name: /continue/i }))
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Velocity version" })).toHaveTextContent("3.5.1"))
+    await user.click(screen.getByRole("button", { name: /continue/i }))
+    await screen.findByRole("combobox", { name: "Java runtime" })
+
+    await waitFor(() => expect(document.querySelector('[data-slot="slider"] input[type="range"]')).toHaveAttribute("max", "1024"))
+    const slider = document.querySelector('[data-slot="slider"] input[type="range"]') as HTMLInputElement
+    expect(slider).toHaveValue("512")
+    expect(screen.getByText("RAM: 0.5 GiB")).toBeInTheDocument()
+
+    fireEvent.change(slider, { target: { value: "1024" } })
+    await waitFor(() => expect(slider).toHaveValue("1024"))
+    expect(screen.getByText("RAM: 1.0 GiB")).toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /continue/i }))
+    await user.click(screen.getByRole("button", { name: "Create proxy" }))
+    await waitFor(() => expect(mockedApi.createServer).toHaveBeenCalledWith(expect.objectContaining({ kind: "Velocity", memoryMb: 1024 })))
   })
 
   it("drops a previously chosen modpack source when switching to Gate", async () => {
@@ -186,6 +211,7 @@ describe("CreateServerPage", () => {
     expect(screen.getByText("RAM: 4.0 GiB")).toBeInTheDocument()
     expect(screen.getByText(/Sets both Xms and Xmx to this exact value/)).toBeInTheDocument()
     expect(screen.getByText(/Maximum selectable RAM: 8.0 GiB/)).toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: /Velocity heap guidance/ })).not.toBeInTheDocument()
     expect(screen.getByText(/Compatible runtime found/)).toBeInTheDocument()
 
     fireEvent.change(slider, { target: { value: "512" } })

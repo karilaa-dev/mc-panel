@@ -11,7 +11,7 @@ import {
   Badge, Banner, Button, Checkbox, ClipboardText, CommandPalette, Input, InputArea, InputGroup, Label,
   LinkButton, Select, Switch, Tabs, cn,
 } from "@cloudflare/kumo"
-import { AlertCircleFilledIcon, AlertTriangleFilledIcon, ArrowRightIcon, CheckIcon, CircleCheckFilledIcon, CpuIcon, CubeIcon, DatabaseIcon, EyeIcon, EyeOffIcon, HistoryIcon, InfoCircleFilledIcon, MemoryIcon, PlayerPlayIcon, PlayerStopIcon, PlusIcon, RefreshIcon, SearchIcon, Terminal2Icon, ShareIcon, TrashIcon, UsersIcon } from "@/components/icons"
+import { AlertCircleFilledIcon, AlertTriangleFilledIcon, ArrowRightIcon, CheckIcon, CircleCheckFilledIcon, CpuIcon, CubeIcon, DatabaseIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, HistoryIcon, InfoCircleFilledIcon, MemoryIcon, PlayerPlayIcon, PlayerStopIcon, PlusIcon, RefreshIcon, SearchIcon, Terminal2Icon, ShareIcon, TrashIcon, UsersIcon } from "@/components/icons"
 import { ApiError, api } from "@/lib/api"
 import { createClientRequestId } from "@/lib/client-request-id"
 import { recommendedJavaMajor } from "@/lib/java-version"
@@ -163,8 +163,8 @@ const proxyOptions = [
   { value: "Velocity", title: "Velocity", description: "PaperMC’s Java proxy, with plugins and modern forwarding." },
   { value: "Gate", title: "Minekube Gate", description: "A lightweight Go proxy with Lite and Classic modes." },
 ] as const
-// Velocity's documentation sizes a proxy well below a world server.
-const VELOCITY_MEMORY_MB = 1024
+const VELOCITY_MEMORY_MB = 512
+const VELOCITY_HEAP_GUIDE_URL = "https://docs.papermc.io/velocity/tuning/#allocate-enough-heap"
 const sourceOptions = [
   { value: "Official", title: "Official server core", description: "Verified Vanilla, Paper, Fabric, Forge, or NeoForge downloads." },
   { value: "CustomJar", title: "Custom JAR", description: "Upload your own executable server JAR." },
@@ -470,7 +470,13 @@ export function CreateServerPage() {
               ? <Select label="Java runtime" className="w-full" placeholder="Choose Java" items={compatibleJava.map((item) => ({ value: item.id, label: `Java ${item.major} · ${item.vendor}` }))} value={javaId} onValueChange={(value) => value && setSelectedJavaId(value as string)} />
               : <ErrorBanner title={`Java ${requiredJava}+ is required`} description="Install a compatible Java runtime on the host, then rescan from the Java page." />}
             {selectedRuntime && <Banner icon={<CircleCheckFilledIcon />} title="Compatible runtime found" description={<span className="font-mono text-sm [overflow-wrap:anywhere]">{selectedRuntime.path} · Java {selectedRuntime.major}</span>} />}
-            {memoryCapacityAvailable ? <MemoryField valueMb={effectiveMemoryMb} limitMb={supportedMemoryLimitMb} onChange={(value) => setMemoryMb(clampMemoryMb(value, supportedMemoryLimitMb, MEMORY_MIN_MB))} description={`Sets both Xms and Xmx to this exact value. Java can use additional memory outside the heap. Maximum selectable RAM: ${gib(supportedMemoryLimitMb)}.`} />
+            {memoryCapacityAvailable ? <MemoryField valueMb={effectiveMemoryMb} limitMb={supportedMemoryLimitMb} onChange={(value) => setMemoryMb(clampMemoryMb(value, supportedMemoryLimitMb, MEMORY_MIN_MB))} description={<>
+              {`Sets both Xms and Xmx to this exact value. Java can use additional memory outside the heap. Maximum selectable RAM: ${gib(supportedMemoryLimitMb)}.`}
+              {velocity && <span className="mt-2 block">
+                {gib(VELOCITY_MEMORY_MB)} is the starting heap for a small proxy. Increase it for more players or heavier plugins.{" "}
+                <a className="inline-flex items-center gap-1 font-medium text-kumo-link hover:underline" href={VELOCITY_HEAP_GUIDE_URL} target="_blank" rel="noreferrer">Velocity heap guidance<ExternalLinkIcon aria-hidden="true" /><span className="sr-only"> (opens in a new tab)</span></a>
+              </span>}
+            </>} />
               : <ErrorBanner title="Not enough allocatable host RAM" description={`A server needs at least a 0.5 GiB heap, but the host has ${gib(hostTotalMemoryLimitMb)}.`} />}
           </FormStack>}
 
@@ -492,7 +498,7 @@ export function CreateServerPage() {
   </Page>
 }
 
-function MemoryField({ valueMb, limitMb, onChange, description, disabled }: { valueMb: number; limitMb: number; onChange: (value: number) => void; description: string; disabled?: boolean }) {
+function MemoryField({ valueMb, limitMb, onChange, description, disabled }: { valueMb: number; limitMb: number; onChange: (value: number) => void; description: ReactNode; disabled?: boolean }) {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-baseline justify-between gap-3">
