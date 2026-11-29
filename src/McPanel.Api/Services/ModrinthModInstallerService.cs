@@ -435,7 +435,11 @@ public sealed class ModrinthModInstallerService(
         catch (Exception failure)
         {
             IReadOnlyList<string> restored;
-            try { restored = await journal.RollbackAsync(CancellationToken.None); }
+            try
+            {
+                restored = await journal.RollbackAsync(CancellationToken.None);
+                if (restoredAsync is not null && restored.Count > 0) await restoredAsync(restored);
+            }
             catch (Exception rollbackFailure)
             {
                 throw new PanelException(500, "RECOVERY_REQUIRED",
@@ -443,15 +447,19 @@ public sealed class ModrinthModInstallerService(
                     // The reason leads with the workflow's prefix so a successful recovery clears it.
                     $"{ExtensionReplacement.RecoveryReason(rollbackFailure)} The replacement failed first: {failure.Message}");
             }
-            if (restoredAsync is not null && restored.Count > 0)
-            {
-                try { await restoredAsync(restored); }
-                catch { }
-            }
-            journal.Discard();
+            DiscardWhenPossible();
             throw;
         }
         // Committed: a journal left behind by a failed cleanup is finalized at startup.
-        try { journal.Discard(); } catch { }
+        DiscardWhenPossible();
+
+        void DiscardWhenPossible()
+        {
+            try { journal.Discard(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                // Startup can finish cleanup without masking the result of the replacement.
+            }
+        }
     }
 }

@@ -79,7 +79,13 @@ public sealed class ExtensionReplacementTests : IDisposable
     private async Task<IReadOnlySet<Guid>> RecoverAsync()
     {
         await using var db = new StateDbContext(_state);
-        return await ExtensionReplacement.RecoverInterruptedAsync(_paths, db, null, NullLogger.Instance, CancellationToken.None);
+        var permissions = new InstancePermissionService(_paths, new TestFactory(_state));
+        return await ExtensionReplacement.RecoverInterruptedAsync(_paths, db, permissions, NullLogger.Instance, CancellationToken.None);
+    }
+
+    private sealed class TestFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
+    {
+        public StateDbContext CreateDbContext() => new(options);
     }
 
     private async Task<ServerEntity> ServerAsync()
@@ -142,7 +148,11 @@ public sealed class ExtensionReplacementTests : IDisposable
         await journal.RollbackAsync(CancellationToken.None);
         Assert.True(Directory.Exists(Journal));
         Assert.True((await ServerAsync()).RecoveryRequired);
+        if (OperatingSystem.IsLinux())
+            File.SetUnixFileMode(Mod("same-name.jar"), UnixFileMode.UserRead | UnixFileMode.UserWrite);
         Assert.Empty(await RecoverAsync());
+        if (OperatingSystem.IsLinux())
+            Assert.True(File.GetUnixFileMode(Mod("same-name.jar")).HasFlag(UnixFileMode.GroupRead | UnixFileMode.GroupWrite));
         await AssertOriginalFolderAsync();
         Assert.False(Directory.Exists(Journal));
         var recovered = await ServerAsync();

@@ -152,7 +152,12 @@ internal sealed class ExtensionReplacement
                 if (File.Exists(target))
                 {
                     var current = await ExtensionDirectory.Sha512Async(target, cancellationToken);
-                    if (SameHash(current, file.Sha512)) continue;
+                    if (SameHash(current, file.Sha512))
+                    {
+                        // An earlier attempt may have restored the bytes and stopped before setting permissions.
+                        restored.Add(target);
+                        continue;
+                    }
                     // Only the content this replacement wrote may be overwritten.
                     var incoming = _manifest.Added.FirstOrDefault(x => x.FileName.Equals(file.FileName, StringComparison.Ordinal));
                     if (incoming is null || !SameHash(current, incoming.Sha512))
@@ -237,11 +242,7 @@ internal sealed class ExtensionReplacement
                 {
                     var restored = await replacement.RollbackAsync(cancellationToken);
                     if (permissions is not null && restored.Count > 0)
-                    {
-                        try { await permissions.NormalizeMutationsAsync(replacement.ServerId, restored, cancellationToken); }
-                        catch (Exception error) when (error is not OperationCanceledException)
-                        { logger.LogWarning(error, "Could not normalize restored files for {ServerId}", replacement.ServerId); }
-                    }
+                        await permissions.NormalizeMutationsAsync(replacement.ServerId, restored, cancellationToken);
                     logger.LogWarning("Rolled back interrupted mod or plugin replacement for {ServerId}", replacement.ServerId);
                 }
                 // Clear only the block this workflow set; another workflow's reason stays.
@@ -309,9 +310,20 @@ internal sealed class ExtensionReplacement
     {
         // Write beside the target, then rename over it: a rename replaces a link instead of following it.
         var temporary = Path.Combine(directory, $".mcpanel-restore-{Guid.NewGuid():N}");
-        await CopyDurablyAsync(backup, temporary, cancellationToken);
-        File.Move(temporary, target, true);
-        ServerImportService.FlushJournalDirectory(directory);
+        try
+        {
+            await CopyDurablyAsync(backup, temporary, cancellationToken);
+            File.Move(temporary, target, true);
+            ServerImportService.FlushJournalDirectory(directory);
+        }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // Preserve the restore result if cleanup of the temporary copy also fails.
+            }
+        }
     }
 
     private static async Task CopyDurablyAsync(string source, string destination, CancellationToken cancellationToken)
