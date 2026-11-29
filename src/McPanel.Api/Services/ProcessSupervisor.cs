@@ -664,7 +664,7 @@ public sealed class ProcessSupervisor(
                 managed.LastMetricAt = now; managed.LastCpuTime = cpu; managed.LastCpuPercent = cpuPercent;
                 var memory = cgroups.Read(managed.Cgroup);
                 return new(cpuPercent,
-                    (memory?.CurrentBytes ?? managed.Process.WorkingSet64) / 1024d / 1024d,
+                    (memory?.WorkingSetBytes ?? managed.Process.WorkingSet64) / 1024d / 1024d,
                     (memory?.PeakBytes ?? managed.Process.PeakWorkingSet64) / 1024d / 1024d,
                     (memory?.SwapBytes ?? 0) / 1024d / 1024d,
                     (memory?.AnonymousBytes ?? 0) / 1024d / 1024d,

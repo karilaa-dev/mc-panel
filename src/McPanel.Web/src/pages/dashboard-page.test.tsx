@@ -34,12 +34,13 @@ describe("DashboardPage", () => {
   it("filters crashed servers and pending restarts while preserving roster order", async () => {
     const base = { kind: "Paper", version: "1.21", state: "Running", port: 25565, memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0, restartRequired: false, startOnBoot: true } as const
     vi.mocked(api.servers).mockResolvedValue([
-      { ...base, id: "a", name: "Survival" }, { ...base, id: "b", name: "Creative", restartRequired: true }, { ...base, id: "c", name: "Lobby", state: "Crashed" },
+      { ...base, id: "a", name: "Survival", memoryUsedMb: 2560 }, { ...base, id: "b", name: "Creative", restartRequired: true }, { ...base, id: "c", name: "Lobby", state: "Crashed" },
     ])
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(<MemoryRouter><QueryClientProvider client={client}><DashboardPage /></QueryClientProvider></MemoryRouter>)
     const user = userEvent.setup()
     const filter = await screen.findByRole("button", { name: "Needs attention (2)" })
+    expect(screen.getByText("2.5 GiB")).toBeVisible()
     await user.click(filter)
     expect(filter).toHaveAttribute("aria-pressed", "true")
     expect(screen.getAllByRole("heading", { level: 3 }).map(h => h.textContent)).toEqual(["Creative", "Lobby"])

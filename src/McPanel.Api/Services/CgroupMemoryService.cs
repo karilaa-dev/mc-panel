@@ -6,7 +6,7 @@ using McPanel.Api.Infrastructure;
 namespace McPanel.Api.Services;
 
 public sealed record CgroupMemorySnapshot(
-    long CurrentBytes, long PeakBytes, long SwapBytes, long AnonymousBytes,
+    long WorkingSetBytes, long PeakBytes, long SwapBytes, long AnonymousBytes,
     long FileBytes, long KernelBytes, long SocketBytes, long OomKillCount);
 
 public sealed record CgroupWorkload(Guid ServerId, string Directory, string ProcsFile, bool MemoryEnforced = true)
@@ -112,16 +112,19 @@ public sealed class CgroupMemoryService
         {
             var current = ReadLong(workload.File("memory.current"));
             var observedPeak = _observedPeaks.AddOrUpdate(workload.ServerId, current, (_, prior) => Math.Max(prior, current));
-            var stat = workload.File("memory.stat");
+            var stat = File.ReadAllLines(workload.File("memory.stat"));
+            var inactiveFile = ReadKey(stat, "inactive_file");
+            // Match docker stats when the two cgroup samples race or the counter is absent.
+            var workingSet = inactiveFile < current ? current - inactiveFile : current;
             return new(
-                current,
+                workingSet,
                 ReadOptionalLong(workload.File("memory.peak"), observedPeak),
                 ReadOptionalLong(workload.File("memory.swap.current"), 0),
                 ReadKey(stat, "anon"),
                 ReadKey(stat, "file"),
                 ReadKey(stat, "kernel"),
                 ReadKey(stat, "sock"),
-                ReadKey(workload.File("memory.events"), "oom_kill"));
+                ReadKey(File.ReadLines(workload.File("memory.events")), "oom_kill"));
         }
         catch (Exception exception)
         {
@@ -184,9 +187,9 @@ public sealed class CgroupMemoryService
     private static long ReadLong(string file) => long.Parse(File.ReadAllText(file).Trim(), CultureInfo.InvariantCulture);
     private static long ReadOptionalLong(string file, long fallback) => File.Exists(file) ? ReadLong(file) : fallback;
 
-    private static long ReadKey(string file, string key)
+    private static long ReadKey(IEnumerable<string> lines, string key)
     {
-        foreach (var line in File.ReadLines(file))
+        foreach (var line in lines)
         {
             var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length == 2 && parts[0] == key) return long.Parse(parts[1], CultureInfo.InvariantCulture);

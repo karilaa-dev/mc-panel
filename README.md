@@ -193,13 +193,17 @@ The API notes are in [src/McPanel.Api/CONTRACT.md](src/McPanel.Api/CONTRACT.md).
 
 ### Minecraft memory
 
-The RAM setting is the Java heap size: choosing 4096 MiB launches Java with
+The Java heap size slider sets both the initial and maximum heap: choosing 4096 MiB launches Java with
 `-Xms4096M -Xmx4096M`. MC Panel does not calculate an additional JVM overhead
 budget, impose a Minecraft process memory cap, throttle memory, or disable swap.
 Native Java memory and filesystem cache can make measured server usage exceed
 the selected heap size. Host memory limits still apply. Existing heap selections
 are preserved; legacy total-memory settings are ignored for Minecraft launches.
-Gate proxy memory limits are unchanged.
+The dashboard and server overview show **Server RAM** in the same way as
+`docker stats` on Linux. MC Panel subtracts inactive file cache from the
+server's cgroup memory usage, falling back to the server process's resident
+memory when cgroup accounting is unavailable. Java servers show usage alone.
+Gate proxies also show their configured process memory limit.
 
 Updating from the previous memory policy requires stopping running workloads
 first. The updater checks for `minecraft-heap-only` runtime support before

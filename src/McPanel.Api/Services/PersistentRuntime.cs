@@ -697,7 +697,7 @@ internal sealed partial class RuntimeEngine(
         try { managed.Process.Dispose(); cgroups.Remove(managed.Cgroup); } catch (Exception exception) { logger.LogWarning(exception, "Runtime cleanup failed"); }
         var snapshot = new RuntimeServerSnapshot(id, clean ? RuntimeProcessState.Stopped : RuntimeProcessState.Crashed, null,
             clean ? null : managed.StartedAt, DateTimeOffset.UtcNow, exitCode, exceeded, 0,
-            (finalMemory?.CurrentBytes ?? 0) / 1024d / 1024d, (finalMemory?.PeakBytes ?? 0) / 1024d / 1024d,
+            (finalMemory?.WorkingSetBytes ?? 0) / 1024d / 1024d, (finalMemory?.PeakBytes ?? 0) / 1024d / 1024d,
             (finalMemory?.SwapBytes ?? 0) / 1024d / 1024d,
             (finalMemory?.AnonymousBytes ?? 0) / 1024d / 1024d, (finalMemory?.FileBytes ?? 0) / 1024d / 1024d,
             (finalMemory?.KernelBytes ?? 0) / 1024d / 1024d, (finalMemory?.SocketBytes ?? 0) / 1024d / 1024d,
@@ -726,7 +726,7 @@ internal sealed partial class RuntimeEngine(
                 managed.LastMetricAt = now; managed.LastCpuTime = cpu; managed.LastCpuPercent = percent;
                 var memory = cgroups.Read(managed.Cgroup);
                 return new(Guid.Empty, RuntimeProcessState.Running, managed.ProcessId, managed.StartedAt, now, null, false, percent,
-                    (memory?.CurrentBytes ?? managed.Process.WorkingSet64) / 1024d / 1024d,
+                    (memory?.WorkingSetBytes ?? managed.Process.WorkingSet64) / 1024d / 1024d,
                     (memory?.PeakBytes ?? managed.Process.PeakWorkingSet64) / 1024d / 1024d,
                     (memory?.SwapBytes ?? 0) / 1024d / 1024d,
                     (memory?.AnonymousBytes ?? 0) / 1024d / 1024d, (memory?.FileBytes ?? 0) / 1024d / 1024d,

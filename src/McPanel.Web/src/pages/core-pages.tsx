@@ -47,6 +47,12 @@ const duration = (seconds: number) => seconds < 60 ? `${seconds}s` : seconds < 3
 const gib = (mb: number) => `${(mb / 1024).toFixed(1)} GiB`
 const kindDescription = (server: Pick<ServerSummaryDto, "kind" | "version">) => isProxyKind(server.kind) ? `${serverKindLabel(server.kind)} · ${server.version}` : `${serverKindLabel(server.kind)} · Minecraft ${server.version}`
 
+function serverRam(server: ServerSummaryDto) {
+  const usedMiB = server.memoryUsedMb.toFixed(0)
+  if (server.kind === "Gate") return `${usedMiB} / ${server.memoryMb} MiB`
+  return server.memoryUsedMb < 1024 ? `${usedMiB} MiB` : gib(server.memoryUsedMb)
+}
+
 function needsAttention(server: ServerSummaryDto) {
   return server.state === "Crashed" || server.state === "Error" || server.restartRequired
 }
@@ -78,7 +84,7 @@ function ServerRow({ server }: { server: ServerSummaryDto }) {
         <span className="roster-label">{server.kind === "Gate" ? "Connections" : "Players"}</span>
         {server.kind === "Gate" ? <>{server.playerCount}<span className="roster-wide-label"> connections</span></> : `${server.playerCount} / ${server.maxPlayers}`}
       </td>
-      <td className="roster-memory"><span className="roster-label">Memory</span>{server.memoryUsedMb.toFixed(0)} / {server.memoryMb} MiB</td>
+      <td className="roster-memory"><span className="roster-label">Server RAM</span>{serverRam(server)}</td>
       <td className="roster-uptime"><span className="roster-label">Uptime</span>{server.state === "Running" ? duration(server.uptimeSeconds) : "—"}</td>
       <td className="roster-action">
         <LinkButton href={`${href}/console`} size="sm" variant="secondary" icon={Terminal2Icon} aria-label={`Open console for ${server.name}`}>Console</LinkButton>
@@ -113,7 +119,7 @@ export function DashboardPage() {
             <table aria-labelledby="servers-heading" className="server-roster">
               <thead><tr>
                 <th scope="col">Server</th><th scope="col">Status</th><th scope="col">Join address</th>
-                <th scope="col">Online</th><th scope="col">Memory</th><th scope="col">Uptime</th>
+                <th scope="col">Online</th><th scope="col">Server RAM</th><th scope="col">Uptime</th>
                 <th scope="col"><span className="sr-only">Actions</span></th>
               </tr></thead>
               <tbody>{visibleServers.map((server) => <ServerRow key={server.id} server={server} />)}</tbody>
@@ -214,7 +220,7 @@ function ChoiceField({ label, children }: { label: string; children: (labelId: s
 const creationSteps = {
   type: { title: "Server type", description: "Choose what kind of server to create." },
   version: { title: "Version", description: "Select the Minecraft version and loader builds." },
-  runtime: { title: "Java and memory", description: "Assign a compatible Java runtime and RAM." },
+  runtime: { title: "Java and memory", description: "Choose a compatible Java runtime and heap size." },
   confirm: { title: "Name and confirm", description: "Name the server, choose its port, and accept the EULA." },
   gate: { title: "Name and install", description: "Pick a verified Gate release and its listener." },
 }
@@ -227,7 +233,7 @@ const creationPaths: Record<CreationPath, CreationStep[]> = {
 }
 const velocityStepDescriptions: Partial<Record<CreationStep, string>> = {
   version: "Select the Velocity version and build.",
-  runtime: "Assign a compatible Java runtime and RAM to the proxy.",
+  runtime: "Choose a compatible Java runtime and heap size for the proxy.",
   confirm: "Name the proxy and choose its listener port.",
 }
 
@@ -471,7 +477,7 @@ export function CreateServerPage() {
               : <ErrorBanner title={`Java ${requiredJava}+ is required`} description="Install a compatible Java runtime on the host, then rescan from the Java page." />}
             {selectedRuntime && <Banner icon={<CircleCheckFilledIcon />} title="Compatible runtime found" description={<span className="font-mono text-sm [overflow-wrap:anywhere]">{selectedRuntime.path} · Java {selectedRuntime.major}</span>} />}
             {memoryCapacityAvailable ? <MemoryField valueMb={effectiveMemoryMb} limitMb={supportedMemoryLimitMb} onChange={(value) => setMemoryMb(clampMemoryMb(value, supportedMemoryLimitMb, MEMORY_MIN_MB))} description={<>
-              {`Sets both Xms and Xmx to this exact value. Java can use additional memory outside the heap. Maximum selectable RAM: ${gib(supportedMemoryLimitMb)}.`}
+              {`Java can use additional memory outside the heap. Maximum selectable heap size: ${gib(supportedMemoryLimitMb)}.`}
               {velocity && <span className="mt-2 block">
                 {gib(VELOCITY_MEMORY_MB)} is the starting heap for a small proxy. Increase it for more players or heavier plugins.{" "}
                 <a className="inline-flex items-center gap-1 font-medium text-kumo-link hover:underline" href={VELOCITY_HEAP_GUIDE_URL} target="_blank" rel="noreferrer">Velocity heap guidance<ExternalLinkIcon aria-hidden="true" /><span className="sr-only"> (opens in a new tab)</span></a>
@@ -502,12 +508,12 @@ function MemoryField({ valueMb, limitMb, onChange, description, disabled }: { va
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-baseline justify-between gap-3">
-        <Label>{`RAM: ${gib(valueMb)}`}</Label>
+        <Label>{`Java heap size: ${gib(valueMb)}`}</Label>
         <span className="text-sm text-kumo-subtle tabular-nums">{gib(MEMORY_MIN_MB)} – {gib(limitMb)}</span>
       </div>
       {limitMb > MEMORY_MIN_MB
-        ? <Slider aria-label="RAM" min={MEMORY_MIN_MB} max={limitMb} step={MEMORY_STEP_MB} value={valueMb} disabled={disabled} onValueChange={onChange} />
-        : <Input aria-label="RAM" value={gib(valueMb)} disabled readOnly />}
+        ? <Slider aria-label="Java heap size" aria-valuetext={gib(valueMb)} min={MEMORY_MIN_MB} max={limitMb} step={MEMORY_STEP_MB} value={valueMb} disabled={disabled} onValueChange={onChange} />
+        : <Input aria-label="Java heap size" value={gib(valueMb)} disabled readOnly />}
       <p className="text-sm text-pretty text-kumo-subtle">{description}</p>
     </div>
   )
@@ -639,7 +645,7 @@ export function ServerOverviewPage() {
       <StatTile label="Uptime" value={running ? duration(server.uptimeSeconds) : "—"} icon={HistoryIcon} />
       <StatTile label={server.kind === "Gate" ? "Connections" : "Players"} value={server.kind === "Gate" ? String(server.playerCount) : `${server.playerCount} / ${server.maxPlayers}`} icon={UsersIcon} />
       <StatTile label="CPU" value={`${server.cpuPercent.toFixed(0)}%`} icon={CpuIcon} progress={server.cpuPercent} />
-      <StatTile label="Memory" value={`${server.memoryUsedMb.toFixed(0)} / ${server.memoryMb} MiB`} icon={MemoryIcon} progress={server.memoryUsedMb / Math.max(server.memoryMb, 1) * 100} />
+      <StatTile label="Server RAM" value={serverRam(server)} icon={MemoryIcon} progress={server.kind === "Gate" ? server.memoryUsedMb / Math.max(server.memoryMb, 1) * 100 : undefined} />
     </section>
     <div className="grid gap-x-4 gap-y-6 lg:grid-cols-2">
       <Section
@@ -979,10 +985,10 @@ function RuntimeSettingsEditor({ serverId, serverState, serverKind, initial, jav
     if (checked && serverKind !== "Paper") setConfirmAikar(true)
     else update("useAikarFlags", checked)
   }
-  return <Page title="Runtime" description={velocity ? "Velocity version, Java, heap, startup behavior and JVM arguments." : "Server core, Java, RAM, startup behavior, and JVM arguments."} actions={<HintButton variant="primary" loading={save.isPending} disabled={!canSave || !memoryValid} hint={canSave ? undefined : `Runtime settings cannot be saved while the ${velocity ? "proxy" : "server"} is ${serverState.toLowerCase()}.`} onClick={() => save.mutate()}>Save runtime settings</HintButton>}>
-    <Section title="Java and memory" description="Choose one RAM value; MC Panel applies it equally to Xms and Xmx.">
+  return <Page title="Runtime" description={velocity ? "Velocity version, Java, heap, startup behavior and JVM arguments." : "Server core, Java, heap size, startup behavior, and JVM arguments."} actions={<HintButton variant="primary" loading={save.isPending} disabled={!canSave || !memoryValid} hint={canSave ? undefined : `Runtime settings cannot be saved while the ${velocity ? "proxy" : "server"} is ${serverState.toLowerCase()}.`} onClick={() => save.mutate()}>Save runtime settings</HintButton>}>
+    <Section title="Java and memory">
       <Select label="Java runtime" className="w-full" items={java.map((runtime) => ({ value: runtime.id, label: `Java ${runtime.major} · ${runtime.vendor}` }))} value={form.javaRuntimeId} onValueChange={(value) => value && update("javaRuntimeId", value as string)} />
-      <MemoryField valueMb={form.maximumMemoryMb} limitMb={memoryLimitMb} onChange={changeMemory} description="Both Xms and Xmx use this exact value. Java can use additional memory outside the heap." />
+      <MemoryField valueMb={form.maximumMemoryMb} limitMb={memoryLimitMb} onChange={changeMemory} description="Java can use additional memory outside the heap." />
     </Section>
     <Section title="Startup and JVM" description={velocity ? "How the proxy process starts and recovers." : "How the server process starts and recovers."}>
       <div className="flex flex-col gap-5">
