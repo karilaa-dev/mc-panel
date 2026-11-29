@@ -71,6 +71,32 @@ public sealed class OperationQueueTests : IDisposable
     }
 
     [Fact]
+    public async Task Delayed_handoff_preserves_canceled_jobs_and_leaves_stopping_jobs_for_recovery()
+    {
+        var factory = new TestStateDbContextFactory(new DbContextOptionsBuilder<StateDbContext>()
+            .UseSqlite($"Data Source={_database};Cache=Shared").Options);
+        await using (var db = await factory.CreateDbContextAsync()) await db.Database.EnsureCreatedAsync();
+        var services = new ServiceCollection(); services.AddLogging(); services.AddSignalR();
+        await using var provider = services.BuildServiceProvider();
+        var lifetime = new TestApplicationLifetime();
+        using var queue = new OperationQueue(provider, factory, provider.GetRequiredService<IHubContext<PanelHub>>(),
+            new SessionAudience(), lifetime, NullLogger<OperationQueue>.Instance);
+
+        var (canceled, _) = await queue.CreateQueuedAsync("InstallMod", Guid.NewGuid(), null, default);
+        await queue.CancelAsync(canceled.Id, default);
+        var handed = await queue.HandoffCommittedAsync(canceled, (_, _, _) => throw new InvalidOperationException(),
+            default, finished: new TaskCompletionSource());
+        Assert.Equal(JobState.Canceled, handed.State);
+
+        var (waiting, _) = await queue.CreateQueuedAsync("InstallMod", Guid.NewGuid(), null, default);
+        using var staged = new MemoryStream();
+        lifetime.StopApplication();
+        await queue.HandoffCommittedAsync(waiting, (_, _, _) => throw new InvalidOperationException(), default, staged);
+        Assert.False(staged.CanRead);
+        Assert.Equal(JobState.Queued, (await queue.GetAsync(waiting.Id, default))!.State);
+    }
+
+    [Fact]
     public async Task Failed_worker_claim_releases_queue_owned_input()
     {
         var factory = new TestStateDbContextFactory(new DbContextOptionsBuilder<StateDbContext>()

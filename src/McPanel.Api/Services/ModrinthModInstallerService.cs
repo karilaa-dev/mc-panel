@@ -125,14 +125,12 @@ public sealed class ModrinthModInstallerService(
         if (updates.Any(x => x is null || string.IsNullOrWhiteSpace(x.FileName) || string.IsNullOrWhiteSpace(x.VersionId) ||
                              string.IsNullOrWhiteSpace(x.InstalledVersionId)))
             throw PanelProblems.Validation("Each update needs its installed file, installed version and update version.");
-        // Accepted: a disconnecting browser no longer decides how much of the snapshot is queued.
-        var admission = Task.Run(async () =>
-        {
-            // A missing server or the other extension kind rejects the whole snapshot rather than each file.
-            var compatibilityKey = await UpdateCompatibilityKeyAsync(serverId, plugin, CancellationToken.None);
-            return await AdmitUpdatesAsync(serverId, plugin, updates, compatibilityKey, operations.Stopping);
-        }, CancellationToken.None);
-        return await admission.WaitAsync(requestAborted);
+        // Finish admitting the accepted snapshot even if the client leaves. The request handler
+        // still observes admission errors; only writing its response depends on the connection.
+        var compatibilityKey = await UpdateCompatibilityKeyAsync(serverId, plugin, CancellationToken.None);
+        var result = await AdmitUpdatesAsync(serverId, plugin, updates, compatibilityKey, operations.Stopping);
+        requestAborted.ThrowIfCancellationRequested();
+        return result;
     }
 
     private sealed record BatchJob(JobEntity Job, Func<IServiceProvider, Guid, CancellationToken, Task> Action);

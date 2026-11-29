@@ -51,7 +51,7 @@ export async function trackUpdateJobs(
   const outcomes = new Map<string, UpdateOutcome>()
   const settle = (target: UpdateTarget, job: JobDto) => outcomes.set(target.fileName, job.state === "Completed"
     ? { target, status: "completed" }
-    : { target, status: "failed", message: job.error ?? `The update ${job.state.toLowerCase()}.` })
+    : { target, status: "failed", message: job.error ?? (job.state === "Failed" ? "The update failed." : `The update was ${job.state.toLowerCase()}.`) })
   let pending = queued.filter(({ target, job }) => {
     if (!isTerminalJob(job.state)) return true
     settle(target, job)

@@ -42,16 +42,21 @@ public sealed class OperationQueue(
             // The database row is authoritative. Cancellation of the HTTP request after commit
             // must not make a successfully-created server look like it never existed.
             if (unclaimedResource is not null)
-            {
                 _stagedInputs[job.Id] = unclaimedResource;
-                // Cancellation can commit after the row is created and before ownership is registered here.
-                if (await GetAsync(job.Id, lifetime.ApplicationStopping) is { State: JobState.Canceled } canceled)
-                {
-                    ReleaseStagedInput(job.Id);
-                    return canceled;
-                }
+            // A job may be canceled between admission and handoff, including while waiting for
+            // an earlier batch entry. The worker's claim checks again for cancellation after this read.
+            if (await GetAsync(job.Id, lifetime.ApplicationStopping) is { State: JobState.Canceled } canceled)
+            {
+                ReleaseStagedInput(job.Id);
+                return canceled;
             }
             await _channel.Writer.WriteAsync(new QueuedOperation(job.Id, action, finished), lifetime.ApplicationStopping);
+        }
+        catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+        {
+            ReleaseStagedInput(job.Id);
+            // Startup reconciles the committed, unclaimed job as interrupted.
+            return Map(job);
         }
         catch (Exception exception)
         {
@@ -60,7 +65,9 @@ public sealed class OperationQueue(
             job.State = JobState.Failed;
             job.Progress = 100;
             job.Message = "Queue handoff failed";
-            job.Error = "The server was created, but its installation could not be queued. Retry from this committed server record.";
+            job.Error = job.Type is "Install" or "InstallModpack" or "GateInstall"
+                ? "The server was created, but its installation could not be queued. Retry from this committed server record."
+                : "The operation could not be queued. Check Activity before retrying.";
             job.UpdatedAt = DateTimeOffset.UtcNow;
             try
             {

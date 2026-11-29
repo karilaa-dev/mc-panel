@@ -62,8 +62,12 @@ describe("trackUpdateJobs", () => {
   })
 
   it("settles jobs that were already finished when admitted without reading them", async () => {
-    const outcomes = await trackUpdateJobs([{ target: target("a.jar"), job: job("a", "Completed") }], { sleep })
+    const outcomes = await trackUpdateJobs([
+      { target: target("a.jar"), job: job("a", "Completed") },
+      { target: target("b.jar"), job: job("b", "Canceled") },
+    ], { sleep })
     expect(outcomes.get("a.jar")?.status).toBe("completed")
+    expect(outcomes.get("b.jar")).toMatchObject({ status: "failed", message: "The update was canceled." })
     expect(mockedJob).not.toHaveBeenCalled()
   })
 })

@@ -267,9 +267,9 @@ public sealed class ExtensionIndexServiceTests : IDisposable
             await aborted.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => installer.QueueUpdatesAsync(fixture.ServerId, false,
                 new([new("sodium-0.5.jar", "sodium-new", "sodium-old")]), aborted.Token));
-            var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
-            while (await JobCountAsync(fixture) < 2 && DateTimeOffset.UtcNow < deadline) await Task.Delay(25);
             Assert.Equal(2, await JobCountAsync(fixture));
+            Assert.Equal("NOT_FOUND", (await Assert.ThrowsAsync<PanelException>(() => installer.QueueUpdatesAsync(
+                Guid.NewGuid(), false, new([new("sodium-0.5.jar", "sodium-new", "sodium-old")]), aborted.Token))).Code);
 
             // Host shutdown stops admission; every file reports that it was not queued.
             lifetime.StopApplication();
@@ -296,6 +296,9 @@ public sealed class ExtensionIndexServiceTests : IDisposable
             var libA = rows.Single(x => x.FileName == "lib-a.jar");
             libA.LatestVersionId = "lib-a-2";
             libA.CheckedFor = rows.Single(x => x.FileName == "sodium-0.5.jar").CheckedFor;
+            var libB = rows.Single(x => x.FileName == "lib-b.jar");
+            libB.LatestVersionId = "lib-b-2";
+            libB.CheckedFor = libA.CheckedFor;
             await db.SaveChangesAsync();
         }
         var serverLock = new AsyncKeyedLock();
@@ -309,6 +312,7 @@ public sealed class ExtensionIndexServiceTests : IDisposable
             {
                 results = (await installer.QueueUpdatesAsync(fixture.ServerId, false, new([
                     new("lib-a.jar", "lib-a-2", "lib-a-1"),
+                    new("lib-b.jar", "lib-b-2", "lib-b-1"),
                     new("sodium-0.5.jar", "sodium-new", "sodium-old"),
                 ]), CancellationToken.None)).Results;
                 Assert.All(results, x => Assert.NotNull(x.Job));
@@ -316,11 +320,13 @@ public sealed class ExtensionIndexServiceTests : IDisposable
                 await WaitForStateAsync(queue, results[0].Job!.Id, JobState.Running);
                 await Task.Delay(200);
                 Assert.Equal(JobState.Queued, (await queue.GetAsync(results[1].Job!.Id, CancellationToken.None))!.State);
+                await queue.CancelAsync(results[1].Job!.Id, CancellationToken.None);
             }
             foreach (var result in results)
             {
                 var job = await WaitForJobAsync(queue, result.Job!.Id);
-                Assert.True(job.State == JobState.Completed, $"{result.FileName}: {job.Error}");
+                var expected = result.FileName == "lib-b.jar" ? JobState.Canceled : JobState.Completed;
+                Assert.True(job.State == expected, $"{result.FileName}: {job.State} {job.Error}");
             }
             Assert.Equal(["lib-a-2.jar", "lib-b.jar", "sodium-0.6.jar"],
                 Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)!).Order(StringComparer.Ordinal));
@@ -1107,7 +1113,7 @@ public sealed class ExtensionIndexServiceTests : IDisposable
         while (DateTimeOffset.UtcNow < deadline)
         {
             var job = await queue.GetAsync(jobId, CancellationToken.None);
-            if (job?.State is JobState.Completed or JobState.Failed) return job;
+            if (job is not null && OperationQueue.IsTerminal(job.State)) return job;
             await Task.Delay(25);
         }
         throw new TimeoutException("The Modrinth job did not finish.");
