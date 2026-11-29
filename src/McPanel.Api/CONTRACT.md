@@ -36,8 +36,9 @@ All paths below use the `/api/v1` prefix.
 | `/servers/{id}/files` | Confined file listing, editing, upload, and download |
 | `/servers/{id}/backups` | Backup creation, download, restore, and deletion |
 | `/servers/{id}/schedules` | Timed server actions |
-| `/servers/{id}/mods` | Mod inventory and Modrinth installation |
-| `/servers/{id}/plugins` | Paper and Velocity plugin inventory, Modrinth installation, JAR upload (`POST /upload`) and copy from Files (`POST /files`) |
+| `/servers/{id}/mods` | Mod inventory, Modrinth installation, and applying an indexed update (`POST /updates`) |
+| `/servers/{id}/plugins` | Paper and Velocity plugin inventory, Modrinth installation, applying an indexed update (`POST /updates`), JAR upload (`POST /upload`) and copy from Files (`POST /files`) |
+| `/servers/{id}/extension-updates` | Update counts for the server's mods or plugins, marking them seen (`POST /seen`), and an immediate check (`POST /check`) |
 | `/servers/{id}/gate` | Gate configuration, updates, backends, and secrets |
 | `/servers/{id}/velocity` | Velocity backends, connection order, forced hosts, forwarding, and secret |
 | `/modrinth` | Project search, versions, and modpack imports |
@@ -68,6 +69,39 @@ An identical JAR returns `alreadyInstalled`, even under another filename. A diff
 JAR with the same filename (`PLUGIN_FILE_EXISTS`) or plugin ID (`PLUGIN_ALREADY_INSTALLED`) returns 409.
 The Velocity secret is never a source or target (`PLUGIN_TARGET_PROTECTED`), and a
 proxy whose velocity.toml needs repair returns `VELOCITY_CONFIG_REPAIR_REQUIRED`.
+
+The panel indexes every top-level JAR in `mods/` or `plugins/` by size, modification
+time and SHA-512, including files that were there before the panel or that arrive
+through Files. Only new or changed content is hashed, and only content without a
+cached identity is sent to Modrinth (`POST /v2/version_files`). A background check,
+which needs no open browser, asks `POST /v2/version_files/update` at most once a day
+for each identified file, filtered by the server's loader, its Minecraft version (not
+for Velocity) and release channel (a release only follows releases; a beta also takes
+releases). Checks only record what is available; nothing is installed. Each result
+remembers the loader and Minecraft version it was checked for. After the server's
+software changes, an older result is neither listed nor counted, cannot be applied, and
+the next check runs at once with the new criteria. Each inventory entry carries
+`modrinth` with its identity and any `update`; `unseen` in the extension-updates summary
+counts updates not shown yet. Opening the list calls `POST /extension-updates/seen` with
+`{ "updates": [{ "fileName", "versionId" }] }` for the updates it displayed. Only those
+pairs are marked, so an update found after the list loaded stays unread.
+
+Installing a Modrinth version of a project that is already installed, from the catalog
+or with `POST /servers/{id}/{mods|plugins}/updates` and `{ "fileName", "versionId" }`,
+replaces the installed file in place, so a project is never installed twice. Dependencies
+may be shared by other files, so they are never replaced. A catalog install whose selected
+dependency, direct or transitive, is installed at another version returns
+`PROJECT_ALREADY_INSTALLED` (409). An update request names the version shown; when a
+newer check changed it, or it was checked for other software, the request returns
+`UPDATE_CHANGED` (409). An applied update keeps installed dependencies that it does not pin
+to a version. It installs missing required dependencies, and returns
+`PROJECT_ALREADY_INSTALLED` when it or one of its new dependencies pins another version of
+an installed project. The update job remembers the file name, SHA-512 and version the
+update was found for. Under the server lock it hashes the file's bytes and fails with
+`UPDATE_CHANGED` when the file was removed or changed, or when another copy of the project
+appeared. Before activation every version is checked again against the server's current
+loader and Minecraft version. Replaced files are copied aside before activation, and any
+failure before the commit restores them and removes the new files.
 
 Writes that can race with another browser or filesystem change use an expected
 revision. A stale revision returns a conflict instead of overwriting newer

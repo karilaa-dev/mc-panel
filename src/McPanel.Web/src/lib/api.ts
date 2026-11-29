@@ -13,6 +13,8 @@ import type {
   IconLibraryItemDto,
   JavaRuntimeDto,
   JobDto,
+  ExtensionUpdateSeenDto,
+  ExtensionUpdatesDto,
   ModFileDto,
   PluginInstallResultDto,
   ModpackChangesDto,
@@ -377,6 +379,21 @@ export const api = {
     request<JobDto>(`${serverPath(id)}/plugins/modrinth`, {
       method: "POST",
       body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds }),
+    }),
+  extensionUpdates: (id: string) =>
+    request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates`),
+  /** Records the updates that were shown, by file and offered version; anything found since stays unread. */
+  markExtensionUpdatesSeen: (id: string, updates: ExtensionUpdateSeenDto[]) =>
+    request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates/seen`, {
+      method: "POST",
+      body: JSON.stringify({ updates }),
+    }),
+  checkExtensionUpdates: (id: string) =>
+    request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates/check`, { method: "POST" }),
+  applyExtensionUpdate: (id: string, kind: "mod" | "plugin", fileName: string, versionId: string) =>
+    request<JobDto>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/updates`, {
+      method: "POST",
+      body: JSON.stringify({ fileName, versionId }),
     }),
   modpackChanges: (id: string) =>
     request<ModpackChangesDto>(`${serverPath(id)}/modpack/changes`),

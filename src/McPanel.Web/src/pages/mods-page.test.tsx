@@ -19,6 +19,10 @@ vi.mock("@/lib/api", () => ({ api: {
   uploadPlugin: vi.fn(),
   modpackChanges: vi.fn(),
   job: vi.fn(),
+  extensionUpdates: vi.fn(),
+  markExtensionUpdatesSeen: vi.fn(),
+  checkExtensionUpdates: vi.fn(),
+  applyExtensionUpdate: vi.fn(),
 } }))
 
 const mockedApi = vi.mocked(api)
@@ -112,6 +116,8 @@ describe("ModsPage", () => {
     mockedApi.installModrinthPlugin.mockResolvedValue({
       id: "plugin-job", type: "InstallPlugin", state: "Completed", progress: 100, serverId: "server-1",
     })
+    mockedApi.extensionUpdates.mockResolvedValue({ folder: "mods", available: 0, unseen: 0, pending: 0, checkedAt: null })
+    mockedApi.markExtensionUpdatesSeen.mockResolvedValue({ folder: "mods", available: 1, unseen: 0, pending: 0, checkedAt: "2026-11-29T08:00:00Z" })
     mockedApi.modpackChanges.mockResolvedValue({
       modpack: { name: "Pack", version: "1.0", source: "Modrinth" },
       scannedAt: new Date().toISOString(), added: 1, modified: 1, removed: 0,
@@ -305,6 +311,63 @@ describe("ModsPage", () => {
     await waitFor(() => expect(mockedApi.installModrinthPlugin).toHaveBeenCalledWith(
       "server-1", "plugin-1", "version-1", ["dependency-1"],
     ))
+  })
+
+  it("shows an available Modrinth update beside the installed version and applies it in place", async () => {
+    const user = userEvent.setup()
+    const updatable: ModFileDto = {
+      ...files[0],
+      modrinth: {
+        status: "Identified", projectId: "example-project", versionId: "v1", versionNumber: "1.2.3", checkedAt: "2026-11-29T08:00:00Z",
+        update: { versionId: "v2", versionNumber: "1.3.0", versionName: "Example 1.3", publishedAt: "2026-11-28T00:00:00Z", seen: false },
+      },
+    }
+    mockedApi.mods.mockResolvedValue([updatable, files[1]])
+    mockedApi.extensionUpdates.mockResolvedValue({ folder: "mods", available: 1, unseen: 1, pending: 0, checkedAt: "2026-11-29T08:00:00Z" })
+    mockedApi.applyExtensionUpdate.mockResolvedValue({ id: "update-job", type: "InstallMod", state: "Running", progress: 10, serverId: "server-1" })
+    mockedApi.job.mockResolvedValue({ id: "update-job", type: "InstallMod", state: "Completed", progress: 100, serverId: "server-1", message: "Mod updated to 1.3.0" })
+    renderPage()
+
+    const row = (await screen.findByText("Example Mod (+1)")).closest("tr")!
+    expect(row).toHaveTextContent("1.2.3")
+    expect(row).toHaveTextContent("New · 1.3.0 available")
+    // Viewing the list reads the updates it shows, by file and version, which clears the sidebar indicator.
+    // An update found after this list loaded is not among them and stays unread.
+    await waitFor(() => expect(mockedApi.markExtensionUpdatesSeen).toHaveBeenCalledWith("server-1", [{ fileName: "example.jar", versionId: "v2" }]))
+    expect(screen.getByRole("heading", { name: "Installed mods" }).closest("section")).toHaveTextContent("Modrinth updates checked")
+
+    await user.click(screen.getByRole("button", { name: "Update Example Mod (+1) to 1.3.0" }))
+    // The action does not also select the row.
+    expect(screen.queryByRole("complementary", { name: "Selected mod details" })).not.toBeInTheDocument()
+    await waitFor(() => expect(mockedApi.applyExtensionUpdate).toHaveBeenCalledWith("server-1", "mod", "example.jar", "v2"))
+    await waitFor(() => expect(mockedApi.job).toHaveBeenCalledWith("update-job"), { timeout: 3_000 })
+    await waitFor(() => expect(mockedApi.mods.mock.calls.length).toBeGreaterThan(1))
+  })
+
+  it("checks Modrinth for updates on request", async () => {
+    const user = userEvent.setup()
+    mockedApi.checkExtensionUpdates.mockResolvedValue({ folder: "mods", available: 0, unseen: 0, pending: 0, checkedAt: "2026-11-29T09:00:00Z" })
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Check for updates" }))
+    await waitFor(() => expect(mockedApi.checkExtensionUpdates).toHaveBeenCalledWith("server-1"))
+    await waitFor(() => expect(mockedApi.mods).toHaveBeenCalledTimes(2))
+  })
+
+  it("explains that a catalog install replaces the installed version of the project", async () => {
+    const user = userEvent.setup()
+    mockedApi.mods.mockResolvedValue([{
+      ...files[0],
+      modrinth: { status: "Identified", projectId: "project-1", versionId: "version-0", versionNumber: "1.0", checkedAt: null, update: null },
+    }])
+    renderPage()
+
+    await user.click(await screen.findByRole("tab", { name: "Browse Modrinth" }))
+    await user.click(await screen.findByRole("button", { name: "Choose Example Project" }))
+
+    const dialog = await screen.findByRole("dialog")
+    await waitFor(() => expect(dialog).toHaveTextContent("Installed: 1.0 (example.jar). Installing this version replaces it in place."))
+    expect(screen.getByRole("button", { name: "Replace mod" })).toBeVisible()
   })
 
   it("shows pack drift in its own Changes tab", async () => {

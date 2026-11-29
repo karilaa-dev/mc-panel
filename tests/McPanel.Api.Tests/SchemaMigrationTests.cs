@@ -103,6 +103,28 @@ public sealed class SchemaMigrationTests : IDisposable
     }
 
     [Fact]
+    public async Task Extension_index_migration_adds_an_empty_index_and_keeps_a_version_three_backup()
+    {
+        var serverId = Guid.NewGuid();
+        await using (var connection = new SqliteConnection($"Data Source={FileName};Pooling=False"))
+        {
+            await connection.OpenAsync();
+            for (var version = 1; version <= 3; version++) await ExecuteAsync(connection, SchemaMigration.Script(version));
+            await ExecuteAsync(connection, "CREATE TABLE __McPanelSchema (Version INTEGER NOT NULL PRIMARY KEY, AppliedAt TEXT NOT NULL); INSERT INTO __McPanelSchema VALUES (1,'x'),(2,'x'),(3,'x');");
+        }
+        Assert.Equal(3, await SchemaMigration.CheckAsync(FileName));
+        await SchemaMigration.MigrateAsync(FileName);
+        Assert.Equal(4, await SchemaMigration.CheckAsync(FileName));
+        await using var db = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={FileName};Pooling=False").Options);
+        Assert.Empty(await db.ExtensionFiles.ToListAsync());
+        db.ExtensionFiles.Add(new ExtensionFileEntity { ServerId = serverId, Folder = "mods", FileName = "a.jar", Sha512 = "abc" });
+        await db.SaveChangesAsync();
+        Assert.Equal("abc", (await db.ExtensionFiles.SingleAsync()).Sha512);
+        var backup = Assert.Single(Directory.GetFiles(Path.Combine(_root, "schema-backups"), "*.db"));
+        Assert.Equal(3, await SchemaMigration.CheckAsync(backup));
+    }
+
+    [Fact]
     public async Task Fresh_schema_and_ef_created_current_schema_are_both_supported()
     {
         await SchemaMigration.MigrateAsync(FileName);

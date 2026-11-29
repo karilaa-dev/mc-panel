@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-using System.Security.Cryptography;
 using System.Text.Json;
 using McPanel.Api.Configuration;
 using McPanel.Api.Contracts;
@@ -22,8 +20,12 @@ public sealed record InstalledModrinthArtifact(
 public sealed class ModrinthService(
     ValidatedDownloadClient http,
     PanelPaths paths,
-    IDbContextFactory<StateDbContext> stateFactory)
+    IDbContextFactory<StateDbContext> stateFactory,
+    ExtensionIndexService? index = null)
 {
+    private readonly ExtensionIndexService _index = index ?? new ExtensionIndexService(http, paths, stateFactory);
+    internal ExtensionIndexService Index => _index;
+
     private static readonly HashSet<string> SupportedModLoaders = new(StringComparer.OrdinalIgnoreCase)
     {
         "fabric", "forge", "neoforge"
@@ -150,11 +152,9 @@ public sealed class ModrinthService(
         Guid serverId, string projectId, string versionId, CancellationToken cancellationToken)
     {
         var server = await ServerAsync(serverId, cancellationToken);
-        var loader = Loader(server.Kind) ?? throw PanelProblems.Validation("This server does not support Modrinth mods.");
+        if (Loader(server.Kind) is null) throw PanelProblems.Validation("This server does not support Modrinth mods.");
         var version = await VersionAsync(versionId, cancellationToken);
-        if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) ||
-            !version.GameVersions.Contains(server.Version, StringComparer.Ordinal) ||
-            !version.Loaders.Contains(loader, StringComparer.OrdinalIgnoreCase))
+        if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) || !Compatible(server, version, plugin: false))
             throw PanelProblems.Validation("The selected Modrinth version is not compatible with this server.");
         var file = version.Files.FirstOrDefault(x => x.Primary && x.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
                    ?? version.Files.FirstOrDefault(x => x.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
@@ -170,20 +170,63 @@ public sealed class ModrinthService(
             throw PanelProblems.Validation("This server does not support Modrinth plugins.");
         var version = await VersionAsync(versionId, cancellationToken);
         var velocity = server.Kind == ServerKind.Velocity;
-        if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) ||
-            !velocity && !version.GameVersions.Contains(server.Version, StringComparer.Ordinal) ||
-            !version.Loaders.Any(PluginLoaders(server.Kind).Contains))
+        if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) || !Compatible(server, version, plugin: true))
             throw PanelProblems.Validation($"The selected Modrinth version is not compatible with this {(velocity ? "Velocity proxy" : "Paper server")}.");
         var file = InstallableJar(version);
         return (server, version, file);
     }
 
+    /// <summary>The Modrinth projects a version requires, including those it names only by version.</summary>
+    public async Task<IReadOnlyList<string>> RequiredDependencyProjectIdsAsync(
+        ModrinthVersion version, CancellationToken cancellationToken)
+    {
+        var enriched = (await EnrichRequiredDependenciesAsync([version], cancellationToken)).Single();
+        return enriched.Dependencies
+            .Where(x => x.Type.Equals("required", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(x.ProjectId) &&
+                        !x.ProjectId.Equals(version.ProjectId, StringComparison.Ordinal))
+            .Select(x => x.ProjectId!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Whether a version runs on the server's current software: its loader and, except on Velocity,
+    /// its Minecraft version. Checked when resolving and again under the server lock before activation.
+    /// </summary>
+    internal static bool Compatible(ServerEntity server, ModrinthVersion version, bool plugin)
+    {
+        if (plugin)
+            return PluginLoader(server.Kind) is not null &&
+                   (server.Kind == ServerKind.Velocity || version.GameVersions.Contains(server.Version, StringComparer.Ordinal)) &&
+                   version.Loaders.Any(PluginLoaders(server.Kind).Contains);
+        return Loader(server.Kind) is { } loader &&
+               version.GameVersions.Contains(server.Version, StringComparer.Ordinal) &&
+               version.Loaders.Contains(loader, StringComparer.OrdinalIgnoreCase);
+    }
+
+    internal static PanelException AlreadyInstalledConflict(
+        string artifact, string requestedName, IReadOnlyList<InstalledModrinthArtifact> installed)
+    {
+        var versions = string.Join(", ", installed.Select(x => $"{x.VersionNumber} ({x.FileName})"));
+        return PanelProblems.Conflict(
+            "PROJECT_ALREADY_INSTALLED",
+            $"{requestedName} is already installed as {versions}. Remove the existing {artifact} before installing a different version.");
+    }
+
+    /// <summary>
+    /// Resolves the selected required dependencies and theirs. With <paramref name="keepInstalled"/>
+    /// an installed project satisfies a dependency that names no version and is not walked further;
+    /// one that names a different version than the installed one is rejected, never replaced.
+    /// </summary>
     public async Task<IReadOnlyList<(ModrinthVersion Version, ModrinthFile File)>> ResolveDependenciesAsync(
         Guid serverId,
         ModrinthVersion parent,
         IReadOnlyCollection<string>? selectedProjectIds,
         bool plugin,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<InstalledModrinthArtifact>? keepInstalled = null,
+        ICollection<(string ProjectId, string VersionId)>? retained = null)
     {
         var selected = (selectedProjectIds ?? [])
             .Where(x => !string.IsNullOrWhiteSpace(x))
@@ -233,6 +276,21 @@ public sealed class ModrinthService(
             }
             if (resolved.Count >= 100)
                 throw PanelProblems.Validation("The Modrinth dependency graph is too large.");
+            var installed = keepInstalled?
+                .Where(x => x.ProjectId.Equals(projectId, StringComparison.Ordinal))
+                .ToList();
+            if (installed is { Count: > 0 })
+            {
+                if (!string.IsNullOrWhiteSpace(dependency.VersionId) &&
+                    !installed.Any(x => x.VersionId.Equals(dependency.VersionId, StringComparison.Ordinal)))
+                    throw AlreadyInstalledConflict("dependency", dependency.ProjectTitle ?? projectId, installed);
+                visitedProjects.Add(projectId);
+                versionByProject[projectId] = string.IsNullOrWhiteSpace(dependency.VersionId)
+                    ? installed[0].VersionId
+                    : dependency.VersionId;
+                retained?.Add((projectId, versionByProject[projectId]));
+                continue;
+            }
 
             var versionId = dependency.VersionId;
             if (string.IsNullOrWhiteSpace(versionId))
@@ -263,54 +321,19 @@ public sealed class ModrinthService(
         return resolved;
     }
 
+    /// <summary>
+    /// Installed files Modrinth recognizes, from the durable index. Only new or changed JARs are
+    /// hashed, and only content without a cached identity is sent to Modrinth.
+    /// </summary>
     public async Task<IReadOnlyList<InstalledModrinthArtifact>> InstalledArtifactsAsync(
         Guid serverId, bool plugin, CancellationToken cancellationToken)
     {
-        var root = paths.Instance(serverId);
-        var directory = Path.Combine(root, plugin ? "plugins" : "mods");
-        var velocity = plugin && (await ServerAsync(serverId, cancellationToken)).Kind == ServerKind.Velocity
-            ? VelocityProxyService.SecretScope(root) : null;
-        var files = ExtensionDirectory.VisibleJars(directory, velocity)
-            .Select(path => new FileInfo(path))
-            .Where(IsRegularFile)
-            .ToList();
-        if (files.Count == 0) return [];
-
-        var hashes = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        await Parallel.ForEachAsync(
-            files,
-            new ParallelOptions
-            {
-                MaxDegreeOfParallelism = 4,
-                CancellationToken = cancellationToken
-            },
-            async (file, token) =>
-            {
-                var hash = await Sha512Async(file, token);
-                hashes.TryAdd(hash, file.Name);
-            });
-
-        var result = new List<InstalledModrinthArtifact>();
-        foreach (var chunk in hashes.Keys.Chunk(100))
-        {
-            using var json = await http.JsonPostAsync(
-                new Uri("https://api.modrinth.com/v2/version_files"),
-                new { hashes = chunk, algorithm = "sha512" },
-                cancellationToken,
-                DownloadPolicy.Modrinth);
-            if (json.RootElement.ValueKind != JsonValueKind.Object)
-                throw new PanelException(
-                    502, "UPSTREAM_UNAVAILABLE",
-                    "Modrinth returned unexpected installed-file metadata.");
-            foreach (var item in json.RootElement.EnumerateObject())
-            {
-                if (!hashes.TryGetValue(item.Name, out var fileName)) continue;
-                var version = ParseVersion(item.Value);
-                result.Add(new(
-                    version.ProjectId, version.Id, version.Number, fileName));
-            }
-        }
-        return result
+        var server = await ServerAsync(serverId, cancellationToken);
+        if (ExtensionIndexService.Folder(server.Kind) != (plugin ? "plugins" : "mods")) return [];
+        var rows = await _index.IdentifyAsync(serverId, cancellationToken);
+        return rows
+            .Where(x => x.ProjectId is not null && x.VersionId is not null)
+            .Select(x => new InstalledModrinthArtifact(x.ProjectId!, x.VersionId!, x.VersionNumber ?? x.VersionId!, x.FileName))
             .DistinctBy(x => new { x.ProjectId, x.VersionId, x.FileName })
             .ToList();
     }
@@ -344,7 +367,7 @@ public sealed class ModrinthService(
             ? null
             : FilterValue(requested, server.Version, "Minecraft version");
 
-    private static ModrinthVersion ParseVersion(JsonElement value)
+    internal static ModrinthVersion ParseVersion(JsonElement value)
     {
         var files = new List<ModrinthFile>();
         foreach (var file in value.GetProperty("files").EnumerateArray())
@@ -478,29 +501,6 @@ public sealed class ModrinthService(
                     : []
             }).ToList()
         }).ToList();
-    }
-
-    private static bool IsRegularFile(FileInfo file)
-    {
-        try
-        {
-            return (file.Attributes & FileAttributes.ReparsePoint) == 0 &&
-                   file.LinkTarget is null &&
-                   file.Length is >= 0 and <= 1_073_741_824;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    private async Task<string> Sha512Async(FileInfo file, CancellationToken cancellationToken)
-    {
-        await using var stream = new FileStream(
-            file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-            128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        return Convert.ToHexString(
-            await SHA512.HashDataAsync(stream, cancellationToken)).ToLowerInvariant();
     }
 
     private static Uri BatchUri(string resource, IReadOnlyCollection<string> ids) =>

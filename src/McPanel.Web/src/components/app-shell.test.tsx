@@ -17,6 +17,7 @@ vi.mock("@/lib/api", () => ({
     lifecycle: vi.fn(),
     job: vi.fn(),
     kill: vi.fn(),
+    extensionUpdates: vi.fn(),
   },
 }))
 
@@ -50,6 +51,7 @@ describe("AppShell", () => {
     mockedApi.logout.mockResolvedValue(undefined)
     mockedApi.lifecycle.mockResolvedValue({ id: "job-12345678", type: "Start", state: "Queued", progress: 0 })
     mockedApi.job.mockImplementation(async (id) => ({ id, type: "Start", state: "Queued", progress: 0 }))
+    mockedApi.extensionUpdates.mockResolvedValue({ folder: "mods", available: 0, unseen: 0, pending: 0, checkedAt: null })
   })
 
   afterEach(() => {
@@ -302,6 +304,38 @@ describe("AppShell", () => {
 
     expect(await screen.findByRole("link", { name: "Mods" })).toHaveAttribute("href", "/servers/server-1/mods")
     expect(screen.queryByRole("link", { name: "Plugins" })).not.toBeInTheDocument()
+  })
+
+  it("marks the Plugins page while Modrinth updates there are unread", async () => {
+    mockedApi.servers.mockResolvedValue([{
+      id: "server-1", name: "Paper server", kind: "Paper", version: "1.21.8", state: "Stopped", port: 25565,
+      memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0,
+      restartRequired: false, startOnBoot: false,
+    }])
+    mockedApi.extensionUpdates.mockResolvedValue({ folder: "plugins", available: 3, unseen: 2, pending: 0, checkedAt: "2026-11-29T08:00:00Z" })
+    renderShell("/servers/server-1")
+
+    const plugins = await screen.findByRole("link", { name: "Plugins" })
+    await waitFor(() => expect(plugins).toHaveAccessibleDescription("2 new updates"))
+    expect(within(plugins).getByTestId("unread-indicator")).toBeInTheDocument()
+    expect(mockedApi.extensionUpdates).toHaveBeenCalledWith("server-1")
+    // Other pages never carry the mark.
+    expect(within(screen.getByRole("link", { name: "Files" })).queryByTestId("unread-indicator")).not.toBeInTheDocument()
+  })
+
+  it("leaves the Mods link unmarked once updates are read", async () => {
+    mockedApi.servers.mockResolvedValue([{
+      id: "server-1", name: "Modded server", kind: "Fabric", version: "1.21.8", state: "Stopped", port: 25565,
+      memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0,
+      restartRequired: false, startOnBoot: false,
+    }])
+    mockedApi.extensionUpdates.mockResolvedValue({ folder: "mods", available: 1, unseen: 0, pending: 0, checkedAt: "2026-11-29T08:00:00Z" })
+    renderShell("/servers/server-1")
+
+    const mods = await screen.findByRole("link", { name: "Mods" })
+    await waitFor(() => expect(mockedApi.extensionUpdates).toHaveBeenCalled())
+    expect(within(mods).queryByTestId("unread-indicator")).not.toBeInTheDocument()
+    expect(mods).not.toHaveAccessibleDescription()
   })
 
   it("shows Backends and Files for Gate without Minecraft-only pages", async () => {

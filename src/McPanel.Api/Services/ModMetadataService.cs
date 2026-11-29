@@ -17,7 +17,9 @@ namespace McPanel.Api.Services;
 public sealed class ModMetadataService(
     PanelPaths paths,
     IDbContextFactory<StateDbContext> stateFactory,
-    IOptions<PanelOptions> options)
+    IOptions<PanelOptions> options,
+    ExtensionIndexService? index = null,
+    ILogger<ModMetadataService>? logger = null)
 {
     public Task<IReadOnlyList<ModFileDto>> ListAsync(Guid serverId, CancellationToken cancellationToken) =>
         ListDirectoryAsync(serverId, plugin: false, cancellationToken);
@@ -51,7 +53,25 @@ public sealed class ModMetadataService(
                 ? await ReadPluginFileAsync(file, cancellationToken, server.Kind == ServerKind.Velocity)
                 : await ReadFileAsync(server.Kind, file, cancellationToken));
         }
-        return result;
+        if (index is null) return result;
+        // Attach the cached Modrinth identity and any available update. Reconciling here is local:
+        // it hashes only new or changed JARs and never contacts Modrinth.
+        try
+        {
+            var key = ExtensionIndexService.CompatibilityKey(server);
+            var rows = (await index.ReconcileAsync(serverId, cancellationToken))
+                .ToDictionary(x => x.FileName, StringComparer.Ordinal);
+            return result
+                .Select(file => rows.TryGetValue(file.FileName, out var row)
+                    ? file with { Modrinth = ExtensionIndexService.Identity(row, key) }
+                    : file)
+                .ToList();
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException and not PanelException)
+        {
+            logger?.LogWarning(exception, "Could not reconcile the extension index for server {ServerId}", serverId);
+            return result;
+        }
     }
 
     internal async Task<ModFileDto> ReadFileAsync(ServerKind kind, string path, CancellationToken cancellationToken)

@@ -585,6 +585,43 @@ export interface ModFileDto {
   message?: string | null
   license?: string | null
   mods: ModDeclarationDto[]
+  /** The cached Modrinth identity of this file, when the panel has indexed it. */
+  modrinth?: ExtensionIdentityDto | null
+}
+
+export type ExtensionIdentityStatus = "Pending" | "Identified" | "Unlisted"
+
+export interface ExtensionUpdateDto {
+  versionId: string
+  versionNumber: string
+  versionName?: string | null
+  publishedAt?: string | null
+  /** False until the administrator has opened the list since this update was found. */
+  seen: boolean
+}
+
+export interface ExtensionIdentityDto {
+  status: ExtensionIdentityStatus
+  projectId?: string | null
+  versionId?: string | null
+  versionNumber?: string | null
+  checkedAt?: string | null
+  update?: ExtensionUpdateDto | null
+}
+
+/** One update shown to the administrator: the file and the version offered for it. */
+export interface ExtensionUpdateSeenDto {
+  fileName: string
+  versionId: string
+}
+
+/** Update counts for the server's mods or plugins folder. `unseen` drives the unread indicator. */
+export interface ExtensionUpdatesDto {
+  folder?: "mods" | "plugins" | null
+  available: number
+  unseen: number
+  pending: number
+  checkedAt?: string | null
 }
 
 export interface PluginInstallResultDto {

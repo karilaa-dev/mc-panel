@@ -1,10 +1,12 @@
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react"
 import { Navigate, useParams } from "react-router-dom"
-import { useQuery } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Badge, Banner, Button, LinkButton, Table, Tabs, cn } from "@cloudflare/kumo"
-import { AlertTriangleFilledIcon, CubeIcon, FolderIcon, PackageIcon, RefreshIcon, UploadIcon } from "@/components/icons"
+import { AlertTriangleFilledIcon, ArrowUpIcon, CubeIcon, FolderIcon, ListCheckIcon, PackageIcon, RefreshIcon, UploadIcon } from "@/components/icons"
 import { api } from "@/lib/api"
-import type { ModFileDto, ModParseStatus, ServerKind } from "@/lib/contracts"
+import type { ExtensionUpdateSeenDto, ExtensionUpdatesDto, ModFileDto, ModParseStatus, ServerKind } from "@/lib/contracts"
+import { isTerminalJob } from "@/lib/job-lifecycle"
+import { toast } from "@/lib/toast"
 import { useBelowWidth } from "@/hooks/use-mobile"
 import { useRetained } from "@/hooks/use-retained"
 import { usePluginFileInstall } from "@/hooks/use-plugin-file-install"
@@ -41,14 +43,70 @@ function primaryVersion(file: ModFileDto) {
   return file.mods[0]?.version || "—"
 }
 
-function DetailsContent({ file, kind }: { file: ModFileDto; kind: ExtensionKind }) {
+/** The query the sidebar indicator and the inventory share. */
+const extensionUpdatesKey = (serverId: string) => ["extension-updates", serverId] as const
+
+function dateTime(value: string) {
+  return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
+}
+
+/** What the panel knows about this file on Modrinth, in words. */
+function modrinthSummary(file: ModFileDto) {
+  const identity = file.modrinth
+  if (!identity) return undefined
+  if (identity.status === "Pending") return "Not identified yet"
+  if (identity.status === "Unlisted") return "Not found on Modrinth"
+  const installed = identity.versionNumber ?? "Unknown version"
+  if (identity.update) return `${installed} installed · ${identity.update.versionNumber} available`
+  return identity.checkedAt ? `${installed} · up to date` : `${installed} · not checked yet`
+}
+
+type UpdateAction = {
+  apply: (file: ModFileDto) => void
+  applyingFile?: string
+  disabled: boolean
+  hint?: string
+}
+
+// Row selection listens for clicks and Enter/Space; an action inside the row must not also select it.
+const keepInside = {
+  onClick: (event: MouseEvent) => event.stopPropagation(),
+  onKeyDown: (event: KeyboardEvent) => event.stopPropagation(),
+}
+
+/** The available version beside the installed one, with the action that applies it. */
+function UpdateControl({ file, action, layout = "row" }: { file: ModFileDto; action: UpdateAction; layout?: "row" | "details" }) {
+  const update = file.modrinth?.update
+  if (!update) return null
+  const name = primaryName(file)
+  const applying = action.applyingFile === file.fileName
+  return <span className={cn("flex flex-wrap items-center gap-2", layout === "row" && "mt-1")} {...keepInside}>
+    {layout === "row" && <Badge variant={update.seen ? "outline" : "info"} className="max-w-full [overflow-wrap:anywhere]">
+      {update.seen ? "" : "New · "}{update.versionNumber} available
+    </Badge>}
+    <HintButton
+      size="sm"
+      variant={layout === "details" ? "primary" : "secondary"}
+      icon={ArrowUpIcon}
+      loading={applying}
+      disabled={action.disabled || Boolean(action.applyingFile)}
+      hint={action.hint}
+      aria-label={`Update ${name} to ${update.versionNumber}`}
+      onClick={() => action.apply(file)}
+    >Update</HintButton>
+  </span>
+}
+
+function DetailsContent({ file, kind, action }: { file: ModFileDto; kind: ExtensionKind; action: UpdateAction }) {
   const title = kind === "plugin" ? "Plugin" : "Mod"
+  const modrinth = modrinthSummary(file)
   return <div className="flex flex-col gap-5">
     <DetailList items={[
       { label: "Source file", value: file.fileName, mono: true },
       { label: "File size", value: fileSize(file.size) },
       { label: "Metadata", value: file.metadataFormat ?? "Not recognized" },
       { label: "License", value: file.license || "Not specified" },
+      ...(modrinth ? [{ label: "Modrinth", value: <span className="flex flex-col items-start gap-2"><span>{modrinth}</span><UpdateControl file={file} action={action} layout="details" /></span> }] : []),
     ]} />
     {file.message && <Banner variant={file.status === "Invalid" ? "error" : "alert"} icon={<AlertTriangleFilledIcon />} title={`${file.status} metadata`} description={file.message} />}
     {file.mods.map((declaration, index) => <section key={`${declaration.id ?? kind}-${index}`} aria-labelledby={`${kind}-declaration-${index}`} className="flex flex-col gap-3 border-t border-kumo-hairline pt-4">
@@ -121,6 +179,7 @@ function ChangesTab({ serverId }: { serverId: string }) {
 
 function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
   const { serverId = "" } = useParams()
+  const queryClient = useQueryClient()
   const showDetailsInSheet = useBelowWidth(1024)
   const [tab, setTab] = useState("installed")
   const [selection, setSelection] = useState<{ fileName?: string; inventory?: ModFileDto[] }>({})
@@ -138,7 +197,12 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
   const title = kind === "plugin" ? "Plugins" : "Mods"
   const inventory = useQuery({
     queryKey: [plural, serverId],
-    queryFn: () => kind === "plugin" ? api.plugins(serverId) : api.mods(serverId),
+    queryFn: async () => {
+      const files = await (kind === "plugin" ? api.plugins(serverId) : api.mods(serverId))
+      // Reading inventory reconciles local additions and removals, including an empty folder.
+      void queryClient.invalidateQueries({ queryKey: extensionUpdatesKey(serverId) })
+      return files
+    },
     enabled: kind === "plugin" ? supportsPlugins : supportsMods,
   })
   if (inventory.data !== selection.inventory) {
@@ -147,6 +211,76 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       fileName: inventory.data?.some((file) => file.fileName === selection.fileName) ? selection.fileName : undefined,
     })
   }
+  const updates = useQuery({
+    queryKey: extensionUpdatesKey(serverId),
+    queryFn: () => api.extensionUpdates(serverId),
+    enabled: kind === "plugin" ? supportsPlugins : supportsMods,
+  })
+  const storeUpdates = (summary: ExtensionUpdatesDto) => queryClient.setQueryData(extensionUpdatesKey(serverId), summary)
+  // Opening the list reads the updates it shows: the sidebar indicator clears, while each row keeps
+  // its "new" mark for this visit because the inventory is not fetched again. Only the displayed
+  // file and version pairs are marked, so an update found after this list loaded stays unread.
+  const { mutate: markSeen } = useMutation({
+    mutationFn: (shown: ExtensionUpdateSeenDto[]) => api.markExtensionUpdatesSeen(serverId, shown),
+    onSuccess: storeUpdates,
+  })
+  const unseenKey = JSON.stringify(inventory.data
+    ?.flatMap((file) => file.modrinth?.update && !file.modrinth.update.seen ? [{ fileName: file.fileName, versionId: file.modrinth.update.versionId }] : [])
+    ?? [])
+  useEffect(() => {
+    const shown = JSON.parse(unseenKey) as ExtensionUpdateSeenDto[]
+    if (tab === "installed" && shown.length) markSeen(shown)
+  }, [tab, unseenKey, markSeen])
+  const check = useMutation({
+    mutationFn: () => api.checkExtensionUpdates(serverId),
+    onSuccess: (summary) => {
+      storeUpdates(summary)
+      void inventory.refetch()
+      toast.success(summary.available
+        ? `${summary.available} ${summary.available === 1 ? "update" : "updates"} available`
+        : `All ${plural} from Modrinth are up to date`)
+    },
+    onError: (error) => toast.error(error.message),
+  })
+  const [applyingFile, setApplyingFile] = useState<string>()
+  const apply = useMutation({
+    mutationFn: async (file: ModFileDto) => {
+      const update = file.modrinth!.update!
+      setApplyingFile(file.fileName)
+      let job = await api.applyExtensionUpdate(serverId, kind, file.fileName, update.versionId)
+      while (!isTerminalJob(job.state)) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1_000))
+        job = await api.job(job.id)
+      }
+      if (job.state !== "Completed") throw new Error(job.error ?? `The update ${job.state.toLowerCase()}.`)
+      return { name: primaryName(file), version: update.versionNumber }
+    },
+    onSuccess: ({ name, version }) => {
+      const restart = server.data?.state === "Running" ? "Restart the server to load it." : undefined
+      toast.success(`${name} updated to ${version}`, { description: restart })
+    },
+    onError: (error) => toast.error(error.message),
+    onSettled: () => {
+      setApplyingFile(undefined)
+      void queryClient.invalidateQueries({ queryKey: [plural, serverId] })
+      void queryClient.invalidateQueries({ queryKey: extensionUpdatesKey(serverId) })
+      void queryClient.invalidateQueries({ queryKey: ["files", serverId] })
+      void queryClient.invalidateQueries({ queryKey: ["server", serverId] })
+      void queryClient.invalidateQueries({ queryKey: ["servers"] })
+    },
+  })
+  const updateAction: UpdateAction = {
+    apply: (file) => apply.mutate(file),
+    applyingFile,
+    disabled: !canModify,
+    hint: canModify ? undefined : server.data
+      ? `${title} cannot be changed while the server is ${server.data.state.toLowerCase()}.`
+      : `${title} changes are unavailable while the server state loads.`,
+  }
+  const checkedAt = updates.data?.checkedAt
+  const updatesLine = updates.data?.pending
+    ? ` ${updates.data.pending} ${updates.data.pending === 1 ? "file awaits" : "files await"} Modrinth lookup.`
+    : checkedAt ? ` Modrinth updates checked ${dateTime(checkedAt)}.` : ""
   const selectedFile = selection.fileName
   const selected = inventory.data?.find((file) => file.fileName === selectedFile)
   const sheetFile = useRetained(selected)
@@ -165,8 +299,11 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       : inventory.data?.length
         ? <Section
           title={`Installed ${plural}`}
-          description={`${inventory.data.length} ${kind} ${inventory.data.length === 1 ? "file" : "files"} found. Select one to inspect its metadata.`}
-          actions={<Button size="sm" variant="ghost" icon={RefreshIcon} loading={inventory.isFetching} onClick={() => void inventory.refetch()}>Refresh</Button>}
+          description={`${inventory.data.length} ${kind} ${inventory.data.length === 1 ? "file" : "files"} found. Select one to inspect its metadata.${updatesLine}`}
+          actions={<>
+            <Button size="sm" variant="ghost" icon={ListCheckIcon} loading={check.isPending} onClick={() => check.mutate()}>Check for updates</Button>
+            <Button size="sm" variant="ghost" icon={RefreshIcon} loading={inventory.isFetching && !check.isPending} onClick={() => void inventory.refetch()}>Refresh</Button>
+          </>}
           flush
         >
           <Table className="record-table">
@@ -184,7 +321,7 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
               >
                 <Table.Cell data-field="title" className="min-w-40 font-medium"><span className="flex flex-wrap items-center gap-x-4 gap-y-1"><span className="min-w-0 [overflow-wrap:anywhere]">{primaryName(file)}</span>{file.status !== "Parsed" && <StatusBadge status={file.status} />}</span></Table.Cell>
                 <Table.Cell data-label="File name" data-field="wide" className="max-w-56 truncate font-mono text-xs text-kumo-subtle" title={file.fileName}>{file.fileName}</Table.Cell>
-                <Table.Cell data-label="Version" className="whitespace-nowrap">{primaryVersion(file)}</Table.Cell>
+                <Table.Cell data-label="Version"><span className="whitespace-nowrap">{primaryVersion(file)}</span><UpdateControl file={file} action={updateAction} /></Table.Cell>
                 <Table.Cell data-label="File size" className="whitespace-nowrap tabular-nums">{fileSize(file.size)}</Table.Cell>
               </Table.Row>
             })}</Table.Body>
@@ -218,7 +355,7 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
         <div className="min-w-0">{list}</div>
         {!showDetailsInSheet && selected && <aside className="min-w-0 lg:sticky lg:top-[calc(var(--panel-header-height,3.5rem)+1rem)]" aria-label={`Selected ${kind} details`}>
           <Section title={primaryName(selected)} description={selected.fileName} actions={<StatusBadge status={selected.status} />}>
-            <DetailsContent file={selected} kind={kind} />
+            <DetailsContent file={selected} kind={kind} action={updateAction} />
           </Section>
         </aside>}
       </div>}
@@ -226,7 +363,7 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       {tab === "changes" && kind === "mod" && <ChangesTab serverId={serverId} />}
     </div>
     {showDetailsInSheet && <Sheet side="right" open={sheetOpen && Boolean(selected)} onOpenChange={setSheetOpen} title={sheetFile ? primaryName(sheetFile) : `${title} details`} description={sheetFile?.fileName}>
-      {sheetFile && <><div><StatusBadge status={sheetFile.status} /></div><DetailsContent file={sheetFile} kind={kind} /></>}
+      {sheetFile && <><div><StatusBadge status={sheetFile.status} /></div><DetailsContent file={sheetFile} kind={kind} action={updateAction} /></>}
     </Sheet>}
   </Page>
 }

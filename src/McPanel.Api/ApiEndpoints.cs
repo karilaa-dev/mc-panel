@@ -108,6 +108,27 @@ public static partial class ApiEndpoints
             var job = await service.QueuePluginAsync(id, request, token);
             return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
         });
+        api.MapPost("/servers/{id:guid}/mods/updates", async (
+            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service,
+            CancellationToken token) =>
+        {
+            var job = await service.QueueUpdateAsync(id, false, request, token);
+            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
+        });
+        api.MapPost("/servers/{id:guid}/plugins/updates", async (
+            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service,
+            CancellationToken token) =>
+        {
+            var job = await service.QueueUpdateAsync(id, true, request, token);
+            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
+        });
+        api.MapGet("/servers/{id:guid}/extension-updates", (
+            Guid id, ExtensionIndexService service, CancellationToken token) => service.SummaryAsync(id, token));
+        api.MapPost("/servers/{id:guid}/extension-updates/seen", (
+            Guid id, MarkExtensionUpdatesSeenRequest request, ExtensionIndexService service, CancellationToken token) =>
+            service.MarkSeenAsync(id, request?.Updates, token));
+        api.MapPost("/servers/{id:guid}/extension-updates/check", (
+            Guid id, ExtensionIndexService service, CancellationToken token) => service.RefreshAsync(id, true, token));
         api.MapPost("/servers/{id:guid}/plugins/upload", InstallPluginUploadAsync);
         api.MapPost("/servers/{id:guid}/plugins/files", (
             Guid id, InstallPluginFileRequest request, PluginFileInstallerService service, CancellationToken token) =>
@@ -294,6 +315,7 @@ public static partial class ApiEndpoints
                 await db.Schedules.Where(x => x.ServerId == id).ExecuteDeleteAsync(token);
                 await db.Players.Where(x => x.ServerId == id).ExecuteDeleteAsync(token);
                 await db.Backups.Where(x => x.ServerId == id).ExecuteDeleteAsync(token);
+                await db.ExtensionFiles.Where(x => x.ServerId == id).ExecuteDeleteAsync(token);
                 await gate.RemoveMembershipsForDeleteAsync(db, id, token);
                 db.Servers.Remove(server);
                 await db.SaveChangesAsync(token);

@@ -247,7 +247,21 @@ public sealed record ModDeclarationDto(
     string? Id, string? Name, string? Version, string? Description, IReadOnlyList<string> Authors);
 public sealed record ModFileDto(
     string FileName, long Size, string? MetadataFormat, ModParseStatus Status,
-    string? Message, string? License, IReadOnlyList<ModDeclarationDto> Mods);
+    string? Message, string? License, IReadOnlyList<ModDeclarationDto> Mods,
+    ExtensionIdentityDto? Modrinth = null);
+public enum ExtensionIdentityStatus { Pending, Identified, Unlisted }
+public sealed record ExtensionUpdateDto(
+    string VersionId, string VersionNumber, string? VersionName, DateTimeOffset? PublishedAt, bool Seen);
+public sealed record ExtensionIdentityDto(
+    ExtensionIdentityStatus Status, string? ProjectId, string? VersionId, string? VersionNumber,
+    DateTimeOffset? CheckedAt, ExtensionUpdateDto? Update);
+/// <summary>Update counts for the server's single extension folder (mods or plugins); Unseen drives the unread indicator.</summary>
+public sealed record ExtensionUpdatesDto(
+    string? Folder, int Available, int Unseen, int Pending, DateTimeOffset? CheckedAt);
+public sealed record ApplyExtensionUpdateRequest(string FileName, string VersionId);
+/// <summary>One update the administrator was shown: the file and the version offered for it.</summary>
+public sealed record ExtensionUpdateSeenDto(string FileName, string VersionId);
+public sealed record MarkExtensionUpdatesSeenRequest(IReadOnlyList<ExtensionUpdateSeenDto> Updates);
 
 public sealed record InstallPluginFileRequest(string Path);
 public sealed record PluginInstallResultDto(

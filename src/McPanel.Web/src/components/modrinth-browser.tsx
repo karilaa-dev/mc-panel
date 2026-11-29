@@ -94,6 +94,15 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
     ? selectedVersionId
     : (versions.data?.[0]?.id ?? "")
   const chosenVersion = versions.data?.find((version) => version.id === versionId)
+  // Shares the inventory query, so the dialog knows which files already belong to this project.
+  const inventory = useQuery({
+    queryKey: [kind === "plugin" ? "plugins" : "mods", serverId],
+    queryFn: () => kind === "plugin" ? api.plugins(serverId) : api.mods(serverId),
+    enabled: Boolean(project),
+  })
+  const installedFiles = (inventory.data ?? []).filter((file) => dialogProject && file.modrinth?.projectId === dialogProject.id)
+  const projectInstalledSummary = installedFiles.map((file) => `${file.modrinth?.versionNumber ?? "unknown version"} (${file.fileName})`).join(", ")
+  const chosenInstalled = installedFiles.some((file) => file.modrinth?.versionId === versionId)
   const required = useMemo(
     () => chosenVersion?.dependencies.filter((dependency) => dependency.type === "required") ?? [],
     [chosenVersion],
@@ -126,6 +135,7 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
       toast.success(`${label(kind)} installed`, { description: [dialogProject?.title, detail].filter(Boolean).join(" · ") || undefined })
       setProject(undefined)
       void queryClient.invalidateQueries({ queryKey: [kind === "plugin" ? "plugins" : "mods", serverId] })
+      void queryClient.invalidateQueries({ queryKey: ["extension-updates", serverId] })
       void queryClient.invalidateQueries({ queryKey: ["files", serverId] })
       void queryClient.invalidateQueries({ queryKey: ["server", serverId] })
       void queryClient.invalidateQueries({ queryKey: ["servers"] })
@@ -239,7 +249,7 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
       description={dialogProject ? `by ${dialogProject.author} · Pick a compatible release, beta, or alpha version.` : undefined}
       footer={<>
         <ModalClose disabled={installing} />
-        <Button variant="primary" loading={installing} disabled={!versionId} onClick={() => install.mutate()}>Install {kind}</Button>
+        <Button variant="primary" loading={installing} disabled={!versionId} onClick={() => install.mutate()}>{installedFiles.length > 0 && !chosenInstalled ? `Replace ${kind}` : `Install ${kind}`}</Button>
       </>}
     >
       {versions.isSuccess && !versions.data.length
@@ -256,6 +266,11 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
             value={versionId}
             onValueChange={(value) => value && setSelectedVersionId(value as string)}
           />}
+      {installedFiles.length > 0 && <p className="text-sm text-kumo-subtle" role="status">
+        {chosenInstalled
+          ? `This version is already installed: ${projectInstalledSummary}.`
+          : `Installed: ${projectInstalledSummary}. Installing this version replaces it in place.`}
+      </p>}
       {required.length > 0 && <div className="flex flex-col gap-3 rounded-lg bg-kumo-elevated p-4 ring ring-kumo-hairline">
         <div>
           <p className="text-base font-medium text-kumo-default">Select dependencies to install</p>
