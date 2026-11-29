@@ -205,6 +205,11 @@ server's cgroup memory usage, falling back to the server process's resident
 memory when cgroup accounting is unavailable. Java servers show usage alone.
 Gate proxies also show their configured process memory limit.
 
+If you update while a server or proxy is running, the existing runtime keeps
+reporting RAM with its previous calculation, including inactive file cache on
+cgroup hosts. The runtime restarts automatically once all servers and proxies
+are stopped. The new RAM calculation takes effect after that restart.
+
 Updating from the previous memory policy requires stopping running workloads
 first. The updater checks for `minecraft-heap-only` runtime support before
 replacing the panel and preserves the working installation if the old runtime
