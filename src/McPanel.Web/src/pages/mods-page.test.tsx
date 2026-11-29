@@ -7,6 +7,7 @@ import { api } from "@/lib/api"
 import type { ModFileDto, ServerKind } from "@/lib/contracts"
 import { ModsPage, PluginsPage } from "@/pages/mods-page"
 import { toast } from "@/lib/toast"
+import * as updateJobs from "@/lib/extension-update-jobs"
 
 vi.mock("@/lib/api", async (importOriginal) => ({ ApiError: (await importOriginal<typeof import("@/lib/api")>()).ApiError, api: {
   server: vi.fn(),
@@ -692,6 +693,24 @@ describe("ModsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }))
     await waitFor(() => expect(screen.queryByRole("list", { name: "mods not updated" })).not.toBeInTheDocument())
     warning.mockRestore()
+  })
+
+  it("reports an unobservable batch separately from failed updates", async () => {
+    const warning = vi.spyOn(toast, "warning")
+    const tracker = vi.spyOn(updateJobs, "trackUpdateJobs").mockImplementationOnce(async (jobs) =>
+      new Map(jobs.map(({ target }) => [target.fileName, { target, status: "unknown", message: updateJobs.unobservedMessage }])))
+    try {
+      mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13")])
+      mockedApi.applyExtensionUpdates.mockImplementation(async (_id, _kind, updates) => admitted(updates))
+      renderPage()
+      await screen.findByText("Sodium")
+      fireEvent.click(within(await openUpdateAll("Update 1 mod?")).getByRole("button", { name: "Update all" }))
+      await waitFor(() => expect(warning).toHaveBeenCalledWith("1 unconfirmed", { description: "Check Activity for unconfirmed updates." }))
+      expect(screen.getByRole("list", { name: "Update results" })).toHaveTextContent("Sodium (outcome unknown)")
+    } finally {
+      tracker.mockRestore()
+      warning.mockRestore()
+    }
   })
 
   it("does not claim a failure when the reply to Update all is lost", async () => {

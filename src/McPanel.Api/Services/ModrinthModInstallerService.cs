@@ -135,7 +135,7 @@ public sealed class ModrinthModInstallerService(
         return await admission.WaitAsync(requestAborted);
     }
 
-    private sealed record BatchJob(JobEntity Job, Func<IServiceProvider, Guid, CancellationToken, Task> Action, TaskCompletionSource Finished);
+    private sealed record BatchJob(JobEntity Job, Func<IServiceProvider, Guid, CancellationToken, Task> Action);
 
     private async Task<ExtensionUpdateAdmissionsDto> AdmitUpdatesAsync(
         Guid serverId, bool plugin, IReadOnlyList<ApplyExtensionUpdateRequest> updates, string? compatibilityKey, CancellationToken stopping)
@@ -169,12 +169,7 @@ public sealed class ModrinthModInstallerService(
             {
                 var prepared = PrepareUpdate(serverId, plugin, update, compatibilityKey, installed.GetValueOrDefault(update.FileName));
                 var (job, dto) = await operations.CreateQueuedAsync(prepared.Type, serverId, prepared.InputJson, stopping);
-                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                batch.Add(new(job, async (services, jobId, token) =>
-                {
-                    try { await prepared.Action(services, jobId, token); }
-                    finally { finished.TrySetResult(); }
-                }, finished));
+                batch.Add(new(job, prepared.Action));
                 results.Add(new(update.FileName, update.VersionId, dto, null));
             }
             catch (PanelException exception)
@@ -206,13 +201,11 @@ public sealed class ModrinthModInstallerService(
         {
             try
             {
-                if (await operations.GetAsync(item.Job.Id, stopping) is not { } waiting || OperationQueue.IsTerminal(waiting.State)) continue;
-                await operations.HandoffCommittedAsync(item.Job, item.Action, stopping);
-                // The worker records the terminal state just after the action returns.
-                while (await operations.GetAsync(item.Job.Id, stopping) is { } job && !OperationQueue.IsTerminal(job.State))
-                    await (item.Finished.Task.IsCompleted
-                        ? Task.Delay(50, stopping)
-                        : Task.WhenAny(item.Finished.Task, Task.Delay(1_000, stopping)));
+                stopping.ThrowIfCancellationRequested();
+                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var handed = await operations.HandoffCommittedAsync(item.Job, item.Action, stopping, finished: finished);
+                if (!OperationQueue.IsTerminal(handed.State))
+                    await finished.Task.WaitAsync(stopping);
             }
             catch (OperationCanceledException) when (stopping.IsCancellationRequested)
             {

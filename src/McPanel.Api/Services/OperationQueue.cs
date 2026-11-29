@@ -34,7 +34,8 @@ public sealed class OperationQueue(
     };
 
     public async Task<JobDto> HandoffCommittedAsync(JobEntity job,
-        Func<IServiceProvider, Guid, CancellationToken, Task> action, CancellationToken cancellationToken, IDisposable? unclaimedResource = null)
+        Func<IServiceProvider, Guid, CancellationToken, Task> action, CancellationToken cancellationToken, IDisposable? unclaimedResource = null,
+        TaskCompletionSource? finished = null)
     {
         try
         {
@@ -50,7 +51,7 @@ public sealed class OperationQueue(
                     return canceled;
                 }
             }
-            await _channel.Writer.WriteAsync(new QueuedOperation(job.Id, action), lifetime.ApplicationStopping);
+            await _channel.Writer.WriteAsync(new QueuedOperation(job.Id, action, finished), lifetime.ApplicationStopping);
         }
         catch (Exception exception)
         {
@@ -73,6 +74,12 @@ public sealed class OperationQueue(
             }
         }
         var dto = Map(job);
+        // A delayed batch job may already have been canceled while it was waiting for its turn.
+        if (finished is not null)
+        {
+            await PublishCurrentAsync(job.Id, cancellationToken);
+            return dto;
+        }
         try { await audience.PublishAsync(group => hub.Clients.Group(group).SendAsync("JobUpdated", dto, cancellationToken), cancellationToken); }
         catch (Exception exception) { logger.LogDebug(exception, "Could not broadcast job {JobId}", job.Id); }
         return dto;
@@ -219,6 +226,7 @@ public sealed class OperationQueue(
             finally
             {
                 _activeCancellation.TryRemove(item.JobId, out _);
+                item.Finished?.TrySetResult();
                 ReleaseStagedInput(item.JobId);
             }
         }
@@ -304,5 +312,6 @@ public sealed class OperationQueue(
     public static bool IsTerminal(JobState state) => JobLifecycle.IsTerminal(state);
     private static JobDto Map(JobEntity job) => new(job.Id, job.Type, job.State, job.Progress, job.Message, job.Error, job.ServerId,
         job.CreatedAt, job.UpdatedAt, JobLifecycle.CanCancel(job), JobLifecycle.CanRetry(job), job.RetryOf);
-    private sealed record QueuedOperation(Guid JobId, Func<IServiceProvider, Guid, CancellationToken, Task> Action);
+    private sealed record QueuedOperation(Guid JobId, Func<IServiceProvider, Guid, CancellationToken, Task> Action,
+        TaskCompletionSource? Finished);
 }

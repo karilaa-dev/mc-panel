@@ -416,6 +416,11 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       }
       // The toast stays short; each file's reason stays listed on the page until dismissed.
       queryClient.setQueryData(updateReportKey(serverId, kind), result)
+      const unconfirmed = unknownSummary(result)
+      if (unconfirmed) {
+        toast.warning(unconfirmed, { description: ["Check Activity for unconfirmed updates.", restart].filter(Boolean).join(" ") })
+        return
+      }
       const description = [`${result.problems.length} not updated; see the list on this page.`, restart].filter(Boolean).join(" ")
       if (result.updated) toast.warning(`${result.updated} of ${noun(result.total)} updated`, { description })
       else toast.error(`No ${plural} were updated`, { description })
@@ -583,17 +588,24 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
   </Page>
 }
 
+function unknownSummary(report: UpdateReport) {
+  const unknown = report.problems.filter((problem) => problem.status === "unknown").length
+  if (!unknown) return undefined
+  const failed = report.problems.length - unknown
+  return [report.updated && `${report.updated} updated`, failed && `${failed} failed`, `${unknown} unconfirmed`].filter(Boolean).join(", ")
+}
+
 function UpdateReportBanner({ report, kind, onDismiss }: { report: UpdateReport; kind: ExtensionKind; onDismiss: () => void }) {
   const plural = kind === "plugin" ? "plugins" : "mods"
-  const unknown = report.problems.some((problem) => problem.status === "unknown")
+  const unknown = unknownSummary(report)
   return <Banner
-    variant={report.updated ? "alert" : "error"}
+    variant={report.updated || unknown ? "alert" : "error"}
     icon={<AlertTriangleFilledIcon />}
-    title={`${report.problems.length} of ${report.total} ${plural} not updated`}
+    title={unknown ?? `${report.problems.length} of ${report.total} ${plural} not updated`}
     description={<div className="flex min-w-0 flex-col gap-2">
       {unknown && <p>Some outcomes could not be confirmed. Check Activity for their results.</p>}
       {/* Bounded and scrollable, keyboard included, however many files the batch held. */}
-      <ul aria-label={`${plural} not updated`} tabIndex={0} className="relative flex max-h-48 min-w-0 flex-col gap-1 overflow-y-auto overscroll-contain rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand">
+      <ul aria-label={unknown ? "Update results" : `${plural} not updated`} tabIndex={0} className="relative flex max-h-48 min-w-0 flex-col gap-1 overflow-y-auto overscroll-contain rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand">
         {report.problems.map(({ target, status, message }) => <li key={target.fileName} data-update-problem={target.fileName} className="min-w-0 [overflow-wrap:anywhere]">
           <span className="font-medium">{target.name}</span>{status === "unknown" ? " (outcome unknown)" : ""}: {message}
         </li>)}
