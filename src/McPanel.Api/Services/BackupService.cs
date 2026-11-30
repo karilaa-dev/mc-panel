@@ -302,6 +302,12 @@ public sealed partial class BackupService(
         var modpackBackup = BackupModpackState(serverId, backupId);
         var restoreModpack = backupMetadata?.ModpackName is not null && Directory.Exists(modpackBackup);
         var targetMetadata = (backupMetadata ?? originalMetadata) with { RestartRequired = false };
+        var instance = paths.Instance(serverId);
+        var liveLaunchTarget = ProcessSupervisor.ResolveLaunchTarget(instance, targetMetadata.LaunchTarget);
+        var keepLaunchTarget = BackupExclusions.Covers(excluded, Path.GetRelativePath(instance, liveLaunchTarget));
+        if (keepLaunchTarget && !targetMetadata.HasSameLaunchConfiguration(originalMetadata))
+            throw new PanelException(409, "BACKUP_EXCLUSION_CONFLICT",
+                "This backup excluded the launch target and uses different server software or Java settings. Select a backup that includes the launch target or matches the current installation.");
         if (backupMetadata?.ModpackName is not null && !restoreModpack)
             targetMetadata = WithoutModpack(targetMetadata);
         // The port lives in velocity.toml too. When that file is kept live, so is the port it binds, so the
@@ -330,9 +336,7 @@ public sealed partial class BackupService(
             if (restoreModpack) await ArchiveIO.CopyAsync(modpackBackup, restore.ModpackStage, cancellationToken);
             restore.PrepareExcludedPaths();
             var launchTarget = ProcessSupervisor.ResolveLaunchTarget(restore.Stage, targetMetadata.LaunchTarget);
-            var keptLaunchTarget = BackupExclusions.Covers(excluded, Path.GetRelativePath(restore.Stage, launchTarget)) &&
-                File.Exists(ProcessSupervisor.ResolveLaunchTarget(paths.Instance(serverId), targetMetadata.LaunchTarget));
-            if (!File.Exists(launchTarget) && !keptLaunchTarget)
+            if (!File.Exists(keepLaunchTarget ? liveLaunchTarget : launchTarget))
                 throw new PanelException(400, "OPERATION_FAILED", "The backup does not contain this server's launch target.");
             // Another server's lock may have claimed the port while the safety backup ran.
             await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);

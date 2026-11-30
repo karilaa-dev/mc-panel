@@ -35,6 +35,8 @@ internal static class BackupExclusions
             if (path.StartsWith('/') || path.StartsWith('~') || (path.Length > 1 && path[1] == ':'))
                 throw Invalid($"“{path}” is absolute. Enter a path relative to the server folder.");
             path = path.TrimEnd('/');
+            if (char.IsWhiteSpace(path[^1]))
+                throw Invalid($"“{raw}” contains whitespace before the trailing slash. Remove that whitespace and try again.");
             if (path.Length > MaxPathLength) throw Invalid($"Paths can be at most {MaxPathLength} characters.");
             foreach (var segment in path.Split('/'))
             {

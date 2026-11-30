@@ -101,6 +101,10 @@ public sealed partial class ApiValidationRegressionTests
             using var body = JsonDocument.Parse(await saved.Content.ReadAsStringAsync());
             Assert.Equal(["bluemap", "logs/latest.log"], body.RootElement.GetProperty("excludedPaths").EnumerateArray().Select(x => x.GetString()));
         }
+        using (var invalidSpace = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/backups/settings",
+                   JsonSerializer.Serialize(new { excludedPaths = new[] { "maps /" } })))
+            await AssertProblemAsync(invalidSpace, HttpStatusCode.BadRequest, "BACKUP_EXCLUSION_INVALID");
+
         using (var read = await _client!.GetAsync($"/api/v1/servers/{_serverId}/backups/settings"))
         {
             using var body = JsonDocument.Parse(await read.Content.ReadAsStringAsync());
@@ -210,6 +214,31 @@ public sealed partial class ApiValidationRegressionTests
         Assert.Equal("backed up", await File.ReadAllTextAsync(Path.Combine(instance, "bluemap", "web", "0.png")));
         Assert.False(File.Exists(Path.Combine(instance, "bluemap", "web", "1.png")));
         Assert.Null((await ReadBackupAsync(x => x.Reason == "Pre-restore safety")).ExcludedPathsJson);
+    }
+
+    [Fact]
+    public async Task Restore_refuses_to_apply_old_core_metadata_to_an_excluded_launch_target()
+    {
+        var backups = _factory!.Services.GetRequiredService<BackupService>();
+        await SetExclusionsAsync("server.jar");
+        await backups.CreateAsync(_serverId, Guid.NewGuid(), "Manual", default);
+        var source = await ReadBackupAsync(x => x.Reason == "Manual");
+        var root = _paths!.Instance(_serverId);
+        WriteFile(root, "server.jar", "upgraded server");
+        await using (var db = await CreateStateAsync())
+        {
+            var server = await db.Servers.SingleAsync(x => x.Id == _serverId);
+            server.Version = "1.21.8";
+            server.RequiredJavaMajor = 21;
+            await db.SaveChangesAsync();
+        }
+
+        var exception = await Assert.ThrowsAsync<PanelException>(() => backups.RestoreAsync(_serverId, source.Id, Guid.NewGuid(), default));
+
+        Assert.Equal("BACKUP_EXCLUSION_CONFLICT", exception.Code);
+        Assert.Equal("1.21.8", (await ReadServerAsync()).Version);
+        Assert.Equal("upgraded server", File.ReadAllText(Path.Combine(root, "server.jar")));
+        Assert.Single(await backups.ListAsync(_serverId, default));
     }
 
     [Fact]

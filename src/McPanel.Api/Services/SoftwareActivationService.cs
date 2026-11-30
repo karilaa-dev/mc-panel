@@ -118,6 +118,11 @@ public sealed class SoftwareActivationService(
             server.ModrinthVersionId, server.ModpackSource, server.RestartRequired,
             server.Kind == ServerKind.Velocity ? server.Port : null);
 
+        public bool HasSameLaunchConfiguration(SoftwareMetadataSnapshot other) =>
+            Kind == other.Kind && Version == other.Version && Build == other.Build &&
+            Loader == other.Loader && Installer == other.Installer && LaunchMode == other.LaunchMode &&
+            LaunchTarget == other.LaunchTarget && JavaRuntimeId == other.JavaRuntimeId && RequiredJava == other.RequiredJava;
+
         public void Restore(ServerEntity server)
         {
             server.Kind = Kind; server.Version = Version; server.DistributionBuild = Build;
