@@ -166,6 +166,8 @@ public static partial class ApiEndpoints
         api.MapPost("/servers/{id:guid}/files/extract", async (Guid id, ExtractFileRequest request, FileManagerService files, CancellationToken token) => { await files.ExtractAsync(id, request.Path, request.Destination, token); return Results.NoContent(); });
 
         api.MapGet("/servers/{id:guid}/backups", (Guid id, BackupService backups, CancellationToken token) => backups.ListAsync(id, token));
+        api.MapGet("/servers/{id:guid}/backups/settings", (Guid id, BackupService backups, CancellationToken token) => backups.GetSettingsAsync(id, token));
+        api.MapPut("/servers/{id:guid}/backups/settings", (Guid id, SaveBackupSettingsRequest request, BackupService backups, CancellationToken token) => backups.SaveSettingsAsync(id, request, token));
         api.MapPost("/servers/{id:guid}/backups", async (Guid id, BackupService backups, CancellationToken token) => { var job = await backups.QueueCreateAsync(id, "Manual", token); return Results.Accepted($"/api/v1/jobs/{job.Id}", job); });
         api.MapGet("/servers/{id:guid}/backups/{backupId:guid}", async (Guid id, Guid backupId, BackupService backups, CancellationToken token) => { var item = await backups.DownloadAsync(id, backupId, token); return Results.File(item.Path, "application/zip", item.Name, enableRangeProcessing: true); });
         api.MapDelete("/servers/{id:guid}/backups/{backupId:guid}", async (Guid id, Guid backupId, BackupService backups, CancellationToken token) => { await backups.DeleteAsync(id, backupId, token); return Results.NoContent(); });

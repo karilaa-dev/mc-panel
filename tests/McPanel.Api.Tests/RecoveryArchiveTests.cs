@@ -14,6 +14,25 @@ public sealed class RecoveryArchiveTests : IDisposable
     public RecoveryArchiveTests() => Directory.CreateDirectory(_root);
 
     [Fact]
+    public async Task Packages_round_trip_a_literal_backslash_file_name()
+    {
+        if (Path.DirectorySeparatorChar == '\\') return; // Windows file names cannot hold a backslash.
+        var stage = Path.Combine(_root, "stage"); Directory.CreateDirectory(Path.Combine(stage, "a"));
+        await File.WriteAllTextAsync(Path.Combine(stage, "a\\b"), "literal");
+        await File.WriteAllTextAsync(Path.Combine(stage, "a", "c"), "nested");
+        var archive = Path.Combine(_root, "package.zip");
+        await RecoveryArchive.PackAsync(stage, archive, "server", DateTimeOffset.UtcNow, default);
+        var restored = Path.Combine(_root, "restored");
+
+        var manifest = await RecoveryArchive.ExtractAsync(archive, restored, 1024 * 1024, 100, 0, default);
+
+        Assert.Contains(manifest.Files, x => x.Path == "a\\b");
+        Assert.Equal("literal", await File.ReadAllTextAsync(Path.Combine(restored, "a\\b")));
+        Assert.Equal("nested", await File.ReadAllTextAsync(Path.Combine(restored, "a", "c")));
+        Assert.False(File.Exists(Path.Combine(restored, "a", "b")));
+    }
+
+    [Fact]
     public async Task Rollback_translates_terminal_jobs_but_refuses_unrecovered_servers()
     {
         var options = new PanelOptions { DataDirectory = _root, ConfigDirectory = Path.Combine(_root, "config") }; var paths = new PanelPaths(options);

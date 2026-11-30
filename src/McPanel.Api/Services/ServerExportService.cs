@@ -60,6 +60,7 @@ public sealed class ServerExportService(PanelPaths paths, IDbContextFactory<Stat
             instance = paths.Instance(server.Id); modpack = paths.ServerModpack(server.Id);
             if (Directory.Exists(instance) || Directory.Exists(modpack)) throw new IOException("Existing server data would be replaced.");
             server.State = ServerState.Stopped; server.ProcessId = null; server.StartedAt = null; server.StartOnBoot = false; server.CrashRecovery = false; server.CrashAttempts = 0;
+            server.BackupExclusionsJson = BackupExclusions.Sanitize(server.BackupExclusionsJson);
             InstancePermissionService.ProtectExportedSecrets(server.Kind, Path.Combine(stage, "instance"), instance);
             Directory.Move(Path.Combine(stage, "instance"), instance); movedInstance = true;
             if (Directory.Exists(Path.Combine(stage, "modpack"))) { Directory.Move(Path.Combine(stage, "modpack"), modpack); movedModpack = true; }

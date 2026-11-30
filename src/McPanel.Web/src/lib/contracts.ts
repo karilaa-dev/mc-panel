@@ -432,7 +432,11 @@ export interface BackupDto {
   createdAt: string
   reason: string
   state: string
+  /** Paths this capture left out. Restoring it keeps the live content at these paths. */
+  excludedPaths?: string[]
 }
+
+export interface BackupSettingsDto { excludedPaths: string[] }
 
 export type ScheduleFrequency = "Once" | "Interval" | "Daily" | "Weekly" | "Cron"
 export type ScheduleActionType = "Start" | "Stop" | "Restart" | "Backup" | "InventoryBackup" | "Update" | "Command"

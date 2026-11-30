@@ -68,6 +68,8 @@ public sealed class ServerEntity
     [MaxLength(64)] public string? ModrinthProjectId { get; set; }
     [MaxLength(64)] public string? ModrinthVersionId { get; set; }
     [MaxLength(32)] public string? ModpackSource { get; set; }
+    // Normalized JSON list of paths manual and scheduled backups leave out. See BackupExclusions.
+    public string? BackupExclusionsJson { get; set; }
     public DateTimeOffset EulaAcceptedAt { get; set; }
     public bool RestartRequired { get; set; }
     public int CrashAttempts { get; set; }
@@ -174,6 +176,8 @@ public sealed class BackupEntity
     [MaxLength(64)] public string Reason { get; set; } = "Manual";
     [MaxLength(32)] public string State { get; set; } = "Completed";
     [MaxLength(8192)] public string? SoftwareMetadataJson { get; set; }
+    // Normalized paths this capture left out; restoring it keeps the live content there. Null means complete.
+    public string? ExcludedPathsJson { get; set; }
     public string? Sha256 { get; set; }
     public DateTimeOffset? VerifiedAt { get; set; }
     public bool Pinned { get; set; }

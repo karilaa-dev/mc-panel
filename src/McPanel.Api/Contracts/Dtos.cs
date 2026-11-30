@@ -107,7 +107,9 @@ public sealed record ExtractFileRequest(string Path, string Destination);
 public sealed record PlayerDto(
     string Name, string? Uuid, bool Online, bool Whitelisted, bool Operator, bool Banned,
     bool InventoryAvailable = false, DateTimeOffset? InventorySavedAt = null);
-public sealed record BackupDto(Guid Id, string FileName, long Size, DateTimeOffset CreatedAt, string Reason, string State, bool Pinned = false, DateTimeOffset? VerifiedAt = null);
+public sealed record BackupDto(Guid Id, string FileName, long Size, DateTimeOffset CreatedAt, string Reason, string State, bool Pinned = false, DateTimeOffset? VerifiedAt = null, IReadOnlyList<string>? ExcludedPaths = null);
+public sealed record BackupSettingsDto(IReadOnlyList<string> ExcludedPaths);
+public sealed record SaveBackupSettingsRequest(IReadOnlyList<string?>? ExcludedPaths);
 public sealed record PinBackupRequest(bool Pinned);
 public sealed record JobDto(
     Guid Id, string Type, JobState State, int Progress, string? Message, string? Error,

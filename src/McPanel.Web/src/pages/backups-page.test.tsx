@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
+import { createMemoryRouter, Link, RouterProvider } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
@@ -15,6 +15,8 @@ vi.mock("@/lib/api", () => ({
     restoreBackup: vi.fn(),
     deleteBackup: vi.fn(),
     backupDownloadUrl: vi.fn(),
+    backupSettings: vi.fn(),
+    saveBackupSettings: vi.fn(),
   },
 }))
 
@@ -41,16 +43,17 @@ function server(state: ServerState, kind: ServerSummaryDto["kind"] = "Paper"): S
 
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(
-    <MemoryRouter initialEntries={["/servers/server-1/backups"]}>
-      <QueryClientProvider client={client}>
-        <Routes>
-          <Route path="/servers/:serverId/backups" element={<BackupsPage />} />
-        </Routes>
-      </QueryClientProvider>
-    </MemoryRouter>,
-  )
+  const router = createMemoryRouter([
+    { path: "/servers/:serverId/backups", element: <><BackupsPage /><Link to="/other">Leave backups</Link></> },
+    { path: "/other", element: <p>Other page</p> },
+  ], { initialEntries: ["/servers/server-1/backups"] })
+  return render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
 }
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  mockedApi.backupSettings.mockResolvedValue({ excludedPaths: [] })
+})
 
 describe("BackupsPage restore availability", () => {
   beforeEach(() => {
@@ -121,5 +124,80 @@ describe("BackupsPage for Velocity", () => {
     expect(screen.getByText(/Stop the proxy to restore a backup/)).toBeVisible()
     expect(await screen.findByText("Create an archive to keep a copy of your current proxy setup.")).toBeVisible()
     expect(screen.queryByText(/add one to a schedule/)).not.toBeInTheDocument()
+  })
+})
+
+describe("BackupsPage excluded paths", () => {
+  beforeEach(() => {
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.backupDownloadUrl.mockReturnValue("/download/archive.zip")
+  })
+
+  it("saves one trimmed path per line and keeps the format guidance visible", async () => {
+    mockedApi.backups.mockResolvedValue([])
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: ["logs/latest.log"] })
+    mockedApi.saveBackupSettings.mockResolvedValue({ excludedPaths: ["bluemap", "logs/latest.log"] })
+    const user = userEvent.setup()
+    renderPage()
+
+    const field = await screen.findByLabelText("Paths to leave out")
+    await waitFor(() => expect(field).toHaveValue("logs/latest.log"))
+    expect(screen.getByText(/One path per line, relative to the server folder/)).toBeVisible()
+    const save = screen.getByRole("button", { name: "Save exclusions" })
+    expect(save).toBeDisabled()
+
+    await user.clear(field)
+    await user.type(field, "  bluemap/  {enter}{enter}logs/latest.log")
+    await user.click(save)
+
+    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", ["bluemap/", "logs/latest.log"]))
+    await waitFor(() => expect(field).toHaveValue("bluemap\nlogs/latest.log"))
+  })
+
+  it("keeps unsaved exclusions when navigation is canceled and allows explicit discard", async () => {
+    mockedApi.backups.mockResolvedValue([])
+    const user = userEvent.setup()
+    renderPage()
+    const field = await screen.findByLabelText("Paths to leave out")
+    await waitFor(() => expect(field).toBeEnabled())
+    await user.type(field, "bluemap")
+
+    const leave = screen.getByRole("link", { name: "Leave backups" })
+    await user.click(leave)
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }))
+    expect(field).toHaveValue("bluemap")
+    await user.click(leave)
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }))
+    expect(await screen.findByText("Other page")).toBeVisible()
+    expect(mockedApi.saveBackupSettings).not.toHaveBeenCalled()
+  })
+
+  it("shows a rejected path next to the field and keeps the draft", async () => {
+    mockedApi.backups.mockResolvedValue([])
+    mockedApi.saveBackupSettings.mockRejectedValue(new Error("“../world” must stay inside the server folder without . or .. segments."))
+    const user = userEvent.setup()
+    renderPage()
+
+    const field = await screen.findByLabelText("Paths to leave out")
+    await waitFor(() => expect(field).toBeEnabled())
+    await user.type(field, "../world")
+    await user.click(screen.getByRole("button", { name: "Save exclusions" }))
+
+    expect(await screen.findByText(/must stay inside the server folder/)).toBeVisible()
+    expect(field).toHaveValue("../world")
+  })
+
+  it("lists the paths a restore keeps in its confirmation", async () => {
+    mockedApi.backups.mockResolvedValue([{ id: "backup-1", fileName: "archive.zip", size: 1024, createdAt: "2026-07-20T00:00:00Z", reason: "Scheduled", state: "Completed", excludedPaths: ["bluemap", "world/region"] }])
+    const user = userEvent.setup()
+    renderPage()
+
+    expect(await screen.findByText("2 paths excluded")).toBeVisible()
+    await user.click(await screen.findByRole("button", { name: "Restore archive.zip" }))
+
+    const kept = await screen.findByRole("list", { name: "Paths kept during restore" })
+    expect(kept).toHaveTextContent("bluemap")
+    expect(kept).toHaveTextContent("world/region")
+    expect(screen.getByText(/Restoring keeps the current files there, including changes and new files/)).toBeVisible()
   })
 })

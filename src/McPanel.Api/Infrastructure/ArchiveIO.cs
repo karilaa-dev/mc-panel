@@ -11,10 +11,46 @@ public static class ArchiveIO
     public static IEnumerable<string> Directories(string root) => Directory.EnumerateDirectories(root, "*", new EnumerationOptions
     { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false });
 
-    public static (long Bytes, int Entries) Measure(string root)
+    /// <summary>
+    /// Converts a native relative path to the slash-separated form used by archive entries and exclusion lists.
+    /// Only the platform's own separator is converted, so on Linux a literal backslash stays part of its file name
+    /// instead of turning into a folder boundary.
+    /// </summary>
+    public static string ToArchivePath(string nativeRelative) =>
+        Path.DirectorySeparatorChar == '/' ? nativeRelative : nativeRelative.Replace(Path.DirectorySeparatorChar, '/');
+
+    /// <summary>
+    /// Walks a tree without following links, skipping every entry whose slash-separated relative path is in
+    /// <paramref name="excluded"/>. An excluded directory is never opened, so its size does not matter.
+    /// </summary>
+    public static IEnumerable<FileSystemInfo> Walk(string root, IReadOnlySet<string> excluded)
+    {
+        var options = new EnumerationOptions { RecurseSubdirectories = false, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(root));
+        while (pending.Count > 0)
+        {
+            var directory = pending.Pop();
+            foreach (var entry in directory.EnumerateFileSystemInfos("*", options))
+            {
+                if (excluded.Contains(ToArchivePath(Path.GetRelativePath(root, entry.FullName)))) continue;
+                yield return entry;
+                if (entry is DirectoryInfo child) pending.Push(child);
+            }
+        }
+    }
+
+    public static (long Bytes, int Entries) Measure(string root) => Measure(root, null);
+
+    public static (long Bytes, int Entries) Measure(string root, IReadOnlySet<string>? excluded)
     {
         long bytes = 0; var entries = 0;
         if (!Directory.Exists(root)) return (0, 0);
+        if (excluded is { Count: > 0 })
+        {
+            foreach (var file in Walk(root, excluded).OfType<FileInfo>()) { bytes = checked(bytes + file.Length); entries = checked(entries + 1); }
+            return (bytes, entries);
+        }
         foreach (var file in Files(root)) { bytes = checked(bytes + new FileInfo(file).Length); entries = checked(entries + 1); }
         return (bytes, entries);
     }
@@ -58,12 +94,23 @@ public static class ArchiveIO
         { await output.WriteAsync(buffer.AsMemory(0, read), token); copied += read; await progress(copied); }
     }
 
-    public static async Task CopyAsync(string source, string destination, CancellationToken token, Func<long, Task>? progress = null)
+    public static async Task CopyAsync(string source, string destination, CancellationToken token, Func<long, Task>? progress = null, IReadOnlySet<string>? excluded = null)
     {
         Directory.CreateDirectory(destination);
-        foreach (var directory in Directories(source)) Directory.CreateDirectory(Path.Combine(destination, Path.GetRelativePath(source, directory)));
+        IEnumerable<string> files;
+        if (excluded is { Count: > 0 })
+        {
+            var entries = Walk(source, excluded).ToArray();
+            foreach (var directory in entries.OfType<DirectoryInfo>()) Directory.CreateDirectory(Path.Combine(destination, Path.GetRelativePath(source, directory.FullName)));
+            files = entries.OfType<FileInfo>().Select(x => x.FullName);
+        }
+        else
+        {
+            foreach (var directory in Directories(source)) Directory.CreateDirectory(Path.Combine(destination, Path.GetRelativePath(source, directory)));
+            files = Files(source);
+        }
         long copied = 0;
-        foreach (var file in Files(source))
+        foreach (var file in files)
         {
             token.ThrowIfCancellationRequested();
             if (Path.GetFileName(file).Equals("session.lock", StringComparison.OrdinalIgnoreCase)) continue;
@@ -81,12 +128,12 @@ public static class ArchiveIO
     {
         await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
         using var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true);
-        foreach (var directory in Directories(source)) archive.CreateEntry(Path.GetRelativePath(source, directory).Replace('\\', '/') + "/");
+        foreach (var directory in Directories(source)) archive.CreateEntry(ToArchivePath(Path.GetRelativePath(source, directory)) + "/");
         long copied = 0;
         foreach (var file in Files(source))
         {
             token.ThrowIfCancellationRequested();
-            var entry = archive.CreateEntry(Path.GetRelativePath(source, file).Replace('\\', '/'), CompressionLevel.Fastest);
+            var entry = archive.CreateEntry(ToArchivePath(Path.GetRelativePath(source, file)), CompressionLevel.Fastest);
             await using var entryStream = entry.Open();
             await using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, true);
             await CopyStreamAsync(input, entryStream, token, progress is null ? null : bytes => progress(copied + bytes)); copied += input.Length;

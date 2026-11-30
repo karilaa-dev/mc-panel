@@ -17,7 +17,7 @@ public static class RecoveryArchive
     {
         var files = new List<RecoveryFile>();
         foreach (var file in ArchiveIO.Files(stage).Order(StringComparer.Ordinal))
-            files.Add(new(Path.GetRelativePath(stage, file).Replace('\\', '/'), new FileInfo(file).Length, await ArchiveIO.Sha256Async(file, token), OperatingSystem.IsWindows() ? null : (int)File.GetUnixFileMode(file) & 511));
+            files.Add(new(ArchiveIO.ToArchivePath(Path.GetRelativePath(stage, file)), new FileInfo(file).Length, await ArchiveIO.Sha256Async(file, token), OperatingSystem.IsWindows() ? null : (int)File.GetUnixFileMode(file) & 511));
         var manifest = new RecoveryManifest(1, kind, SchemaMigration.CurrentVersion, Version, capturedAt, files.ToArray());
         await File.WriteAllTextAsync(Path.Combine(stage, "manifest.json"), JsonSerializer.Serialize(manifest), token);
         await ArchiveIO.CompressAsync(stage, destination, token);
@@ -46,6 +46,8 @@ public static class RecoveryArchive
         ArchiveIO.RequireSpace(Path.GetDirectoryName(stage)!, size, reserve);
         Directory.CreateDirectory(stage);
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(stage, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        // Packing keeps a Linux file name's literal backslash, so only Windows, where it separates folders, rejects one.
+        var backslashSeparates = Path.DirectorySeparatorChar == '\\';
         try
         {
             foreach (var item in archive.Entries)
@@ -55,11 +57,11 @@ public static class RecoveryArchive
                 if (item.FullName.EndsWith('/'))
                 {
                     var name = item.FullName.TrimEnd('/');
-                    if (name.Length == 0 || name.Contains('\\') || name.StartsWith('/') || name.Split('/').Any(x => x is "" or "." or "..")) throw new InvalidDataException("Unsafe recovery directory.");
+                    if (name.Length == 0 || backslashSeparates && name.Contains('\\') || name.StartsWith('/') || name.Split('/').Any(x => x is "" or "." or "..")) throw new InvalidDataException("Unsafe recovery directory.");
                     Directory.CreateDirectory(Path.Combine(stage, name)); continue;
                 }
                 if (!expected.Remove(item.FullName, out var file) || item.Length != file.Size ||
-                    item.FullName.Contains('\\') || item.FullName.StartsWith('/') || item.FullName.Split('/').Any(x => x is "" or "." or "..") ||
+                    backslashSeparates && item.FullName.Contains('\\') || item.FullName.StartsWith('/') || item.FullName.Split('/').Any(x => x is "" or "." or "..") ||
                     ((item.ExternalAttributes >> 16) & 0xF000) == 0xA000)
                     throw new InvalidDataException("Recovery package contains an unexpected or unsafe entry.");
                 var target = Path.GetFullPath(Path.Combine(stage, item.FullName));
