@@ -43,6 +43,7 @@ try {
       else if (p === '/system/settings') body = {keepServersRunningOnPanelStop:true,globalServerHost:'localhost',revision:'1'};
       else if (p === '/icons') body = [{revision:'icon',createdAt:'2026-09-05T00:00:00Z'}];
       else if (p.endsWith('/files')) body = files;
+      else if (p.endsWith('/backups/settings')) body = { excludedPaths: [] };
       else if (p.endsWith('/files/content')) { textReads++; body = {content:url.searchParams.get('path').endsWith('.json') ? '{"online": true}' : original, revision:'revision-1'}; }
       await route.fulfill({json:body});
     });

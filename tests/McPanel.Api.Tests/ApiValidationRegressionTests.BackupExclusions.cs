@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Net;
 using System.Text.Json;
+using McPanel.Api.Contracts;
 using McPanel.Api.Data;
 using McPanel.Api.Infrastructure;
 using McPanel.Api.Services;
@@ -144,10 +145,121 @@ public sealed partial class ApiValidationRegressionTests
         var listed = Assert.Single(await backups.ListAsync(_serverId, default));
         Assert.Equal(["bluemap", "logs/latest.log"], listed.ExcludedPaths);
 
-        // Exports and safety copies before core changes call the locked capture directly and stay complete.
+        // Exports call the locked capture directly without exclusions and stay complete.
         var complete = await backups.CreateLockedAsync(_serverId, Guid.NewGuid(), "Server export", default);
         Assert.Null(complete.ExcludedPathsJson);
         Assert.Contains("bluemap/web/tiles/0.png", ArchiveEntries(complete));
+    }
+
+    [Fact]
+    public async Task Core_change_backup_applies_exclusions_while_server_and_instance_exports_include_excluded_files()
+    {
+        var instance = _paths!.Instance(_serverId);
+        WriteFile(instance, "bluemap/web/tiles/0.png", "tile");
+        WriteFile(instance, "logs/latest.log", "log");
+        WriteFile(instance, "logs/keep.log", "keep");
+        await File.WriteAllBytesAsync(Path.Combine(instance, "existing-custom.jar"), CreateExecutableJar());
+        await SetExclusionsAsync("bluemap", "logs/latest.log");
+
+        // Pre-core-change backup applies the instance's configured exclusions.
+        var changeRequest = new
+        {
+            kind = "CustomJar",
+            version = "1.21.8",
+            javaRuntimeId = JavaId,
+            includeExperimental = false,
+            createBackup = true,
+            existingJarPath = "existing-custom.jar",
+            clientRequestId = Guid.NewGuid()
+        };
+        using (var response = await SendJsonAsync(HttpMethod.Post,
+                   $"/api/v1/servers/{_serverId}/software/change", JsonSerializer.Serialize(changeRequest)))
+        {
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var completed = await WaitForJobAsync(document.RootElement.GetProperty("id").GetGuid());
+            Assert.Equal("Completed", completed.GetProperty("state").GetString());
+        }
+
+        var preChange = await ReadBackupAsync(x => x.Reason == "Before server core change");
+        Assert.Equal("[\"bluemap\",\"logs/latest.log\"]", preChange.ExcludedPathsJson);
+        var preChangeEntries = ArchiveEntries(preChange);
+        Assert.Contains("logs/keep.log", preChangeEntries);
+        Assert.DoesNotContain(preChangeEntries, x => x.StartsWith("bluemap", StringComparison.Ordinal) || x == "logs/latest.log");
+
+        // Single-server export and multi-instance export always include backup-excluded files.
+        var serverExports = _factory!.Services.GetRequiredService<ServerExportService>();
+        var serverExportJob = await serverExports.QueueAsync(_serverId, default);
+        var serverExportOutcome = await WaitForJobAsync(serverExportJob.Id);
+        Assert.Equal("Completed", serverExportOutcome.GetProperty("state").GetString());
+
+        var singleStage = Path.Combine(_root, "inspect-single-export-exclusions");
+        await RecoveryArchive.ExtractAsync(serverExports.FilePath(serverExportJob.Id), singleStage,
+            long.MaxValue, int.MaxValue, 0, default);
+        Assert.Equal("tile", await File.ReadAllTextAsync(Path.Combine(singleStage, "instance", "bluemap", "web", "tiles", "0.png")));
+        Assert.Equal("log", await File.ReadAllTextAsync(Path.Combine(singleStage, "instance", "logs", "latest.log")));
+
+        var instanceExports = _factory.Services.GetRequiredService<InstanceExportService>();
+        var instanceExportJob = await instanceExports.QueueAsync(new(false, [_serverId]), default);
+        var instanceExportOutcome = await WaitForJobAsync(instanceExportJob.Id);
+        Assert.Equal("Completed", instanceExportOutcome.GetProperty("state").GetString());
+
+        var multiStage = Path.Combine(_root, "inspect-multi-export-exclusions");
+        await RecoveryArchive.ExtractAsync(instanceExports.FilePath(instanceExportJob.Id), multiStage,
+            long.MaxValue, int.MaxValue, 0, default);
+        var exportedInstance = Path.Combine(multiStage, "instances", _serverId.ToString("N"));
+        Assert.Equal("tile", await File.ReadAllTextAsync(Path.Combine(exportedInstance, "bluemap", "web", "tiles", "0.png")));
+        Assert.Equal("log", await File.ReadAllTextAsync(Path.Combine(exportedInstance, "logs", "latest.log")));
+    }
+
+    [Fact]
+    public async Task Core_change_with_backup_requires_the_current_launch_target()
+    {
+        var original = await ReadServerAsync();
+        var instance = _paths!.Instance(_serverId);
+        await File.WriteAllBytesAsync(Path.Combine(instance, "existing-custom.jar"), CreateExecutableJar());
+        await SetExclusionsAsync(original.LaunchTarget);
+        var request = new ChangeServerSoftwareRequest(ServerKind.CustomJar, "1.21.8", JavaId,
+            ExistingJarPath: "existing-custom.jar");
+
+        var software = _factory!.Services.GetRequiredService<ServerSoftwareService>();
+        var job = await software.QueueChangeAsync(_serverId, request, default);
+        var outcome = await WaitForJobAsync(job.Id);
+
+        Assert.Equal("Failed", outcome.GetProperty("state").GetString());
+        Assert.Contains("pre-change backup must include the current launch target", outcome.GetProperty("error").GetString());
+        var current = await ReadServerAsync();
+        Assert.Equal(original.LaunchTarget, current.LaunchTarget);
+        Assert.Equal(original.Kind, current.Kind);
+        Assert.Equal(ServerState.Stopped, current.State);
+        Assert.Empty(await _factory.Services.GetRequiredService<BackupService>().ListAsync(_serverId, default));
+    }
+
+    [Fact]
+    public async Task Core_change_with_backup_preserves_an_excluded_file_the_installer_would_replace()
+    {
+        var original = await ReadServerAsync();
+        var instance = _paths!.Instance(_serverId);
+        const string stagedPath = "custom-server.jar";
+        Assert.NotEqual(stagedPath, original.LaunchTarget);
+        WriteFile(instance, stagedPath, "original content");
+        await SetExclusionsAsync(stagedPath);
+        using var upload = await UploadCustomJarAsync(stagedPath, CreateExecutableJar());
+        Assert.Equal(HttpStatusCode.OK, upload.StatusCode);
+        using var document = JsonDocument.Parse(await upload.Content.ReadAsStringAsync());
+        var request = new ChangeServerSoftwareRequest(ServerKind.CustomJar, "1.21.8", JavaId,
+            CustomJarImportToken: document.RootElement.GetProperty("token").GetString());
+
+        var software = _factory!.Services.GetRequiredService<ServerSoftwareService>();
+        var job = await software.QueueChangeAsync(_serverId, request, default);
+        var outcome = await WaitForJobAsync(job.Id);
+
+        Assert.Equal("Failed", outcome.GetProperty("state").GetString());
+        Assert.Contains($"pre-change backup must include the staged core path ({stagedPath})", outcome.GetProperty("error").GetString());
+        var current = await ReadServerAsync();
+        Assert.Equal(original.LaunchTarget, current.LaunchTarget);
+        Assert.Equal(ServerState.Stopped, current.State);
+        Assert.Equal("original content", await File.ReadAllTextAsync(Path.Combine(instance, stagedPath)));
     }
 
     [Fact]

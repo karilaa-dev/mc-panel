@@ -212,7 +212,7 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
         <Choice label="Java runtime" value={selectedJava} choices={compatibleJava.map((item) => ({ value: item.id, label: javaLabel(item.major, item.vendor) }))} onChange={setJavaRuntimeId} placeholder={`Choose Java ${requiredJava}+`} />
         <div className="flex flex-col gap-1 rounded-lg bg-kumo-elevated p-4 ring ring-kumo-hairline">
           <Checkbox label={velocity ? "Back up the proxy before changing its version" : "Create a backup before changing the server core"} checked={createBackup} onCheckedChange={(checked) => setCreateBackup(checked === true)} />
-          <p className="pl-6 text-sm text-kumo-subtle">Enabled by default. A backup failure cancels the change.</p>
+          <p className="pl-6 text-sm text-kumo-subtle">Enabled by default. Uses your backup exclusions, and a backup failure cancels the change.</p>
         </div>
         <Banner variant="secondary" icon={<CubeIcon />} title={velocity ? "Existing proxy files stay in place" : "Existing server content stays in place"} description={velocity ? "Only server.jar is replaced. Velocity migrates velocity.toml itself on its next start if the new version needs it." : "Worlds, properties, plugins, mods, and unused launch files are preserved. A manual change clears the Modrinth pack link."} />
       </div>

@@ -103,10 +103,16 @@ public sealed partial class BackupService(
         db.Backups.Remove(backup); await db.SaveChangesAsync(cancellationToken);
     }
 
-    // Manual, scheduled and retried backups apply the instance's configured exclusions.
+    // Manual, scheduled, retried and pre-core-change backups apply the instance's configured exclusions.
     internal async Task CreateAsync(Guid serverId, Guid jobId, string reason, CancellationToken cancellationToken)
     {
         using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
+        await CreateConfiguredLockedAsync(serverId, jobId, reason, cancellationToken);
+    }
+
+    internal async Task<BackupEntity> CreateConfiguredLockedAsync(Guid serverId, Guid jobId, string reason,
+        CancellationToken cancellationToken, bool requireLaunchTarget = false)
+    {
         string[] excluded;
         await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
         {
@@ -114,13 +120,21 @@ public sealed partial class BackupService(
             try { excluded = BackupExclusions.Read(server.BackupExclusionsJson); }
             catch (InvalidDataException)
             { throw new PanelException(409, "BACKUP_EXCLUSION_INVALID", "The saved backup exclusions are invalid. Review them on the Backups page."); }
+            if (requireLaunchTarget && excluded.Length > 0)
+            {
+                var instance = paths.Instance(serverId);
+                var target = Path.GetRelativePath(instance, ProcessSupervisor.ResolveLaunchTarget(instance, server.LaunchTarget));
+                if (BackupExclusions.Covers(excluded, target))
+                    throw new PanelException(409, "BACKUP_EXCLUSION_CONFLICT",
+                        $"The pre-change backup must include the current launch target ({target}). Include it on the Backups page and retry the core change.");
+            }
         }
-        await CreateLockedAsync(serverId, jobId, reason, cancellationToken, excluded);
+        return await CreateLockedAsync(serverId, jobId, reason, cancellationToken, excluded);
     }
 
     /// <param name="excludedPaths">
-    /// Normalized paths to leave out (see <see cref="BackupExclusions"/>). Exports and safety copies before core
-    /// changes pass none, so they stay complete.
+    /// Normalized paths to leave out (see <see cref="BackupExclusions"/>). Server and instance exports pass none,
+    /// so exported archives always stay complete.
     /// </param>
     internal async Task<BackupEntity> CreateLockedAsync(Guid serverId, Guid jobId, string reason, CancellationToken cancellationToken,
         IReadOnlyCollection<string>? excludedPaths = null)

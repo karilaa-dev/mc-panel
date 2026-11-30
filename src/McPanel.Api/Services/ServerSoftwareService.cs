@@ -71,10 +71,11 @@ public sealed class ServerSoftwareService(
         var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == request.JavaRuntimeId, cancellationToken)
             ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
 
+        BackupEntity? preChangeBackup = null;
         if (request.CreateBackup)
         {
             await operations.ProgressAsync(jobId, 5, "Creating the pre-change backup", cancellationToken);
-            await backups.CreateLockedAsync(serverId, jobId, "Before server core change", cancellationToken);
+            preChangeBackup = await backups.CreateConfiguredLockedAsync(serverId, jobId, "Before server core change", cancellationToken, requireLaunchTarget: true);
             await db.Entry(server).ReloadAsync(cancellationToken);
             EnsureStopped(server);
         }
@@ -149,7 +150,7 @@ public sealed class ServerSoftwareService(
 
             await operations.ProgressAsync(jobId, 70, "Activating the new launch files", cancellationToken);
             activation = activations.Begin(serverId, stage, rollback, original);
-            activation.Activate();
+            activation.Activate(BackupExclusions.Read(preChangeBackup?.ExcludedPathsJson));
             await permissions.NormalizeMutationsAsync(serverId, activation.ActivatedPaths, cancellationToken);
             server.Kind = request.Kind;
             server.Version = request.Version.Trim();

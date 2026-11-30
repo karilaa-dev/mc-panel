@@ -4,8 +4,9 @@ using McPanel.Api.Infrastructure;
 namespace McPanel.Api.Services;
 
 /// <summary>
-/// Literal, instance-relative paths that manual and scheduled backups leave out. A backup records the list it
-/// was captured with, and restoring that backup keeps the live content at those paths instead of replacing it.
+/// Literal, instance-relative paths that server backups (manual, scheduled, retried and pre-core-change) leave out,
+/// while server and instance exports stay complete. A backup records the list it was captured with, and restoring
+/// that backup keeps the live content at those paths instead of replacing it.
 /// </summary>
 internal static class BackupExclusions
 {

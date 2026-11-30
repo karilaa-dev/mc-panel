@@ -68,7 +68,7 @@ public sealed class ServerEntity
     [MaxLength(64)] public string? ModrinthProjectId { get; set; }
     [MaxLength(64)] public string? ModrinthVersionId { get; set; }
     [MaxLength(32)] public string? ModpackSource { get; set; }
-    // Normalized JSON list of paths manual and scheduled backups leave out. See BackupExclusions.
+    // Normalized JSON list of paths server backups leave out (exports stay complete). See BackupExclusions.
     public string? BackupExclusionsJson { get; set; }
     public DateTimeOffset EulaAcceptedAt { get; set; }
     public bool RestartRequired { get; set; }
