@@ -238,6 +238,39 @@ describe("BackupsPage excluded paths", () => {
     expect(screen.getByText("No excluded paths")).toBeVisible()
   })
 
+  it("waits for a pending removal before opening the picker", async () => {
+    let finishRemoval!: (value: { excludedPaths: string[] }) => void
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: ["bluemap"] })
+    mockedApi.saveBackupSettings.mockReturnValueOnce(new Promise((resolve) => { finishRemoval = resolve }))
+    const user = userEvent.setup()
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Remove bluemap" }))
+    const browse = screen.getByRole("button", { name: "Browse files" })
+    expect(browse).toBeDisabled()
+
+    finishRemoval({ excludedPaths: [] })
+    await waitFor(() => expect(browse).toBeEnabled())
+    await user.click(browse)
+    expect(await screen.findByRole("checkbox", { name: "Exclude bluemap from backups" })).not.toBeChecked()
+  })
+
+  it("rejects a filename the backup settings API would trim", async () => {
+    mockedApi.files.mockResolvedValue([...rootEntries, {
+      name: "server.properties ", path: "server.properties ", isDirectory: false, size: 512, modifiedAt: "2026-07-20T00:00:00Z",
+    }])
+    const user = userEvent.setup()
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Browse files" }))
+    const boxes = await screen.findAllByRole("checkbox", { name: "Exclude server.properties from backups" })
+    await user.click(boxes[1])
+    expect(await screen.findByText(/This path starts or ends with whitespace/)).toBeVisible()
+    expect(boxes[0]).not.toBeChecked()
+    expect(boxes[1]).not.toBeChecked()
+    expect(screen.getByRole("button", { name: "Save exclusions" })).toBeDisabled()
+  })
+
   it("lists the paths a restore keeps in its confirmation", async () => {
     mockedApi.backups.mockResolvedValue([{ id: "backup-1", fileName: "archive.zip", size: 1024, createdAt: "2026-07-20T00:00:00Z", reason: "Scheduled", state: "Completed", excludedPaths: ["bluemap", "world/region"] }])
     const user = userEvent.setup()

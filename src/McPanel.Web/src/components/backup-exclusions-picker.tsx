@@ -1,5 +1,5 @@
 import { useId, useMemo, useState } from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Badge, Banner, Button, Checkbox, cn } from "@cloudflare/kumo"
 import {
   ArrowBackUpIcon,
@@ -14,8 +14,10 @@ import {
 } from "@/components/icons"
 import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
 import { Modal, ModalClose } from "@/components/modal"
+import { useSaveBackupSettings } from "@/hooks/use-save-backup-settings"
 import { api } from "@/lib/api"
 import {
+  backupExclusionPathError,
   exclusionState,
   MAX_BACKUP_EXCLUSIONS,
   normalizeExcludedPaths,
@@ -24,7 +26,6 @@ import {
   toggleExcludedPath,
 } from "@/lib/backup-exclusions"
 import { imageFileType } from "@/lib/image-file"
-import { toast } from "@/lib/toast"
 
 const formatBytes = (value: number) => {
   if (value < 1024) return `${value} B`
@@ -38,19 +39,17 @@ export function BackupExclusionsModal({
   open,
   savedPaths,
   onOpenChange,
-  onSaved,
 }: {
   serverId: string
   open: boolean
   savedPaths: string[]
   onOpenChange: (open: boolean) => void
-  onSaved: (paths: string[]) => void
 }) {
   const queryClient = useQueryClient()
   const listId = useId()
   const [path, setPath] = useState("")
   const [draft, setDraft] = useState<string[]>()
-  const [limitError, setLimitError] = useState<string>()
+  const [selectionError, setSelectionError] = useState<string>()
 
   const normalizedSaved = useMemo(() => normalizeExcludedPaths(savedPaths), [savedPaths])
   const current = useMemo(() => normalizeExcludedPaths(draft ?? normalizedSaved), [draft, normalizedSaved])
@@ -64,15 +63,7 @@ export function BackupExclusionsModal({
     enabled: open,
   })
 
-  const save = useMutation({
-    mutationFn: (paths: string[]) => api.saveBackupSettings(serverId, paths),
-    onSuccess: (result) => {
-      queryClient.setQueryData(["backup-settings", serverId], result)
-      onSaved(result.excludedPaths)
-      toast.success("Backup exclusions saved")
-      resetAndClose()
-    },
-  })
+  const { mutation: save, saving } = useSaveBackupSettings(serverId, { onSaved: resetAndClose })
 
   const currentFolderState = path ? exclusionState(current, path, true) : { kind: "none" as const }
   const coveringAncestor =
@@ -85,30 +76,35 @@ export function BackupExclusionsModal({
   function resetAndClose() {
     setPath("")
     setDraft(undefined)
-    setLimitError(undefined)
+    setSelectionError(undefined)
     save.reset()
     onOpenChange(false)
   }
 
   function handleToggle(target: string) {
-    const next = toggleExcludedPath(current, target)
-    if (next.length > MAX_BACKUP_EXCLUSIONS) {
-      setLimitError(`You can exclude at most ${MAX_BACKUP_EXCLUSIONS} paths.`)
+    const pathError = backupExclusionPathError(target)
+    if (pathError) {
+      setSelectionError(pathError)
       return
     }
-    setLimitError(undefined)
+    const next = toggleExcludedPath(current, target)
+    if (next.length > MAX_BACKUP_EXCLUSIONS) {
+      setSelectionError(`You can exclude at most ${MAX_BACKUP_EXCLUSIONS} paths.`)
+      return
+    }
+    setSelectionError(undefined)
     if (save.isError) save.reset()
     setDraft(next)
   }
 
   function handleRemove(target: string) {
-    setLimitError(undefined)
+    setSelectionError(undefined)
     if (save.isError) save.reset()
     setDraft(removeExcludedPath(current, target))
   }
 
   function handleClearAll() {
-    setLimitError(undefined)
+    setSelectionError(undefined)
     if (save.isError) save.reset()
     setDraft([])
   }
@@ -130,8 +126,8 @@ export function BackupExclusionsModal({
           <Button
             variant="primary"
             loading={save.isPending}
-            disabled={!dirty || save.isPending}
-            onClick={() => save.mutate(current)}
+            disabled={!dirty || saving}
+            onClick={() => save.mutate({ paths: current, message: "Backup exclusions saved" })}
           >
             Save exclusions
           </Button>
@@ -188,7 +184,7 @@ export function BackupExclusionsModal({
             <Button
               size="xs"
               variant="secondary"
-              disabled={save.isPending}
+              disabled={saving}
               onClick={() => handleRemove(coveringAncestor)}
             >
               Include {coveringAncestor}
@@ -243,7 +239,7 @@ export function BackupExclusionsModal({
                             aria-label={`Exclude ${entry.path} from backups`}
                             checked={checked}
                             indeterminate={indeterminate}
-                            disabled={inherited || save.isPending}
+                            disabled={inherited || saving}
                             onCheckedChange={() => handleToggle(entry.path)}
                           />
                           <button
@@ -281,7 +277,7 @@ export function BackupExclusionsModal({
                         <label
                           className={cn(
                             "flex min-w-0 flex-1 items-center gap-3.5 py-0.5",
-                            inherited || save.isPending ? "cursor-not-allowed" : "cursor-pointer",
+                            inherited || saving ? "cursor-not-allowed" : "cursor-pointer",
                           )}
                         >
                           <span id={fileLabelId} className="sr-only">
@@ -290,7 +286,7 @@ export function BackupExclusionsModal({
                           <Checkbox
                             aria-labelledby={fileLabelId}
                             checked={checked}
-                            disabled={inherited || save.isPending}
+                            disabled={inherited || saving}
                             onCheckedChange={() => handleToggle(entry.path)}
                           />
                           <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -326,12 +322,12 @@ export function BackupExclusionsModal({
           )}
         </div>
 
-        {(limitError || save.error) && (
+        {(selectionError || save.error) && (
           <Banner
             variant="error"
             role="alert"
             title="Could not update exclusions"
-            description={limitError ?? save.error?.message}
+            description={selectionError ?? save.error?.message}
           />
         )}
 
@@ -344,7 +340,7 @@ export function BackupExclusionsModal({
               </span>
             </span>
             {current.length > 0 && (
-              <Button size="xs" variant="ghost" disabled={save.isPending} onClick={handleClearAll}>
+              <Button size="xs" variant="ghost" disabled={saving} onClick={handleClearAll}>
                 Clear all
               </Button>
             )}
@@ -368,7 +364,7 @@ export function BackupExclusionsModal({
                   </span>
                   <button
                     type="button"
-                    disabled={save.isPending}
+                    disabled={saving}
                     aria-label={`Remove ${item}`}
                     className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-kumo-subtle hover:bg-kumo-tint hover:text-kumo-default focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
                     onClick={() => handleRemove(item)}

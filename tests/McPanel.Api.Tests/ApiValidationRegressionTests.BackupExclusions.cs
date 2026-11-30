@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Net;
 using System.Text.Json;
+using McPanel.Api.Contracts;
 using McPanel.Api.Data;
 using McPanel.Api.Infrastructure;
 using McPanel.Api.Services;
@@ -209,6 +210,29 @@ public sealed partial class ApiValidationRegressionTests
         var exportedInstance = Path.Combine(multiStage, "instances", _serverId.ToString("N"));
         Assert.Equal("tile", await File.ReadAllTextAsync(Path.Combine(exportedInstance, "bluemap", "web", "tiles", "0.png")));
         Assert.Equal("log", await File.ReadAllTextAsync(Path.Combine(exportedInstance, "logs", "latest.log")));
+    }
+
+    [Fact]
+    public async Task Core_change_with_backup_requires_the_current_launch_target()
+    {
+        var original = await ReadServerAsync();
+        var instance = _paths!.Instance(_serverId);
+        await File.WriteAllBytesAsync(Path.Combine(instance, "existing-custom.jar"), CreateExecutableJar());
+        await SetExclusionsAsync(original.LaunchTarget);
+        var request = new ChangeServerSoftwareRequest(ServerKind.CustomJar, "1.21.8", JavaId,
+            ExistingJarPath: "existing-custom.jar");
+
+        var software = _factory!.Services.GetRequiredService<ServerSoftwareService>();
+        var job = await software.QueueChangeAsync(_serverId, request, default);
+        var outcome = await WaitForJobAsync(job.Id);
+
+        Assert.Equal("Failed", outcome.GetProperty("state").GetString());
+        Assert.Contains("pre-change backup must include the current launch target", outcome.GetProperty("error").GetString());
+        var current = await ReadServerAsync();
+        Assert.Equal(original.LaunchTarget, current.LaunchTarget);
+        Assert.Equal(original.Kind, current.Kind);
+        Assert.Equal(ServerState.Stopped, current.State);
+        Assert.Empty(await _factory.Services.GetRequiredService<BackupService>().ListAsync(_serverId, default));
     }
 
     [Fact]

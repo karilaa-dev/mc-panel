@@ -20,9 +20,16 @@ export function isWithinExcludedPath(path: string, ancestor: string): boolean {
 
 /** Deduplicates, collapses paths already covered by an excluded parent folder, and sorts ordinally. */
 export function normalizeExcludedPaths(paths: readonly string[]): string[] {
-  const unique = Array.from(new Set(paths.map((item) => item.trim().replace(/\/+$/, "")).filter(Boolean)))
+  const unique = Array.from(new Set(paths))
   unique.sort(compareOrdinal)
   return unique.filter((path) => !unique.some((other) => isWithinExcludedPath(path, other)))
+}
+
+/** The settings API trims whitespace. A browsed path must refer to the exact entry. */
+export function backupExclusionPathError(path: string): string | undefined {
+  if (/^\p{White_Space}|\p{White_Space}$/u.test(path)) {
+    return "This path starts or ends with whitespace. Rename it before excluding it."
+  }
 }
 
 /** Returns the excluded ancestor folder covering `target`, if any. */

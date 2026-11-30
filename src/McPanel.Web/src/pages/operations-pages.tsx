@@ -17,6 +17,7 @@ import { Badge, Banner, Button, DropdownMenu, Input, InputGroup, LinkButton, Swi
 import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, InfoCircleIcon, PackageIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon, ShieldCheckIcon, Terminal2Icon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon, XIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import {
+  backupExclusionPathError,
   exclusionState,
   MAX_BACKUP_EXCLUSIONS,
   normalizeExcludedPaths,
@@ -28,7 +29,6 @@ import { isConsoleError } from "@/lib/terminal-format"
 import { toast } from "@/lib/toast"
 import type {
   BackupDto,
-  BackupSettingsDto,
   ConsoleEventDto,
   FileEntryDto,
   HostStatusDto,
@@ -40,6 +40,7 @@ import { useRetained } from "@/hooks/use-retained"
 import { HintButton, SwitchField } from "@/components/controls"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePluginFileInstall } from "@/hooks/use-plugin-file-install"
+import { useSaveBackupSettings } from "@/hooks/use-save-backup-settings"
 import { ExtensionReplaceDialog } from "@/components/extension-replace-dialog"
 import { BackupExclusionsModal } from "@/components/backup-exclusions-picker"
 import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
@@ -363,7 +364,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
   const uploadRef = useRef<HTMLInputElement>(null)
   const [path, setPath] = useState("")
   const [dialog, setDialog] = useState<FileDialog>({ kind: "browsing" })
-  const [exclusionLimitError, setExclusionLimitError] = useState<string>()
+  const [exclusionError, setExclusionError] = useState<string>()
   const operation = dialog.kind === "operation" ? dialog.operation : undefined
   const operationValue = dialog.kind === "operation" ? dialog.value : ""
   const editing = dialog.kind === "editing" ? dialog.draft : undefined
@@ -397,13 +398,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
     () => normalizeExcludedPaths(backupSettings.data?.excludedPaths ?? []),
     [backupSettings.data?.excludedPaths],
   )
-  const saveExclusions = useMutation({
-    mutationFn: ({ paths }: { paths: string[]; message: string }) => api.saveBackupSettings(serverId, paths),
-    onSuccess: (result, { message }) => {
-      queryClient.setQueryData<BackupSettingsDto>(["backup-settings", serverId], result)
-      setExclusionLimitError(undefined)
-      toast.success(message)
-    },
+  const { mutation: saveExclusions, saving: savingExclusions } = useSaveBackupSettings(serverId, {
     onError: (error) => toast.error(error.message),
   })
   const canModify = canEditServer(server.data?.state)
@@ -434,17 +429,18 @@ function ServerFiles({ serverId }: { serverId: string }) {
         : undefined
 
   function openProperties(entry: FileEntryDto) {
-    setExclusionLimitError(undefined)
-    saveExclusions.reset()
+    setExclusionError(undefined)
+    if (!savingExclusions) saveExclusions.reset()
     setDialog({ kind: "properties", entry })
   }
 
   function updateExclusions(nextPaths: string[], message: string) {
+    if (savingExclusions) return
     if (nextPaths.length > MAX_BACKUP_EXCLUSIONS) {
-      setExclusionLimitError(`You can exclude at most ${MAX_BACKUP_EXCLUSIONS} paths.`)
+      setExclusionError(`You can exclude at most ${MAX_BACKUP_EXCLUSIONS} paths.`)
       return
     }
-    setExclusionLimitError(undefined)
+    setExclusionError(undefined)
     saveExclusions.reset()
     saveExclusions.mutate({ paths: nextPaths, message })
   }
@@ -548,7 +544,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
             <Button
               size="xs"
               variant="secondary"
-              disabled={saveExclusions.isPending}
+              disabled={savingExclusions}
               loading={saveExclusions.isPending}
               onClick={() => updateExclusions(removeExcludedPath(excludedPaths, currentFolderAncestor), `Included ${currentFolderAncestor} in backups`)}
             >
@@ -640,7 +636,8 @@ function ServerFiles({ serverId }: { serverId: string }) {
             : { kind: "none" as const }
           const checked = itemExclusion.kind === "direct" || itemExclusion.kind === "inherited"
           const inherited = itemExclusion.kind === "inherited"
-          const saveError = exclusionLimitError ?? saveExclusions.error?.message
+          const pathError = backupExclusionPathError(shownProperties.path)
+          const saveError = exclusionError ?? saveExclusions.error?.message
           return (
             <div className="flex flex-col gap-5">
               <DetailList className="sm:grid-cols-2" items={[
@@ -663,12 +660,12 @@ function ServerFiles({ serverId }: { serverId: string }) {
                         description={
                           inherited
                             ? `Excluded because parent folder “${itemExclusion.ancestor}” is excluded from backups.`
-                            : shownProperties.isDirectory
+                            : pathError ?? (shownProperties.isDirectory
                               ? "Leave this folder and everything inside it out of backups. Server exports still include everything."
-                              : "Leave this file out of backups. Server exports still include everything."
+                              : "Leave this file out of backups. Server exports still include everything.")
                         }
                         checked={checked}
-                        disabled={inherited || saveExclusions.isPending}
+                        disabled={inherited || savingExclusions || Boolean(pathError)}
                         onCheckedChange={(next) =>
                           updateExclusions(
                             toggleExcludedPath(excludedPaths, shownProperties.path),
@@ -686,7 +683,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
                           <Button
                             size="xs"
                             variant="secondary"
-                            disabled={saveExclusions.isPending}
+                            disabled={savingExclusions}
                             loading={saveExclusions.isPending}
                             onClick={() =>
                               updateExclusions(
@@ -873,19 +870,13 @@ function PlayerListTab({ title, description, players, addLabel, removeLabel, add
 }
 
 function BackupExclusionsSection({ serverId }: { serverId: string }) {
-  const queryClient = useQueryClient()
   const [pickerOpen, setPickerOpen] = useState(false)
   const settings = useQuery({ queryKey: ["backup-settings", serverId], queryFn: () => api.backupSettings(serverId) })
   const excludedPaths = useMemo(
     () => normalizeExcludedPaths(settings.data?.excludedPaths ?? []),
     [settings.data?.excludedPaths],
   )
-  const remove = useMutation({
-    mutationFn: ({ paths }: { paths: string[]; removed: string }) => api.saveBackupSettings(serverId, paths),
-    onSuccess: (result, { removed }) => {
-      queryClient.setQueryData<BackupSettingsDto>(["backup-settings", serverId], result)
-      toast.success(`Included ${removed} in backups`)
-    },
+  const { mutation: remove, saving } = useSaveBackupSettings(serverId, {
     onError: (error) => toast.error(error.message),
   })
 
@@ -894,7 +885,7 @@ function BackupExclusionsSection({ serverId }: { serverId: string }) {
       title="Excluded paths"
       description="Manual, scheduled, and pre-core-change backups leave these files and folders out. Server exports always include everything."
       actions={
-        <Button size="sm" icon={FolderIcon} disabled={!settings.data} onClick={() => setPickerOpen(true)}>
+        <Button size="sm" icon={FolderIcon} disabled={!settings.data || saving} onClick={() => setPickerOpen(true)}>
           Browse files
         </Button>
       }
@@ -924,8 +915,8 @@ function BackupExclusionsSection({ serverId }: { serverId: string }) {
                 shape="square"
                 icon={<XIcon size={16} />}
                 aria-label={`Remove ${item}`}
-                disabled={remove.isPending}
-                onClick={() => remove.mutate({ paths: removeExcludedPath(excludedPaths, item), removed: item })}
+                disabled={saving}
+                onClick={() => remove.mutate({ paths: removeExcludedPath(excludedPaths, item), message: `Included ${item} in backups` })}
               />
             </li>
           ))}
@@ -939,7 +930,6 @@ function BackupExclusionsSection({ serverId }: { serverId: string }) {
         open={pickerOpen}
         savedPaths={excludedPaths}
         onOpenChange={setPickerOpen}
-        onSaved={(paths) => queryClient.setQueryData<BackupSettingsDto>(["backup-settings", serverId], { excludedPaths: paths })}
       />
     </Section>
   )

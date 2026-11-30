@@ -110,7 +110,8 @@ public sealed partial class BackupService(
         await CreateConfiguredLockedAsync(serverId, jobId, reason, cancellationToken);
     }
 
-    internal async Task<BackupEntity> CreateConfiguredLockedAsync(Guid serverId, Guid jobId, string reason, CancellationToken cancellationToken)
+    internal async Task<BackupEntity> CreateConfiguredLockedAsync(Guid serverId, Guid jobId, string reason,
+        CancellationToken cancellationToken, bool requireLaunchTarget = false)
     {
         string[] excluded;
         await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
@@ -119,6 +120,14 @@ public sealed partial class BackupService(
             try { excluded = BackupExclusions.Read(server.BackupExclusionsJson); }
             catch (InvalidDataException)
             { throw new PanelException(409, "BACKUP_EXCLUSION_INVALID", "The saved backup exclusions are invalid. Review them on the Backups page."); }
+            if (requireLaunchTarget && excluded.Length > 0)
+            {
+                var instance = paths.Instance(serverId);
+                var target = Path.GetRelativePath(instance, ProcessSupervisor.ResolveLaunchTarget(instance, server.LaunchTarget));
+                if (BackupExclusions.Covers(excluded, target))
+                    throw new PanelException(409, "BACKUP_EXCLUSION_CONFLICT",
+                        $"The pre-change backup must include the current launch target ({target}). Include it on the Backups page and retry the core change.");
+            }
         }
         return await CreateLockedAsync(serverId, jobId, reason, cancellationToken, excluded);
     }

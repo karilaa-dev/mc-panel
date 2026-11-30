@@ -9,7 +9,7 @@ import {
 
 describe("backup-exclusions helpers", () => {
   it("normalizes, deduplicates, collapses nested paths, and sorts ordinally", () => {
-    expect(normalizeExcludedPaths(["world/region", "bluemap/", "bluemap/web", "Logs", "bluemap"])).toEqual([
+    expect(normalizeExcludedPaths(["world/region", "bluemap", "bluemap/web", "Logs", "bluemap"])).toEqual([
       "Logs",
       "bluemap",
       "world/region",
