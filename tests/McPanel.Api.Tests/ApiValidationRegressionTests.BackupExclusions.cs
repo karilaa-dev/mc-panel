@@ -236,6 +236,33 @@ public sealed partial class ApiValidationRegressionTests
     }
 
     [Fact]
+    public async Task Core_change_with_backup_preserves_an_excluded_file_the_installer_would_replace()
+    {
+        var original = await ReadServerAsync();
+        var instance = _paths!.Instance(_serverId);
+        const string stagedPath = "custom-server.jar";
+        Assert.NotEqual(stagedPath, original.LaunchTarget);
+        WriteFile(instance, stagedPath, "original content");
+        await SetExclusionsAsync(stagedPath);
+        using var upload = await UploadCustomJarAsync(stagedPath, CreateExecutableJar());
+        Assert.Equal(HttpStatusCode.OK, upload.StatusCode);
+        using var document = JsonDocument.Parse(await upload.Content.ReadAsStringAsync());
+        var request = new ChangeServerSoftwareRequest(ServerKind.CustomJar, "1.21.8", JavaId,
+            CustomJarImportToken: document.RootElement.GetProperty("token").GetString());
+
+        var software = _factory!.Services.GetRequiredService<ServerSoftwareService>();
+        var job = await software.QueueChangeAsync(_serverId, request, default);
+        var outcome = await WaitForJobAsync(job.Id);
+
+        Assert.Equal("Failed", outcome.GetProperty("state").GetString());
+        Assert.Contains($"pre-change backup must include the staged core path ({stagedPath})", outcome.GetProperty("error").GetString());
+        var current = await ReadServerAsync();
+        Assert.Equal(original.LaunchTarget, current.LaunchTarget);
+        Assert.Equal(ServerState.Stopped, current.State);
+        Assert.Equal("original content", await File.ReadAllTextAsync(Path.Combine(instance, stagedPath)));
+    }
+
+    [Fact]
     public async Task Restore_keeps_live_excluded_data_even_after_the_settings_change()
     {
         var instance = _paths!.Instance(_serverId);

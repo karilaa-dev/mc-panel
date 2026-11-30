@@ -187,13 +187,24 @@ public sealed class SoftwareActivationService(
         private string ManifestPath => Path.Combine(_rollback, "activation-manifest.json");
         private string PayloadRoot => Path.Combine(_rollback, PayloadDirectoryName);
 
-        public void Activate()
+        public void Activate(IReadOnlyCollection<string>? backupExcludedPaths = null)
         {
             if (_source is null || _phase != ActivationPhase.Prepared) throw new InvalidOperationException("A recovered activation cannot be started again.");
+            var stagedFiles = Directory.EnumerateFiles(_source, "*", SearchOption.AllDirectories).ToList();
+            if (backupExcludedPaths is { Count: > 0 })
+            {
+                foreach (var file in stagedFiles)
+                {
+                    var relative = Path.GetRelativePath(_source, file);
+                    if (BackupExclusions.Covers(backupExcludedPaths, relative))
+                        throw new PanelException(409, "BACKUP_EXCLUSION_CONFLICT",
+                            $"The pre-change backup must include the staged core path ({ArchiveIO.ToArchivePath(relative)}). Include it on the Backups page and retry the core change.");
+                }
+            }
             _phase = ActivationPhase.Activating;
             Directory.CreateDirectory(_destination);
             WriteManifest();
-            foreach (var file in Directory.EnumerateFiles(_source, "*", SearchOption.AllDirectories).ToList())
+            foreach (var file in stagedFiles)
             {
                 var relative = NormalizeRelative(Path.GetRelativePath(_source, file));
                 var target = ResolveDestination(relative);
