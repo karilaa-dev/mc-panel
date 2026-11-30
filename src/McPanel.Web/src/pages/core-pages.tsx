@@ -146,7 +146,6 @@ export function DashboardPage() {
         </Section>
       </div>
     </section>
-    <Banner role="note" variant="secondary" icon={<AlertTriangleFilledIcon />} title="Trusted networks only" description="Keep this panel on a private network and use the documented private HTTPS setup for encrypted administration. Never expose the panel port to the Internet." />
   </Page>
 }
 

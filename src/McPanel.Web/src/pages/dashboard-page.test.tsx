@@ -18,18 +18,16 @@ describe("DashboardPage", () => {
     })
   })
 
-  it("shows Servers before host metrics, activity, and the network notice", async () => {
+  it("shows Servers before host metrics and activity", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(<MemoryRouter><QueryClientProvider client={client}><DashboardPage /></QueryClientProvider></MemoryRouter>)
 
     const servers = await screen.findByRole("heading", { name: "Servers" })
-    const notice = screen.getByRole("note")
     const metrics = screen.getByRole("group", { name: "Host metrics" })
     const activity = screen.getByText("Host activity")
-    expect(servers.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(notice).toHaveTextContent("Trusted networks only")
     expect(servers.compareDocumentPosition(metrics) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(servers.compareDocumentPosition(activity) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.queryByText("Trusted networks only")).not.toBeInTheDocument()
   })
   it("filters crashed servers and pending restarts while preserving roster order", async () => {
     const base = { kind: "Paper", version: "1.21", state: "Running", port: 25565, memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0, restartRequired: false, startOnBoot: true } as const
