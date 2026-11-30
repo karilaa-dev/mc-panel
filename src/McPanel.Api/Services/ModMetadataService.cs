@@ -17,7 +17,9 @@ namespace McPanel.Api.Services;
 public sealed class ModMetadataService(
     PanelPaths paths,
     IDbContextFactory<StateDbContext> stateFactory,
-    IOptions<PanelOptions> options)
+    IOptions<PanelOptions> options,
+    ExtensionIndexService? index = null,
+    ILogger<ModMetadataService>? logger = null)
 {
     public Task<IReadOnlyList<ModFileDto>> ListAsync(Guid serverId, CancellationToken cancellationToken) =>
         ListDirectoryAsync(serverId, plugin: false, cancellationToken);
@@ -51,7 +53,25 @@ public sealed class ModMetadataService(
                 ? await ReadPluginFileAsync(file, cancellationToken, server.Kind == ServerKind.Velocity)
                 : await ReadFileAsync(server.Kind, file, cancellationToken));
         }
-        return result;
+        if (index is null) return result;
+        // Attach the cached Modrinth identity and any available update. Reconciling here is local:
+        // it hashes only new or changed JARs and never contacts Modrinth.
+        try
+        {
+            var key = ExtensionIndexService.CompatibilityKey(server);
+            var rows = (await index.ReconcileAsync(serverId, cancellationToken))
+                .ToDictionary(x => x.FileName, StringComparer.Ordinal);
+            return result
+                .Select(file => rows.TryGetValue(file.FileName, out var row)
+                    ? file with { Modrinth = ExtensionIndexService.Identity(row, key) }
+                    : file)
+                .ToList();
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException and not PanelException)
+        {
+            logger?.LogWarning(exception, "Could not reconcile the extension index for server {ServerId}", serverId);
+            return result;
+        }
     }
 
     internal async Task<ModFileDto> ReadFileAsync(ServerKind kind, string path, CancellationToken cancellationToken)
@@ -65,7 +85,9 @@ public sealed class ModMetadataService(
             if (archive.Entries.Count > options.Value.MaxArchiveEntries)
                 return Invalid(info, "The JAR contains too many archive entries.");
             var manifest = await ReadManifestAsync(archive, cancellationToken);
-            return await ReadMetadataAsync(kind, info, archive, manifest, cancellationToken);
+            var result = await ReadMetadataAsync(kind, info, archive, manifest, cancellationToken);
+            var icon = await IconEntryAsync(archive, cancellationToken);
+            return result with { HasIcon = icon is not null, IconRevision = icon is null ? null : IconRevision(icon) };
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception) when (exception is InvalidDataException or JsonException or IOException or UnauthorizedAccessException or TomlException)
@@ -106,6 +128,129 @@ public sealed class ModMetadataService(
             return Invalid(info, CleanMessage(exception.Message));
         }
     }
+
+    internal const long MaximumIconBytes = 1024 * 1024;
+
+    /// <summary>
+    /// The logo a mod JAR names in its own metadata: Fabric's <c>icon</c> (the largest size when it
+    /// lists several) or a Forge or NeoForge <c>logoFile</c>. Only a PNG or JPEG entry that exists
+    /// and fits the size limit counts. Unreadable metadata simply has no icon.
+    /// </summary>
+    internal async Task<ZipArchiveEntry?> IconEntryAsync(ZipArchive archive, CancellationToken cancellationToken)
+    {
+        foreach (var name in new[] { "fabric.mod.json", "quilt.mod.json", "META-INF/neoforge.mods.toml", "META-INF/mods.toml" })
+        {
+            var metadata = FindEntry(archive, name);
+            if (metadata is null) continue;
+            string? path;
+            try
+            {
+                var text = await ReadTextAsync(metadata, cancellationToken);
+                path = name.EndsWith(".json", StringComparison.Ordinal) ? JsonIconPath(text) : TomlIconPath(text);
+            }
+            catch (Exception exception) when (exception is InvalidDataException or JsonException or TomlException or DecoderFallbackException or IOException)
+            {
+                continue;
+            }
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            path = path.Replace('\\', '/').TrimStart('/');
+            if (!(path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
+                  path.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                  path.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase))) continue;
+            var entry = FindEntry(archive, path);
+            if (entry is { Length: > 0 and <= MaximumIconBytes }) return entry;
+        }
+        return null;
+    }
+
+    private static string? JsonIconPath(string text)
+    {
+        using var json = JsonDocument.Parse(text);
+        var root = json.RootElement;
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        // Quilt keeps its metadata under quilt_loader.metadata.
+        if (root.TryGetProperty("quilt_loader", out var quilt) && quilt.ValueKind == JsonValueKind.Object &&
+            quilt.TryGetProperty("metadata", out var metadata) && metadata.ValueKind == JsonValueKind.Object)
+            root = metadata;
+        if (!root.TryGetProperty("icon", out var icon)) return null;
+        if (icon.ValueKind == JsonValueKind.String) return icon.GetString();
+        if (icon.ValueKind != JsonValueKind.Object) return null;
+        string? best = null;
+        var bestSize = 0;
+        foreach (var item in icon.EnumerateObject())
+        {
+            // Sizes are plain positive integers ("16", "128"); signs, spaces, separators and zero are not sizes.
+            if (item.Value.ValueKind != JsonValueKind.String ||
+                !int.TryParse(item.Name, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var size) ||
+                size <= 0 || size <= bestSize) continue;
+            best = item.Value.GetString();
+            bestSize = size;
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Changes whenever the logo's bytes do, even when the JAR keeps its name and size, so the
+    /// browser never shows a cached copy of other art.
+    /// </summary>
+    internal static string IconRevision(ZipArchiveEntry entry) =>
+        $"{entry.Crc32:x8}{entry.Length:x}";
+
+    private static string? TomlIconPath(string text)
+    {
+        var model = TomlSerializer.Deserialize<TomlTable>(text);
+        if (model is null) return null;
+        if (TomlValue(model, "mods") is TomlTableArray mods)
+            foreach (var mod in mods)
+                if (ValueString(TomlValue(mod, "logoFile")) is { Length: > 0 } logo) return logo;
+        return ValueString(TomlValue(model, "logoFile"));
+    }
+
+    /// <summary>
+    /// The logo embedded in one installed mod JAR, read with the inventory's confinement rules. The
+    /// bytes must look like a PNG or JPEG; anything else is reported as missing.
+    /// </summary>
+    public async Task<(byte[] Content, string ContentType)> ReadIconAsync(
+        Guid serverId, string fileName, CancellationToken cancellationToken)
+    {
+        await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
+        {
+            var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
+                ?? throw PanelProblems.NotFound("Server");
+            if (server.Kind is not (ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge))
+                throw PanelProblems.Validation("Mods are available only for Fabric, Forge, and NeoForge servers.");
+        }
+        var path = ExtensionDirectory.Target(IconResolver, paths.Instance(serverId), "mods", fileName, null);
+        var info = new FileInfo(path);
+        if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)
+            throw PanelProblems.NotFound("Mod icon");
+        try
+        {
+            using var archive = ZipFile.OpenRead(path);
+            if (archive.Entries.Count > options.Value.MaxArchiveEntries) throw PanelProblems.NotFound("Mod icon");
+            var entry = await IconEntryAsync(archive, cancellationToken) ?? throw PanelProblems.NotFound("Mod icon");
+            await using var stream = entry.Open();
+            using var buffer = new MemoryStream((int)entry.Length);
+            var chunk = new byte[16 * 1024];
+            int read;
+            while ((read = await stream.ReadAsync(chunk, cancellationToken)) > 0)
+            {
+                buffer.Write(chunk, 0, read);
+                if (buffer.Length > MaximumIconBytes) throw PanelProblems.NotFound("Mod icon");
+            }
+            var content = buffer.ToArray();
+            var type = content is [0x89, 0x50, 0x4E, 0x47, ..] ? "image/png"
+                : content is [0xFF, 0xD8, 0xFF, ..] ? "image/jpeg"
+                : null;
+            return type is null ? throw PanelProblems.NotFound("Mod icon") : (content, type);
+        }
+        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            throw PanelProblems.NotFound("Mod icon");
+        }
+    }
+
+    private static readonly SafePathResolver IconResolver = new();
 
     private async Task<ModFileDto> ReadMetadataAsync(
         ServerKind kind,

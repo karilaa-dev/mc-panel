@@ -255,6 +255,41 @@ public sealed class PlayerEntity
     public DateTimeOffset LastSeenAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
+/// <summary>
+/// The durable index of one top-level JAR in a server's mods/ or plugins/ folder. The file's
+/// size, modification time and SHA-512 decide whether a cached Modrinth identity still applies.
+/// </summary>
+public sealed class ExtensionFileEntity
+{
+    public Guid ServerId { get; set; }
+    [MaxLength(16)] public required string Folder { get; set; }
+    [MaxLength(255)] public required string FileName { get; set; }
+    public long Size { get; set; }
+    public DateTimeOffset ModifiedAt { get; set; }
+    [MaxLength(128)] public required string Sha512 { get; set; }
+    public DateTimeOffset IndexedAt { get; set; } = DateTimeOffset.UtcNow;
+    /// <summary>Null until Modrinth has been asked about this content. A null project afterward means unlisted.</summary>
+    public DateTimeOffset? IdentifiedAt { get; set; }
+    [MaxLength(64)] public string? ProjectId { get; set; }
+    [MaxLength(64)] public string? VersionId { get; set; }
+    [MaxLength(128)] public string? VersionNumber { get; set; }
+    [MaxLength(16)] public string? VersionType { get; set; }
+    public DateTimeOffset? VersionPublishedAt { get; set; }
+    public DateTimeOffset? CheckedAt { get; set; }
+    /// <summary>The loader and Minecraft version the last check filtered by. A result for other software is ignored.</summary>
+    [MaxLength(160)] public string? CheckedFor { get; set; }
+    [MaxLength(64)] public string? LatestVersionId { get; set; }
+    [MaxLength(128)] public string? LatestVersionNumber { get; set; }
+    [MaxLength(256)] public string? LatestVersionName { get; set; }
+    public DateTimeOffset? LatestPublishedAt { get; set; }
+    /// <summary>The newest available version the administrator has already been shown.</summary>
+    [MaxLength(64)] public string? SeenVersionId { get; set; }
+    /// <summary>The Modrinth project's icon. Null with a ProjectCheckedAt means the project has none.</summary>
+    [MaxLength(512)] public string? ProjectIconUrl { get; set; }
+    /// <summary>When the project's details were last read from Modrinth; null until then.</summary>
+    public DateTimeOffset? ProjectCheckedAt { get; set; }
+}
+
 public sealed class ConsoleLineEntity
 {
     public long Sequence { get; set; }

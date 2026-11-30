@@ -54,7 +54,8 @@ export function Modal({
       {trigger && <Dialog.Trigger render={trigger} />}
       <Dialog size={size} className={cn(centered, "flex max-h-[calc(100dvh-2rem)] flex-col sm:max-h-[calc(100dvh-8rem)]", className)}>
         <div data-slot="dialog-header" className="flex shrink-0 items-start gap-3 px-6 pt-6 pb-4">
-          {icon && <div className="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-lg">{icon}</div>}
+          {/* The slot sizes the row; icons are drawn at 40px so nothing is cropped (their own ring stays visible). */}
+          {icon && <div data-slot="dialog-icon" className="flex size-10 shrink-0 items-center justify-center">{icon}</div>}
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <Dialog.Title className="text-lg leading-snug font-semibold text-kumo-strong [overflow-wrap:anywhere]">{title}</Dialog.Title>
             {description && <Dialog.Description className="text-base text-pretty text-kumo-subtle">{description}</Dialog.Description>}

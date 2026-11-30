@@ -247,7 +247,42 @@ public sealed record ModDeclarationDto(
     string? Id, string? Name, string? Version, string? Description, IReadOnlyList<string> Authors);
 public sealed record ModFileDto(
     string FileName, long Size, string? MetadataFormat, ModParseStatus Status,
-    string? Message, string? License, IReadOnlyList<ModDeclarationDto> Mods);
+    string? Message, string? License, IReadOnlyList<ModDeclarationDto> Mods,
+    ExtensionIdentityDto? Modrinth = null)
+{
+    /// <summary>True when the JAR's own metadata names a PNG or JPEG logo the panel can serve.</summary>
+    public bool HasIcon { get; init; }
+    /// <summary>Changes with the logo's content; part of the icon URL so a cached copy is never stale.</summary>
+    public string? IconRevision { get; init; }
+}
+public enum ExtensionIdentityStatus { Pending, Identified, Unlisted }
+public sealed record ExtensionUpdateDto(
+    string VersionId, string VersionNumber, string? VersionName, DateTimeOffset? PublishedAt, bool Seen);
+public sealed record ExtensionIdentityDto(
+    ExtensionIdentityStatus Status, string? ProjectId, string? VersionId, string? VersionNumber,
+    DateTimeOffset? CheckedAt, ExtensionUpdateDto? Update)
+{
+    /// <summary>The Modrinth project's icon, once the panel has looked the project up.</summary>
+    public string? IconUrl { get; init; }
+}
+/// <summary>Update counts for the server's single extension folder (mods or plugins); Unseen drives the unread indicator.</summary>
+public sealed record ExtensionUpdatesDto(
+    string? Folder, int Available, int Unseen, int Pending, DateTimeOffset? CheckedAt);
+/// <summary>
+/// One update to apply: the installed file, the version offered for it and, optionally for a single
+/// update and required in a batch, the installed Modrinth version the administrator was shown.
+/// </summary>
+public sealed record ApplyExtensionUpdateRequest(string FileName, string VersionId, string? InstalledVersionId = null);
+/// <summary>A confirmed snapshot of updates, admitted in order in one request.</summary>
+public sealed record ApplyExtensionUpdatesRequest(IReadOnlyList<ApplyExtensionUpdateRequest>? Updates);
+public sealed record ExtensionUpdateAdmissionErrorDto(string Code, string Message);
+/// <summary>The outcome of admitting one requested update: its queued job, or why it was not queued.</summary>
+public sealed record ExtensionUpdateAdmissionDto(
+    string FileName, string VersionId, JobDto? Job, ExtensionUpdateAdmissionErrorDto? Error);
+public sealed record ExtensionUpdateAdmissionsDto(IReadOnlyList<ExtensionUpdateAdmissionDto> Results);
+/// <summary>One update the administrator was shown: the file and the version offered for it.</summary>
+public sealed record ExtensionUpdateSeenDto(string FileName, string VersionId);
+public sealed record MarkExtensionUpdatesSeenRequest(IReadOnlyList<ExtensionUpdateSeenDto> Updates);
 
 public sealed record InstallPluginFileRequest(string Path);
 public sealed record PluginInstallResultDto(
@@ -264,7 +299,7 @@ public sealed record ModrinthProjectDto(
 public sealed record ModrinthSearchDto(
     IReadOnlyList<ModrinthProjectDto> Projects, int Offset, int Limit, int Total);
 public sealed record InstalledModrinthVersionDto(
-    string VersionId, string VersionNumber, string FileName);
+    string VersionId, string VersionNumber, string FileName, DateTimeOffset? PublishedAt = null);
 public sealed record ModrinthDependencyDto(
     string Type, string? ProjectId, string? VersionId, string? FileName,
     string? ProjectTitle, string? ProjectUrl,
@@ -272,7 +307,10 @@ public sealed record ModrinthDependencyDto(
 public sealed record ModrinthVersionDto(
     string Id, string ProjectId, string Name, string VersionNumber, string VersionType,
     DateTimeOffset PublishedAt, IReadOnlyList<string> GameVersions, IReadOnlyList<string> Loaders,
-    string FileName, long FileSize, IReadOnlyList<ModrinthDependencyDto> Dependencies);
+    string FileName, long FileSize, IReadOnlyList<ModrinthDependencyDto> Dependencies)
+{
+    public IReadOnlyList<InstalledModrinthVersionDto> InstalledVersions { get; init; } = [];
+}
 
 public sealed record PrepareModrinthPackRequest(string VersionId);
 public sealed record ModpackOptionalFileDto(string Path, long Size);
@@ -293,11 +331,13 @@ public sealed record CreateModpackServerRequest(
 public sealed record InstallModrinthModRequest(
     string ProjectId,
     string VersionId,
-    IReadOnlyCollection<string>? SelectedDependencyProjectIds = null);
+    IReadOnlyCollection<string>? SelectedDependencyProjectIds = null,
+    bool Reinstall = false);
 public sealed record InstallModrinthPluginRequest(
     string ProjectId,
     string VersionId,
-    IReadOnlyCollection<string>? SelectedDependencyProjectIds = null);
+    IReadOnlyCollection<string>? SelectedDependencyProjectIds = null,
+    bool Reinstall = false);
 
 public enum ModpackChangeStatus { Added, Modified, Removed }
 public sealed record ModpackChangeDto(

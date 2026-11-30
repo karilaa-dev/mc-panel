@@ -139,7 +139,7 @@ export function ModpackPicker({ inspection, selectedOptionalFiles, onChange }: M
       onOpenChange={(open) => { if (!open && !prepare.isPending) setProject(undefined) }}
       onOpenChangeComplete={(open) => { if (!open) setSelectedVersionId("") }}
       dismissible={!prepare.isPending}
-      icon={dialogProject && <ModrinthProjectIcon project={dialogProject} />}
+      icon={dialogProject && <ModrinthProjectIcon project={dialogProject} size="sm" />}
       title={dialogProject?.title ?? "Choose modpack version"}
       description={<span className="line-clamp-2">{dialogProject?.description ?? "Select a compatible release, beta, or alpha version."}</span>}
       footer={<>

@@ -92,6 +92,14 @@ public static partial class ApiEndpoints
         api.MapGet("/servers/{id:guid}/players/{uuid}/inventory/backups/{backupId:guid}", (Guid id, string uuid, Guid backupId, PlayerInventoryService service, CancellationToken token) => service.PreviewBackupAsync(id, uuid, backupId, token));
         api.MapPost("/servers/{id:guid}/players/{uuid}/inventory/backups/{backupId:guid}/restore", (Guid id, string uuid, Guid backupId, RestorePlayerInventoryRequest request, PlayerInventoryService service, CancellationToken token) => service.RestoreAsync(id, uuid, backupId, request, token));
         api.MapGet("/servers/{id:guid}/mods", (Guid id, ModMetadataService service, CancellationToken token) => service.ListAsync(id, token));
+        api.MapGet("/servers/{id:guid}/mods/icon", async (Guid id, string? file, ModMetadataService service, HttpContext context, CancellationToken token) =>
+        {
+            var (content, type) = await service.ReadIconAsync(id, file ?? "", token);
+            // The client's URL carries the logo's revision, so a cached copy always matches it.
+            context.Response.Headers.CacheControl = "private, max-age=86400";
+            context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            return Results.File(content, type);
+        });
         api.MapPost("/servers/{id:guid}/mods/modrinth", async (
             Guid id, InstallModrinthModRequest request, ModrinthModInstallerService service,
             CancellationToken token) =>
@@ -108,6 +116,34 @@ public static partial class ApiEndpoints
             var job = await service.QueuePluginAsync(id, request, token);
             return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
         });
+        api.MapPost("/servers/{id:guid}/mods/updates", async (
+            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service,
+            CancellationToken token) =>
+        {
+            var job = await service.QueueUpdateAsync(id, false, request, token);
+            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
+        });
+        api.MapPost("/servers/{id:guid}/plugins/updates", async (
+            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service,
+            CancellationToken token) =>
+        {
+            var job = await service.QueueUpdateAsync(id, true, request, token);
+            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
+        });
+        // A confirmed snapshot is admitted in one request; admission continues if the browser disconnects.
+        api.MapPost("/servers/{id:guid}/mods/updates/batch", (
+            Guid id, ApplyExtensionUpdatesRequest request, ModrinthModInstallerService service,
+            CancellationToken token) => QueueExtensionUpdatesAsync(service, id, false, request, token));
+        api.MapPost("/servers/{id:guid}/plugins/updates/batch", (
+            Guid id, ApplyExtensionUpdatesRequest request, ModrinthModInstallerService service,
+            CancellationToken token) => QueueExtensionUpdatesAsync(service, id, true, request, token));
+        api.MapGet("/servers/{id:guid}/extension-updates", (
+            Guid id, ExtensionIndexService service, CancellationToken token) => service.SummaryAsync(id, token));
+        api.MapPost("/servers/{id:guid}/extension-updates/seen", (
+            Guid id, MarkExtensionUpdatesSeenRequest request, ExtensionIndexService service, CancellationToken token) =>
+            service.MarkSeenAsync(id, request?.Updates, token));
+        api.MapPost("/servers/{id:guid}/extension-updates/check", (
+            Guid id, ExtensionIndexService service, CancellationToken token) => service.RefreshAsync(id, true, token));
         api.MapPost("/servers/{id:guid}/plugins/upload", InstallPluginUploadAsync);
         api.MapPost("/servers/{id:guid}/plugins/files", (
             Guid id, InstallPluginFileRequest request, PluginFileInstallerService service, CancellationToken token) =>
@@ -245,6 +281,17 @@ public static partial class ApiEndpoints
         auth.MapPut("/password", async (HttpContext context, ChangePasswordRequest request, AdminAuthService service, CancellationToken token) => { await service.ChangePasswordAsync(context, request, token); return Results.NoContent(); }).RequireAuthorization();
     }
 
+    /// <summary>
+    /// Returns each file's admission. A browser that disconnects gets no response, but admission of
+    /// the accepted snapshot keeps running; its jobs appear in Activity.
+    /// </summary>
+    private static async Task<IResult> QueueExtensionUpdatesAsync(
+        ModrinthModInstallerService service, Guid id, bool plugin, ApplyExtensionUpdatesRequest request, CancellationToken token)
+    {
+        try { return Results.Ok(await service.QueueUpdatesAsync(id, plugin, request, token)); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return Results.Empty; }
+    }
+
     private static async Task<IResult> HandleActionAsync(Guid id, string action, HttpRequest request, ProcessSupervisor supervisor, ServerInstallerService installer, CancellationToken token)
     {
         var confirm = false;
@@ -294,6 +341,7 @@ public static partial class ApiEndpoints
                 await db.Schedules.Where(x => x.ServerId == id).ExecuteDeleteAsync(token);
                 await db.Players.Where(x => x.ServerId == id).ExecuteDeleteAsync(token);
                 await db.Backups.Where(x => x.ServerId == id).ExecuteDeleteAsync(token);
+                await db.ExtensionFiles.Where(x => x.ServerId == id).ExecuteDeleteAsync(token);
                 await gate.RemoveMembershipsForDeleteAsync(db, id, token);
                 db.Servers.Remove(server);
                 await db.SaveChangesAsync(token);

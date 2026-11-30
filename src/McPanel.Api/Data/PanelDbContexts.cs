@@ -20,6 +20,7 @@ public sealed class StateDbContext(DbContextOptions<StateDbContext> options) : D
     public DbSet<AuditEventEntity> AuditEvents => Set<AuditEventEntity>();
     public DbSet<ScheduleRunEntity> ScheduleRuns => Set<ScheduleRunEntity>();
     public DbSet<RecoveryPointEntity> RecoveryPoints => Set<RecoveryPointEntity>();
+    public DbSet<ExtensionFileEntity> ExtensionFiles => Set<ExtensionFileEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -44,6 +45,7 @@ public sealed class StateDbContext(DbContextOptions<StateDbContext> options) : D
         modelBuilder.Entity<IncidentEntity>().HasIndex(x => new { x.Code, x.ServerId });
         modelBuilder.Entity<AuditEventEntity>().HasIndex(x => x.Timestamp);
         modelBuilder.Entity<ScheduleRunEntity>().HasIndex(x => new { x.ScheduleId, x.StartedAt });
+        modelBuilder.Entity<ExtensionFileEntity>().HasKey(x => new { x.ServerId, x.Folder, x.FileName });
         ConfigureUtcTimestamps(modelBuilder);
     }
 

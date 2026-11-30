@@ -585,6 +585,64 @@ export interface ModFileDto {
   message?: string | null
   license?: string | null
   mods: ModDeclarationDto[]
+  /** The cached Modrinth identity of this file, when the panel has indexed it. */
+  modrinth?: ExtensionIdentityDto | null
+  /** True when the JAR's metadata names a PNG or JPEG logo, served by `api.modIconUrl`. */
+  hasIcon?: boolean
+  /** Changes with the embedded logo's bytes; part of the icon URL so the browser cache never shows old art. */
+  iconRevision?: string | null
+}
+
+export type ExtensionIdentityStatus = "Pending" | "Identified" | "Unlisted"
+
+export interface ExtensionUpdateDto {
+  versionId: string
+  versionNumber: string
+  versionName?: string | null
+  publishedAt?: string | null
+  /** False until the administrator has opened the list since this update was found. */
+  seen: boolean
+}
+
+export interface ExtensionIdentityDto {
+  status: ExtensionIdentityStatus
+  projectId?: string | null
+  versionId?: string | null
+  versionNumber?: string | null
+  checkedAt?: string | null
+  update?: ExtensionUpdateDto | null
+  /** The Modrinth project's icon, once looked up. */
+  iconUrl?: string | null
+}
+
+/** One update to apply: the file, the version offered for it and the installed version that was shown. */
+export interface ApplyExtensionUpdateDto {
+  fileName: string
+  versionId: string
+  installedVersionId: string
+}
+
+/** One requested update's admission: its queued job, or why it was not queued. */
+export interface ExtensionUpdateAdmissionDto {
+  fileName: string
+  versionId: string
+  job: JobDto | null
+  error: { code: string; message: string } | null
+}
+
+/** One update shown to the administrator: the file and the version offered for it. */
+export interface ExtensionUpdateSeenDto {
+  fileName: string
+  versionId: string
+}
+
+/** Update counts for the server's mods or plugins folder. `unseen` drives the unread indicator. */
+export interface ExtensionUpdatesDto {
+  folder?: "mods" | "plugins" | null
+  available: number
+  unseen: number
+  pending: number
+  checkedAt?: string | null
 }
 
 export interface PluginInstallResultDto {
@@ -636,6 +694,8 @@ export interface ModrinthDependencyDto {
     versionId: string
     versionNumber: string
     fileName: string
+    /** When the installed version was published, when known. */
+    publishedAt?: string | null
   }>
 }
 
@@ -650,6 +710,7 @@ export interface ModrinthVersionDto {
   loaders: string[]
   fileName: string
   fileSize: number
+  installedVersions?: ModrinthDependencyDto["installedVersions"]
   dependencies: ModrinthDependencyDto[]
 }
 

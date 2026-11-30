@@ -93,7 +93,9 @@ public sealed class SoftwareActivationService(
         {
             var name = Path.GetFileName(directory);
             if (name.StartsWith("software-rollback-", StringComparison.Ordinal) ||
-                name.StartsWith("backup-restore-", StringComparison.Ordinal)) continue;
+                name.StartsWith("backup-restore-", StringComparison.Ordinal) ||
+                (name.StartsWith(ExtensionReplacement.Prefix, StringComparison.Ordinal) &&
+                 !name.StartsWith(ExtensionReplacement.CleanupPrefix, StringComparison.Ordinal))) continue;
             try { Directory.Delete(directory, true); }
             catch (Exception exception) { logger.LogWarning(exception, "Could not remove stale staging directory {StagingDirectory}", directory); }
         }

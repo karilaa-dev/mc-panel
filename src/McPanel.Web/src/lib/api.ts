@@ -13,6 +13,10 @@ import type {
   IconLibraryItemDto,
   JavaRuntimeDto,
   JobDto,
+  ExtensionUpdateSeenDto,
+  ApplyExtensionUpdateDto,
+  ExtensionUpdateAdmissionDto,
+  ExtensionUpdatesDto,
   ModFileDto,
   PluginInstallResultDto,
   ModpackChangesDto,
@@ -363,20 +367,46 @@ export const api = {
     projectId: string,
     versionId: string,
     selectedDependencyProjectIds: string[] = [],
+    reinstall = false,
   ) =>
     request<JobDto>(`${serverPath(id)}/mods/modrinth`, {
       method: "POST",
-      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds }),
+      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall }),
     }),
   installModrinthPlugin: (
     id: string,
     projectId: string,
     versionId: string,
     selectedDependencyProjectIds: string[] = [],
+    reinstall = false,
   ) =>
     request<JobDto>(`${serverPath(id)}/plugins/modrinth`, {
       method: "POST",
-      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds }),
+      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall }),
+    }),
+  /** The logo a mod JAR embeds; only meaningful when the inventory reports `hasIcon`. */
+  modIconUrl: (id: string, fileName: string, revision: string) =>
+    `${API_BASE}${serverPath(id)}/mods/icon?file=${encodeURIComponent(fileName)}&v=${encodeURIComponent(revision)}`,
+  extensionUpdates: (id: string) =>
+    request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates`),
+  /** Records the updates that were shown, by file and offered version; anything found since stays unread. */
+  markExtensionUpdatesSeen: (id: string, updates: ExtensionUpdateSeenDto[]) =>
+    request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates/seen`, {
+      method: "POST",
+      body: JSON.stringify({ updates }),
+    }),
+  checkExtensionUpdates: (id: string) =>
+    request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates/check`, { method: "POST" }),
+  applyExtensionUpdate: (id: string, kind: "mod" | "plugin", update: ApplyExtensionUpdateDto) =>
+    request<JobDto>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/updates`, {
+      method: "POST",
+      body: JSON.stringify(update),
+    }),
+  /** Admits a confirmed snapshot in one request; each file gets its own job or error, in order. */
+  applyExtensionUpdates: (id: string, kind: "mod" | "plugin", updates: ApplyExtensionUpdateDto[]) =>
+    request<{ results: ExtensionUpdateAdmissionDto[] }>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/updates/batch`, {
+      method: "POST",
+      body: JSON.stringify({ updates }),
     }),
   modpackChanges: (id: string) =>
     request<ModpackChangesDto>(`${serverPath(id)}/modpack/changes`),

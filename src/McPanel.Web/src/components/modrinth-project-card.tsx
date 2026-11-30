@@ -26,11 +26,22 @@ function relativeDate(value?: string | null) {
   return months === 1 ? "Last month" : `${months} months ago`
 }
 
-export function ModrinthProjectIcon({ project, large = false }: { project: ModrinthProjectDto; large?: boolean }) {
+export type ProjectIconSize = "sm" | "md" | "lg"
+
+/** Box, corner and fallback glyph per size. `sm` fills a dialog's 40px icon slot exactly. */
+const projectIconSizes: Record<ProjectIconSize, { box: string; glyph: number }> = {
+  sm: { box: "size-10 rounded-lg", glyph: 20 },
+  md: { box: "size-16 rounded-xl", glyph: 24 },
+  lg: { box: "size-24 rounded-xl", glyph: 32 },
+}
+
+export function ModrinthProjectIcon({ project, size = "md" }: { project: ModrinthProjectDto; size?: ProjectIconSize }) {
+  const { box, glyph } = projectIconSizes[size]
   return (
-    <Avatar.Root data-slot="avatar" className={cn("flex shrink-0 items-center justify-center overflow-hidden rounded-xl bg-kumo-recessed text-kumo-subtle ring ring-kumo-hairline", large ? "size-24" : "size-16")}>
-      {project.iconUrl && <Avatar.Image className="size-full object-cover" src={project.iconUrl} alt="" />}
-      <Avatar.Fallback delay={project.iconUrl ? 500 : undefined}><PackageIcon size={large ? 32 : 24} /></Avatar.Fallback>
+    <Avatar.Root data-slot="avatar" data-size={size} className={cn("flex shrink-0 items-center justify-center overflow-hidden bg-kumo-recessed text-kumo-subtle ring ring-kumo-hairline", box)}>
+      {/* Contain-fit: a wide or tall icon is shown whole, never cropped to the square. */}
+      {project.iconUrl && <Avatar.Image className="size-full object-contain" src={project.iconUrl} alt="" />}
+      <Avatar.Fallback delay={project.iconUrl ? 500 : undefined}><PackageIcon size={glyph} /></Avatar.Fallback>
     </Avatar.Root>
   )
 }
@@ -81,7 +92,7 @@ export function ModrinthProjectCard({ project, view = "list", selected = false, 
       <div className="flex h-44 shrink-0 items-center justify-center overflow-hidden bg-kumo-recessed">
         {project.featuredGalleryUrl
           ? <img className="size-full object-cover" src={project.featuredGalleryUrl} alt="" loading="lazy" />
-          : <ModrinthProjectIcon project={project} large />}
+          : <ModrinthProjectIcon project={project} size="lg" />}
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
         <div className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-3">
@@ -101,7 +112,7 @@ export function ModrinthProjectCard({ project, view = "list", selected = false, 
 
   return <LayerCard {...interaction} data-modrinth-card="list" className={cn("h-48 p-4 sm:h-32", interactiveCard, selected && "ring-2 ring-kumo-brand")}>
     <div className="grid h-full grid-cols-[auto_minmax(0,1fr)] items-start gap-4 sm:grid-cols-[auto_minmax(0,3fr)_minmax(9rem,1fr)]">
-      <ModrinthProjectIcon project={project} large />
+      <ModrinthProjectIcon project={project} size="lg" />
       <div className="flex min-w-0 flex-col gap-1.5">
         {heading}
         <p className="line-clamp-2 h-[2lh] text-sm text-kumo-subtle">{project.description}</p>

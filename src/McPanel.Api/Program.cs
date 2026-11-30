@@ -123,6 +123,7 @@ builder.Services.AddSingleton<ProcessSupervisor>(); builder.Services.AddHostedSe
 builder.Services.AddSingleton<IServerProcessStatus>(sp => sp.GetRequiredService<ProcessSupervisor>());
 builder.Services.AddSingleton<HostMetricsService>(); builder.Services.AddHostedService(sp => sp.GetRequiredService<HostMetricsService>());
 builder.Services.AddSingleton<SchedulerService>(); builder.Services.AddHostedService(sp => sp.GetRequiredService<SchedulerService>());
+builder.Services.AddSingleton<ExtensionIndexService>(); builder.Services.AddHostedService<ExtensionUpdateMonitor>();
 builder.Services.AddSingleton<ModrinthService>(); builder.Services.AddSingleton<ModpackService>(); builder.Services.AddSingleton<ModrinthModInstallerService>(); builder.Services.AddSingleton<PluginFileInstallerService>();
 builder.Services.AddSingleton<ServerInstallerService>(); builder.Services.AddSingleton<PropertiesService>(); builder.Services.AddSingleton<ServerIconService>(); builder.Services.AddSingleton<FileManagerService>(); builder.Services.AddSingleton<ModMetadataService>();
 builder.Services.AddSingleton<ServerSoftwareService>();
@@ -252,6 +253,11 @@ static async Task InitializeAsync(IServiceProvider services)
             .RecoverInterruptedRestoresAsync(state, CancellationToken.None);
         var unrecoveredActivations = await scope.ServiceProvider.GetRequiredService<SoftwareActivationService>()
             .RecoverInterruptedAsync(state, CancellationToken.None);
+        await ExtensionReplacement.RecoverInterruptedAsync(
+            scope.ServiceProvider.GetRequiredService<PanelPaths>(), state,
+            scope.ServiceProvider.GetService<InstancePermissionService>(),
+            scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger<ModrinthModInstallerService>(),
+            CancellationToken.None);
         var staleJobs = await state.Jobs.Where(JobLifecycle.Active).ToListAsync();
         foreach (var job in staleJobs) { job.State = JobState.Interrupted; job.Progress = 100; job.Message = "Interrupted"; job.Error = "The panel restarted before this operation completed."; }
         var interruptedUpdates = await state.Servers.Where(x => x.State == ServerState.Updating).ToListAsync();

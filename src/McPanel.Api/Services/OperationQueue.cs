@@ -24,6 +24,9 @@ public sealed class OperationQueue(
         FullMode = BoundedChannelFullMode.Wait, SingleReader = false, SingleWriter = false
     });
 
+    /// <summary>Signals host shutdown; work admitted on behalf of a request that may disconnect stops only on this.</summary>
+    public CancellationToken Stopping => lifetime.ApplicationStopping;
+
     public static JobEntity CreatePending(string type, Guid? serverId, string? clientRequestId = null) => new()
     {
         Id = Guid.NewGuid(), Type = type, ServerId = serverId, Message = "Waiting to run",
@@ -31,23 +34,29 @@ public sealed class OperationQueue(
     };
 
     public async Task<JobDto> HandoffCommittedAsync(JobEntity job,
-        Func<IServiceProvider, Guid, CancellationToken, Task> action, CancellationToken cancellationToken, IDisposable? unclaimedResource = null)
+        Func<IServiceProvider, Guid, CancellationToken, Task> action, CancellationToken cancellationToken, IDisposable? unclaimedResource = null,
+        TaskCompletionSource? finished = null)
     {
         try
         {
             // The database row is authoritative. Cancellation of the HTTP request after commit
             // must not make a successfully-created server look like it never existed.
             if (unclaimedResource is not null)
-            {
                 _stagedInputs[job.Id] = unclaimedResource;
-                // Cancellation can commit after the row is created and before ownership is registered here.
-                if (await GetAsync(job.Id, lifetime.ApplicationStopping) is { State: JobState.Canceled } canceled)
-                {
-                    ReleaseStagedInput(job.Id);
-                    return canceled;
-                }
+            // A job may be canceled between admission and handoff, including while waiting for
+            // an earlier batch entry. The worker's claim checks again for cancellation after this read.
+            if (await GetAsync(job.Id, lifetime.ApplicationStopping) is { State: JobState.Canceled } canceled)
+            {
+                ReleaseStagedInput(job.Id);
+                return canceled;
             }
-            await _channel.Writer.WriteAsync(new QueuedOperation(job.Id, action), lifetime.ApplicationStopping);
+            await _channel.Writer.WriteAsync(new QueuedOperation(job.Id, action, finished), lifetime.ApplicationStopping);
+        }
+        catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+        {
+            ReleaseStagedInput(job.Id);
+            // Startup reconciles the committed, unclaimed job as interrupted.
+            return Map(job);
         }
         catch (Exception exception)
         {
@@ -56,7 +65,9 @@ public sealed class OperationQueue(
             job.State = JobState.Failed;
             job.Progress = 100;
             job.Message = "Queue handoff failed";
-            job.Error = "The server was created, but its installation could not be queued. Retry from this committed server record.";
+            job.Error = job.Type is "Install" or "InstallModpack" or "GateInstall"
+                ? "The server was created, but its installation could not be queued. Retry from this committed server record."
+                : "The operation could not be queued. Check Activity before retrying.";
             job.UpdatedAt = DateTimeOffset.UtcNow;
             try
             {
@@ -70,6 +81,12 @@ public sealed class OperationQueue(
             }
         }
         var dto = Map(job);
+        // A delayed batch job may already have been canceled while it was waiting for its turn.
+        if (finished is not null)
+        {
+            await PublishCurrentAsync(job.Id, cancellationToken);
+            return dto;
+        }
         try { await audience.PublishAsync(group => hub.Clients.Group(group).SendAsync("JobUpdated", dto, cancellationToken), cancellationToken); }
         catch (Exception exception) { logger.LogDebug(exception, "Could not broadcast job {JobId}", job.Id); }
         return dto;
@@ -97,6 +114,21 @@ public sealed class OperationQueue(
             await db.SaveChangesAsync(cancellationToken);
         }
         return await HandoffCommittedAsync(job, action, cancellationToken);
+    }
+
+    /// <summary>
+    /// Records a queued job without handing it to a worker yet; the caller hands it off later with
+    /// <see cref="HandoffCommittedAsync"/>. Until then it waits as Queued and can be canceled.
+    /// </summary>
+    public async Task<(JobEntity Job, JobDto Dto)> CreateQueuedAsync(
+        string type, Guid? serverId, string? inputJson, CancellationToken cancellationToken)
+    {
+        var job = CreatePending(type, serverId);
+        job.InputJson = inputJson;
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        db.Jobs.Add(job);
+        await db.SaveChangesAsync(cancellationToken);
+        return (job, Map(job));
     }
 
     public async Task<JobDto> RunImmediatelyAsync(string type, Guid serverId,
@@ -201,6 +233,7 @@ public sealed class OperationQueue(
             finally
             {
                 _activeCancellation.TryRemove(item.JobId, out _);
+                item.Finished?.TrySetResult();
                 ReleaseStagedInput(item.JobId);
             }
         }
@@ -286,5 +319,6 @@ public sealed class OperationQueue(
     public static bool IsTerminal(JobState state) => JobLifecycle.IsTerminal(state);
     private static JobDto Map(JobEntity job) => new(job.Id, job.Type, job.State, job.Progress, job.Message, job.Error, job.ServerId,
         job.CreatedAt, job.UpdatedAt, JobLifecycle.CanCancel(job), JobLifecycle.CanRetry(job), job.RetryOf);
-    private sealed record QueuedOperation(Guid JobId, Func<IServiceProvider, Guid, CancellationToken, Task> Action);
+    private sealed record QueuedOperation(Guid JobId, Func<IServiceProvider, Guid, CancellationToken, Task> Action,
+        TaskCompletionSource? Finished);
 }

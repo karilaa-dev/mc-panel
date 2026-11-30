@@ -79,14 +79,50 @@ function statusTone(state: ServerSummaryDto["state"]) {
 /** Kumo draws sidebar icons at 16px and 40% opacity, which leaves Tabler's padded glyphs faint beside the labels. */
 const navigationIcon = "size-4.5 shrink-0 text-kumo-subtle transition-colors group-hover/menu-button:text-kumo-default group-data-[active]/menu-button:text-kumo-default"
 
-function NavigationLink({ item, href }: { item: NavigationItem; href: string }) {
+/**
+ * A page link. `unread` marks news on that page, such as Modrinth updates nobody has looked at
+ * yet; the dot sits on the icon so it stays in place when the sidebar collapses to icons.
+ */
+function NavigationLink({ item, href, unread }: { item: NavigationItem; href: string; unread?: string }) {
   const { pathname } = useLocation()
   const active = href === "/" ? pathname === "/" : pathname === href
+  const icon = unread
+    ? <span className="relative flex shrink-0">
+      <item.icon className={navigationIcon} />
+      <span
+        aria-hidden="true"
+        data-testid="unread-indicator"
+        className={cn(
+          "absolute -top-px -right-px size-2 rounded-full bg-kumo-brand ring-2 ring-(--sidebar-bg)",
+          "group-hover/menu-button:ring-(--sidebar-active-bg) group-focus-visible/menu-button:ring-(--sidebar-active-bg) group-data-[active]/menu-button:ring-(--sidebar-active-bg)",
+        )}
+      />
+    </span>
+    : <item.icon className={navigationIcon} />
   return (
-    <Sidebar.MenuButton className="aria-[current=page]:font-semibold" icon={<item.icon className={navigationIcon} />} href={href} itemId={href} active={active} tooltip={item.label} aria-current={active ? "page" : undefined}>
+    <Sidebar.MenuButton className="aria-[current=page]:font-semibold" icon={icon} href={href} itemId={href} active={active} tooltip={unread ? `${item.label} · ${unread}` : item.label} aria-current={active ? "page" : undefined} aria-description={unread}>
       {item.label}
     </Sidebar.MenuButton>
   )
+}
+
+/** Unread Modrinth updates for the server's mods or plugins, checked by the panel even with no browser open. */
+function useExtensionUpdateNotice(server?: ServerSummaryDto) {
+  const folder = server ? extensionFolder(server) : undefined
+  const { data } = useQuery({
+    queryKey: ["extension-updates", server?.id ?? ""],
+    queryFn: () => api.extensionUpdates(server!.id),
+    enabled: Boolean(folder),
+    refetchInterval: 60_000,
+  })
+  if (!folder || !data?.unseen) return undefined
+  return { path: `/${folder}`, label: `${data.unseen} new ${data.unseen === 1 ? "update" : "updates"}` }
+}
+
+function extensionFolder(server: ServerSummaryDto) {
+  if (["Fabric", "Forge", "NeoForge"].includes(server.kind)) return "mods"
+  if (server.kind === "Paper" || server.kind === "Velocity") return "plugins"
+  return undefined
 }
 
 /** A roster row. The status dot sits on the avatar so it stays put when the sidebar collapses to icons. */
@@ -189,6 +225,7 @@ function AppSidebar({ servers, serversLoading, currentServer, serverId }: { serv
   // Type-specific pages only mount once the server's kind is known, so scroll again when it arrives.
   const serverKind = currentServer?.kind
   useEffect(() => { scrollItemIntoView(pathname) }, [pathname, serverKind, scrollItemIntoView])
+  const updateNotice = useExtensionUpdateNotice(currentServer)
 
   return (
     <Sidebar
@@ -220,7 +257,7 @@ function AppSidebar({ servers, serversLoading, currentServer, serverId }: { serv
               {currentServer?.name ?? (serversLoading ? <SkeletonLine className="my-[5px] h-2.5 w-24 rounded-full" /> : "Server")}
             </Sidebar.GroupLabel>
             <Sidebar.Menu>
-              {serverNavigation(currentServer).map((item) => <NavigationLink key={item.path} item={item} href={`/servers/${serverId}${item.path}`} />)}
+              {serverNavigation(currentServer).map((item) => <NavigationLink key={item.path} item={item} href={`/servers/${serverId}${item.path}`} unread={updateNotice?.path === item.path ? updateNotice.label : undefined} />)}
             </Sidebar.Menu>
           </Sidebar.Group>
         )}

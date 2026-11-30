@@ -447,6 +447,8 @@ public sealed partial class ApiValidationRegressionTests : IAsyncLifetime
         {
             await original.Admins.ExecuteUpdateAsync(update => update.SetProperty(x => x.LastConsoleSequence, 1234));
             await original.Servers.ExecuteUpdateAsync(update => update.SetProperty(x => x.RecoveryRequired, true).SetProperty(x => x.State, ServerState.Error));
+            original.ExtensionFiles.Add(new ExtensionFileEntity { ServerId = _serverId, Folder = "plugins", FileName = "private.jar", Sha512 = new string('a', 128) });
+            await original.SaveChangesAsync();
         }
         var recovery = _factory.Services.GetRequiredService<RecoveryBundleService>();
         var job = await recovery.QueueAsync(default);
@@ -464,6 +466,8 @@ public sealed partial class ApiValidationRegressionTests : IAsyncLifetime
         Assert.Equal(environment, await File.ReadAllTextAsync(Path.Combine(config, "mcpanel.env")));
         await using var restoredDb = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={Path.Combine(restored, "state.db")};Pooling=False").Options);
         Assert.Empty(await restoredDb.Servers.ToListAsync());
+        Assert.Empty(await restoredDb.ExtensionFiles.ToListAsync());
+        Assert.Single(await db.ExtensionFiles.ToListAsync());
         Assert.Equal(0, (await restoredDb.Admins.SingleAsync()).LastConsoleSequence);
         Assert.Empty(await db.Backups.ToListAsync());
         Assert.True((await db.Servers.SingleAsync()).RecoveryRequired);

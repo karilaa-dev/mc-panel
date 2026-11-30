@@ -59,7 +59,7 @@ public static class OperationalEndpoints
         api.MapGet("/audit", async (IDbContextFactory<StateDbContext> factory, CancellationToken token) =>
         { await using var db = await factory.CreateDbContextAsync(token); return await db.AuditEvents.AsNoTracking().OrderByDescending(x => x.Timestamp).Take(200).ToListAsync(token); });
         api.MapPost("/servers/{id:guid}/recover", async (Guid id, IDbContextFactory<StateDbContext> factory, AsyncKeyedLock keyedLock,
-            BackupService backups, SoftwareActivationService software, ProcessSupervisor supervisor, PanelPaths paths, ILoggerFactory loggers, CancellationToken token) =>
+            BackupService backups, SoftwareActivationService software, ProcessSupervisor supervisor, PanelPaths paths, ILoggerFactory loggers, InstancePermissionService permissions, CancellationToken token) =>
         {
             using var serverLock = await keyedLock.AcquireAsync(id, token);
             if (supervisor.IsRunning(id)) throw PanelProblems.Conflict("SERVER_NOT_STOPPED", "Stop the workload before attempting recovery.");
@@ -67,6 +67,7 @@ public static class OperationalEndpoints
             await ServerImportService.RecoverInterruptedActivationsAsync(paths, db, loggers.CreateLogger<ServerImportService>(), token, id);
             await backups.RecoverInterruptedRestoresAsync(db, token, id);
             await software.RecoverInterruptedAsync(db, token, id);
+            await ExtensionReplacement.RecoverInterruptedAsync(paths, db, permissions, loggers.CreateLogger<ModrinthModInstallerService>(), token, id);
             var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == id, token) ?? throw PanelProblems.NotFound("Server");
             if (server.RecoveryRequired) throw PanelProblems.Conflict("RECOVERY_REQUIRED", server.RecoveryReason ?? "Recovery still requires repair. Artifacts were preserved.");
             return Results.Ok(new { recovered = true });

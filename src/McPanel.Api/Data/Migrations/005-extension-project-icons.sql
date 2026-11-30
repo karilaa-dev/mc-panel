@@ -1,0 +1,2 @@
+ALTER TABLE ExtensionFiles ADD COLUMN ProjectIconUrl TEXT NULL;
+ALTER TABLE ExtensionFiles ADD COLUMN ProjectCheckedAt INTEGER NULL;
