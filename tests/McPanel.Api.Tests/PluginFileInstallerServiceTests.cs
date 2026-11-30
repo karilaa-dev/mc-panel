@@ -120,6 +120,58 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
         Assert.False(File.Exists(Path.Combine(fixture.Root, "plugins", "motd-2.jar")));
     }
 
+    [Fact]
+    public async Task A_collision_lists_its_replacements_and_only_a_matching_confirmation_replaces_them()
+    {
+        var fixture = await CreateAsync(ServerKind.Paper);
+        var installed = Path.Combine(fixture.Root, "plugins", "motd.jar");
+        CreateJar(installed, ("plugin.yml", PaperDescriptor));
+        var installedHash = await ExtensionDirectory.Sha512Async(installed, CancellationToken.None);
+        const string newer = "name: Motd\nversion: 2.0\nmain: example.Motd\n";
+
+        var conflict = await Assert.ThrowsAsync<PanelException>(() => fixture.Installer.InstallUploadAsync(fixture.ServerId,
+            FormFile("motd-paper.jar", ("plugin.yml", newer)), CancellationToken.None));
+        Assert.Equal("PLUGIN_ALREADY_INSTALLED", conflict.Code);
+        var replacement = Assert.Single((IReadOnlyList<ExtensionReplacementDto>)conflict.Extensions!["replacements"]!);
+        Assert.Equal(new ExtensionReplacementFileDto("motd.jar", "Motd", "1.0"), replacement.Installed);
+        Assert.Equal(new ExtensionReplacementFileDto("motd-paper.jar", "Motd", "2.0"), replacement.Incoming);
+        Assert.Equal(installedHash, replacement.InstalledSha512);
+        Assert.Contains("motd.jar", conflict.Detail);
+
+        // A confirmation for other content is not a confirmation of this file.
+        await Assert.ThrowsAsync<PanelException>(() => fixture.Installer.InstallUploadAsync(fixture.ServerId,
+            FormFile("motd-paper.jar", ("plugin.yml", newer)), CancellationToken.None, [new("motd.jar", new string('0', 128), replacement.IncomingSha512)]));
+        Assert.True(File.Exists(installed));
+        // Nor is a confirmation of this file for another incoming JAR, nor one without the incoming content.
+        await Assert.ThrowsAsync<PanelException>(() => fixture.Installer.InstallUploadAsync(fixture.ServerId,
+            FormFile("motd-paper.jar", ("plugin.yml", newer + "description: changed\n")), CancellationToken.None,
+            [new("motd.jar", installedHash, replacement.IncomingSha512)]));
+        var missing = await Assert.ThrowsAsync<PanelException>(() => fixture.Installer.InstallUploadAsync(fixture.ServerId,
+            FormFile("motd-paper.jar", ("plugin.yml", newer)), CancellationToken.None, [new("motd.jar", installedHash)]));
+        Assert.Equal("VALIDATION_FAILED", missing.Code);
+        Assert.True(File.Exists(installed));
+
+        var result = await fixture.Installer.InstallUploadAsync(fixture.ServerId,
+            FormFile("motd-paper.jar", ("plugin.yml", newer)), CancellationToken.None, [new("motd.jar", installedHash, replacement.IncomingSha512)]);
+        Assert.False(result.AlreadyInstalled);
+        Assert.Equal(["motd.jar"], result.ReplacedFiles);
+        Assert.False(File.Exists(installed));
+        Assert.True(File.Exists(Path.Combine(fixture.Root, "plugins", "motd-paper.jar")));
+        Assert.Empty(Directory.GetDirectories(Path.Combine(fixture.Root, "..", "..", "staging"), "extension-replace-*"));
+
+        // The same file name with other content is offered too, and replaced in place once confirmed.
+        var sameName = await Assert.ThrowsAsync<PanelException>(() => fixture.Installer.InstallUploadAsync(fixture.ServerId,
+            FormFile("motd-paper.jar", ("plugin.yml", newer + "description: rebuilt\n")), CancellationToken.None));
+        Assert.Equal("PLUGIN_FILE_EXISTS", sameName.Code);
+        var inPlace = Assert.Single((IReadOnlyList<ExtensionReplacementDto>)sameName.Extensions!["replacements"]!);
+        await fixture.Installer.InstallUploadAsync(fixture.ServerId,
+            FormFile("motd-paper.jar", ("plugin.yml", newer + "description: rebuilt\n")), CancellationToken.None,
+            [new(inPlace.Installed.FileName, inPlace.InstalledSha512, inPlace.IncomingSha512)]);
+        Assert.Single(Directory.GetFiles(Path.Combine(fixture.Root, "plugins")));
+        Assert.NotEqual(inPlace.InstalledSha512,
+            await ExtensionDirectory.Sha512Async(Path.Combine(fixture.Root, "plugins", "motd-paper.jar"), CancellationToken.None));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

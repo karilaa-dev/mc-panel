@@ -87,6 +87,7 @@ export function ConfirmDialog({
   pending = false,
   closeOnConfirm = true,
   onConfirm,
+  secondaryAction,
   children,
 }: {
   open?: boolean
@@ -100,6 +101,8 @@ export function ConfirmDialog({
   pending?: boolean
   closeOnConfirm?: boolean
   onConfirm: () => void
+  /** A second way to proceed, placed between Cancel and the confirm action; it closes the dialog. */
+  secondaryAction?: { label: ReactNode; onClick: () => void }
   children?: ReactNode
 }) {
   const [internalOpen, setInternalOpen] = useState(false)
@@ -133,6 +136,11 @@ export function ConfirmDialog({
         {children}
         <div className="flex flex-wrap justify-end gap-2">
           <ModalClose disabled={pending}>{cancelLabel}</ModalClose>
+          {/* Its label is the longest; on a narrow screen it wraps onto a second line instead of overflowing. */}
+          {secondaryAction && <Button variant="secondary" className="h-auto min-h-9 max-w-full py-1.5 text-balance whitespace-normal" disabled={pending} onClick={() => {
+            secondaryAction.onClick()
+            setOpen(false)
+          }}>{secondaryAction.label}</Button>}
           <Button variant={tone === "danger" ? "destructive" : "primary"} loading={pending} onClick={confirm}>{confirmLabel}</Button>
         </div>
       </Dialog>

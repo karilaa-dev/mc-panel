@@ -624,6 +624,36 @@ export interface ApplyExtensionUpdateDto {
   fileName: string
   versionId: string
   installedVersionId: string
+  /** Installed files the administrator confirmed may be replaced, by name and the content shown. */
+  replace?: ConfirmedExtensionReplacementDto[]
+}
+
+/** One side of a replacement: an installed file, or the file that would take its place. */
+export interface ExtensionReplacementFileDto {
+  fileName: string
+  name?: string | null
+  version?: string | null
+}
+
+/** An installed file an install would replace, with the incoming file that takes its place. */
+export interface ExtensionReplacementDto {
+  installed: ExtensionReplacementFileDto
+  installedSha512: string
+  incoming: ExtensionReplacementFileDto
+  reason: "same-file-name" | "same-plugin-id" | "dependency-version"
+  /** The content that would take the installed file's place. */
+  incomingSha512: string
+}
+
+/** A confirmed replacement: the installed file, the content shown for it, and the content shown replacing it. */
+export interface ConfirmedExtensionReplacementDto {
+  fileName: string
+  sha512: string
+  incomingSha512: string
+}
+
+export interface ExtensionReplacementPreviewDto {
+  replacements: ExtensionReplacementDto[]
 }
 
 /** One requested update's admission: its queued job, or why it was not queued. */
@@ -654,6 +684,8 @@ export interface PluginInstallResultDto {
   alreadyInstalled: boolean
   restartRequired: boolean
   plugin: ModFileDto
+  /** Installed files a confirmed replacement removed. */
+  replacedFiles?: string[]
 }
 
 export interface ModpackSummaryDto {
@@ -700,6 +732,8 @@ export interface ModrinthDependencyDto {
     fileName: string
     /** When the installed version was published, when known. */
     publishedAt?: string | null
+    /** The installed file's SHA-512, which an install replacing it names. */
+    sha512?: string | null
   }>
 }
 
@@ -714,6 +748,8 @@ export interface ModrinthVersionDto {
   loaders: string[]
   fileName: string
   fileSize: number
+  /** The SHA-512 of the file an install on this server downloads. */
+  fileSha512?: string | null
   installedVersions?: ModrinthDependencyDto["installedVersions"]
   dependencies: ModrinthDependencyDto[]
 }

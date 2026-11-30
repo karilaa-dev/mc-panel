@@ -8,6 +8,7 @@ import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
 import { FilesPage } from "@/pages/operations-pages"
 
 vi.mock("@/lib/api", () => ({
+  replacementsOf: () => undefined,
   api: {
     server: vi.fn(),
     files: vi.fn(),
@@ -197,7 +198,7 @@ describe("FilesPage plugin installation", () => {
 
     await user.click(await screen.findByRole("button", { name: "Actions for motd.jar" }))
     await user.click(await screen.findByRole("menuitem", { name: "Install plugin (copy to plugins)" }))
-    await waitFor(() => expect(mockedApi.installPluginFromFiles).toHaveBeenCalledWith("server-1", "uploads/motd.jar"))
+    await waitFor(() => expect(mockedApi.installPluginFromFiles).toHaveBeenCalledWith("server-1", "uploads/motd.jar", undefined))
     await waitFor(() => expect(mockedApi.files).toHaveBeenCalledTimes(2))
   })
 

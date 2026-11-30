@@ -1,5 +1,5 @@
 import { api } from "@/lib/api"
-import type { JobDto } from "@/lib/contracts"
+import type { ConfirmedExtensionReplacementDto, ExtensionReplacementDto, JobDto } from "@/lib/contracts"
 import { isTerminalJob } from "@/lib/job-lifecycle"
 
 /** One file and the version offered for it, as a list displayed them. */
@@ -10,6 +10,8 @@ export type UpdateTarget = {
   installedVersionId: string
   versionId: string
   versionNumber: string
+  /** Installed files, besides this one, the administrator confirmed this update may replace. */
+  replace?: ConfirmedExtensionReplacementDto[]
 }
 
 /** How one confirmed update ended, as far as the browser could observe. */
@@ -88,4 +90,37 @@ export async function trackUpdateJobs(
     if (ended) onProgress?.()
   }
   return outcomes
+}
+
+/** An update that would also replace other installed files, with the files it would replace. */
+export type UpdateReplacement = { target: UpdateTarget; replacements: ExtensionReplacementDto[] }
+
+/**
+ * Asks what each update would replace besides its own file, a few at a time, and returns only the
+ * updates that would replace something, in the order given. A preview changes nothing. One that
+ * cannot be read leaves its update unconfirmed: admission or the job then reports the reason, and
+ * an unconfirmed replacement stops the job before anything moves.
+ */
+export async function previewUpdateReplacements(
+  serverId: string,
+  kind: "mod" | "plugin",
+  targets: UpdateTarget[],
+  { concurrency = 4 }: { concurrency?: number } = {},
+): Promise<UpdateReplacement[]> {
+  const found: (UpdateReplacement | undefined)[] = new Array(targets.length)
+  let next = 0
+  const worker = async () => {
+    while (next < targets.length) {
+      const index = next++
+      const { fileName, versionId, installedVersionId } = targets[index]
+      try {
+        const preview = await api.previewExtensionUpdate(serverId, kind, { fileName, versionId, installedVersionId })
+        if (preview.replacements?.length) found[index] = { target: targets[index], replacements: preview.replacements }
+      } catch {
+        // Left to admission and the job, which report it per file.
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker))
+  return found.filter((entry): entry is UpdateReplacement => Boolean(entry))
 }

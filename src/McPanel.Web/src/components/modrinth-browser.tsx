@@ -3,21 +3,38 @@ import { useMemo, useRef, useState } from "react"
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Banner, Button, Checkbox, InputGroup, Label, LayerCard, Loader, Select, cn } from "@cloudflare/kumo"
 import { AlertTriangleFilledIcon, ExternalLinkIcon, LayoutGridIcon, MenuIcon, PackageIcon, SearchIcon } from "@/components/icons"
-import { api } from "@/lib/api"
-import type { JobDto, ModrinthProjectDto, ServerSummaryDto } from "@/lib/contracts"
+import { api, isReplacePrompt } from "@/lib/api"
+import type { ConfirmedExtensionReplacementDto, ExtensionReplacementDto, JobDto, ModrinthDependencyDto, ModrinthProjectDto, ServerSummaryDto } from "@/lib/contracts"
 import { installAction, installActionDone, installActionVerb, type InstallAction } from "@/lib/install-action"
 import { toast } from "@/lib/toast"
 import { useRetained } from "@/hooks/use-retained"
 import { ProgressBar, SegmentedControl } from "@/components/controls"
 import { EmptyState, ErrorBanner } from "@/components/feedback"
 import { Modal, ModalClose } from "@/components/modal"
+import { ExtensionReplaceDialog } from "@/components/extension-replace-dialog"
 import {
   ModrinthProjectCard, ModrinthProjectCardSkeleton, ModrinthProjectIcon,
   type ModrinthProjectCardView,
 } from "@/components/modrinth-project-card"
 
 type CatalogKind = "mod" | "plugin"
+/** One install as submitted: the selection it was made for, and any replacements confirmed for it. */
+type InstallRequest = {
+  chosen: InstallAction
+  projectId: string
+  versionId: string
+  dependencies: string[]
+  /** The project's installed copies as the dialog showed them; the job replaces nothing else of the project. */
+  projectCopies: ConfirmedExtensionReplacementDto[]
+  replace?: ConfirmedExtensionReplacementDto[]
+}
 type CatalogView = ModrinthProjectCardView
+
+/** A dependency pinned to a version other than every installed copy of its project. */
+function isPinnedElsewhere(dependency: ModrinthDependencyDto): boolean {
+  return Boolean(dependency.versionId && dependency.installedVersions.length > 0 &&
+    !dependency.installedVersions.some((version) => version.versionId === dependency.versionId))
+}
 
 const modLoaders = ["fabric", "forge", "neoforge"]
 const pluginLoaders = ["paper", "purpur", "spigot", "bukkit"]
@@ -67,7 +84,7 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
   const [project, setProject] = useState<ModrinthProjectDto>()
   const dialogProject = useRetained(project)
   const [selectedVersionId, setSelectedVersionId] = useState("")
-  const [dependencySelection, setDependencySelection] = useState<{ versionId: string; excludedProjectIds: string[] }>({ versionId: "", excludedProjectIds: [] })
+  const [dependencySelection, setDependencySelection] = useState<{ versionId: string; choices: Record<string, boolean> }>({ versionId: "", choices: {} })
   const [activeJob, setActiveJob] = useState<JobDto>()
   const catalog = useQuery({ queryKey: ["catalog", false], queryFn: () => api.catalog(false), staleTime: 300_000 })
   const versionOptions = useMemo(() => {
@@ -104,31 +121,62 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
     () => chosenVersion?.dependencies.filter((dependency) => dependency.type === "required") ?? [],
     [chosenVersion],
   )
-  const installableDependencyProjectIds = useMemo(() => [
-    ...new Set(required
-      .filter((dependency) => dependency.installedVersions.length === 0)
-      .map((dependency) => dependency.projectId)
-      .filter((value): value is string => Boolean(value))),
-  ], [required])
-  const excludedDependencyProjectIds = dependencySelection.versionId === versionId ? dependencySelection.excludedProjectIds : []
-  const selectedDependencyProjectIds = installableDependencyProjectIds.filter((projectId) => !excludedDependencyProjectIds.includes(projectId))
+  // Missing dependencies are selected by default. One installed at another version than the one this
+  // version requires can be selected too (the install then asks to confirm replacing it) but starts
+  // unchecked; one already satisfied has nothing to install.
+  const { defaultDependencyProjectIds, selectableDependencyProjectIds } = useMemo(() => {
+    const ids = (predicate: (dependency: (typeof required)[number]) => boolean) => [
+      ...new Set(required.filter(predicate).map((dependency) => dependency.projectId).filter((value): value is string => Boolean(value))),
+    ]
+    return {
+      defaultDependencyProjectIds: ids((dependency) => dependency.installedVersions.length === 0),
+      selectableDependencyProjectIds: ids((dependency) => dependency.installedVersions.length === 0 || isPinnedElsewhere(dependency)),
+    }
+  }, [required])
+  const dependencyChoices = dependencySelection.versionId === versionId ? dependencySelection.choices : {}
+  const selectedDependencyProjectIds = selectableDependencyProjectIds.filter((projectId) => dependencyChoices[projectId] ?? defaultDependencyProjectIds.includes(projectId))
+  // An install that would replace a different installed copy (same plugin ID or file name, or a
+  // dependency at another version) waits here for the administrator to confirm or cancel.
+  const [pendingReplacement, setPendingReplacement] = useState<{ request: InstallRequest; replacements: ExtensionReplacementDto[] }>()
   const install = useMutation({
-    mutationFn: async (chosen: InstallAction) => {
-      const target = dialogProject!
+    mutationFn: async (request: InstallRequest): Promise<{ replacements: ExtensionReplacementDto[] } | { job: JobDto }> => {
+      const { chosen, projectId, versionId: selected, dependencies, projectCopies, replace } = request
       const reinstall = chosen === "reinstall"
+      const preview = () => api.previewModrinthInstall(serverId, kind, {
+        projectId, versionId: selected, selectedDependencyProjectIds: dependencies, reinstall,
+      })
+      if (!replace) {
+        // Ask first; nothing is replaced unless the prompt is confirmed.
+        const found = await preview()
+        if (found.replacements?.length) return { replacements: found.replacements }
+      }
       let job = kind === "plugin"
-        ? await api.installModrinthPlugin(serverId, target.id, versionId, selectedDependencyProjectIds, reinstall)
-        : await api.installModrinthMod(serverId, target.id, versionId, selectedDependencyProjectIds, reinstall)
+        ? await api.installModrinthPlugin(serverId, projectId, selected, dependencies, reinstall, replace, projectCopies)
+        : await api.installModrinthMod(serverId, projectId, selected, dependencies, reinstall, replace, projectCopies)
       setActiveJob(job)
       while (!isTerminalJob(job.state)) {
         await new Promise((resolve) => window.setTimeout(resolve, 1_000))
         job = await api.job(job.id)
         setActiveJob(job)
       }
+      if (job.state === "Failed" && isReplacePrompt(job.error)) {
+        // The job found a replacement nobody confirmed (something changed after the prompt) and
+        // changed nothing. Ask again with what is installed now instead of failing.
+        setActiveJob(undefined)
+        const found = await preview().catch(() => undefined)
+        if (found?.replacements?.length) return { replacements: found.replacements }
+      }
       if (job.state !== "Completed") throw new Error(job.error ?? `${label(kind)} installation ${job.state.toLowerCase()}`)
-      return job
+      return { job }
     },
-    onSuccess: (job, chosen) => {
+    onSuccess: (result, request) => {
+      if ("replacements" in result) {
+        setPendingReplacement({ request, replacements: result.replacements })
+        return
+      }
+      setPendingReplacement(undefined)
+      const { job } = result
+      const chosen = request.replace?.length ? "replace" : request.chosen
       const detail = job.message && job.message !== "Completed" ? job.message : undefined
       toast.success(`${label(kind)} ${installActionDone[chosen]}`, { description: [dialogProject?.title, detail].filter(Boolean).join(" · ") || undefined })
       setProject(undefined)
@@ -139,8 +187,11 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
       void queryClient.invalidateQueries({ queryKey: ["servers"] })
     },
     onError: (error) => {
+      setPendingReplacement(undefined)
       toast.error(error.message)
       setActiveJob(undefined)
+      // The installed copies may have changed since the list loaded; show what is there now.
+      void queryClient.invalidateQueries({ queryKey: ["modrinth-versions", kind] })
     },
   })
   const installing = install.isPending || Boolean(activeJob)
@@ -164,15 +215,10 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
   }
 
   function toggleDependency(projectId: string, checked: boolean) {
-    setDependencySelection((current) => {
-      const excludedProjectIds = current.versionId === versionId ? current.excludedProjectIds : []
-      return {
-        versionId,
-        excludedProjectIds: checked
-          ? excludedProjectIds.filter((value) => value !== projectId)
-          : [...new Set([...excludedProjectIds, projectId])],
-      }
-    })
+    setDependencySelection((current) => ({
+      versionId,
+      choices: { ...(current.versionId === versionId ? current.choices : {}), [projectId]: checked },
+    }))
   }
 
   return <div className="flex flex-col gap-5">
@@ -239,7 +285,7 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
         if (open) return
         setActiveJob(undefined)
         setSelectedVersionId("")
-        setDependencySelection({ versionId: "", excludedProjectIds: [] })
+        setDependencySelection({ versionId: "", choices: {} })
       }}
       dismissible={!installing}
       icon={dialogProject && <ModrinthProjectIcon project={dialogProject} size="sm" />}
@@ -247,7 +293,12 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
       description={dialogProject ? `by ${dialogProject.author} · Pick a compatible release, beta, or alpha version.` : undefined}
       footer={<>
         <ModalClose disabled={installing} />
-        <Button variant="primary" loading={installing} disabled={!versionId || versions.isFetching || versions.isError} onClick={() => install.mutate(action)}>{`${installActionVerb[action]} ${kind}`}</Button>
+        <Button variant="primary" loading={installing} disabled={!versionId || versions.isFetching || versions.isError} onClick={() => install.mutate({
+          chosen: action, projectId: dialogProject!.id, versionId, dependencies: selectedDependencyProjectIds,
+          projectCopies: installedFiles.flatMap((copy) => copy.sha512 && chosenVersion?.fileSha512
+            ? [{ fileName: copy.fileName, sha512: copy.sha512, incomingSha512: chosenVersion.fileSha512 }]
+            : []),
+        })}>{`${installActionVerb[action]} ${kind}`}</Button>
       </>}
     >
       {versions.isSuccess && !versions.data.length
@@ -290,7 +341,7 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
             const installedSummary = installed.map((version) => `${version.versionNumber} (${version.fileName})`).join(", ")
             return <li key={`${dependency.projectId ?? dependency.versionId ?? dependency.fileName ?? "dependency"}-${index}`} className="flex items-start gap-3">
               {hasProject
-                ? <Checkbox className="mt-0.5" aria-label={`Install ${name}`} checked={selectedDependencyProjectIds.includes(dependency.projectId!)} disabled={installing} onCheckedChange={(checked) => toggleDependency(dependency.projectId!, checked === true)} />
+                ? <Checkbox className="mt-0.5" aria-label={`Install ${name}`} checked={selectedDependencyProjectIds.includes(dependency.projectId!)} disabled={installing || !selectableDependencyProjectIds.includes(dependency.projectId!)} onCheckedChange={(checked) => toggleDependency(dependency.projectId!, checked === true)} />
                 : <span className="mt-0.5 size-4 shrink-0" aria-hidden="true" />}
               <div className="flex min-w-0 flex-col gap-0.5">
                 {dependency.projectUrl
@@ -299,7 +350,7 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
                 {installed.length > 0 && <p className="text-sm text-kumo-subtle">{requestedVersionInstalled
                   ? `Already installed: ${installedSummary}.`
                   : dependency.versionId
-                    ? `A different version is already installed: ${installedSummary}. This dependency is unchecked to prevent a duplicate; remove the installed version before selecting it.`
+                    ? `A different version is already installed: ${installedSummary}. Select it to replace the installed version with the one this ${kind} requires; you will be asked to confirm.`
                     : `Installed version detected: ${installedSummary}. This dependency is unchecked to prevent a duplicate.`}</p>}
                 {!hasProject && <p className="text-sm text-kumo-subtle">This external dependency cannot be installed automatically.</p>}
               </div>
@@ -309,5 +360,12 @@ export function ModrinthBrowser({ serverId, server, kind }: { serverId: string; 
       </div>}
       {activeJob && <ProgressBar label={activeJob.message ?? `Installing ${kind}`} value={activeJob.progress} />}
     </Modal>
+    <ExtensionReplaceDialog
+      kind={kind}
+      replacements={pendingReplacement?.replacements}
+      pending={install.isPending}
+      onConfirm={(replace) => { if (pendingReplacement) install.mutate({ ...pendingReplacement.request, replace }) }}
+      onCancel={() => setPendingReplacement(undefined)}
+    />
   </div>
 }

@@ -274,7 +274,9 @@ public sealed record ExtensionUpdatesDto(
 /// One update to apply: the installed file, the version offered for it and, optionally for a single
 /// update and required in a batch, the installed Modrinth version the administrator was shown.
 /// </summary>
-public sealed record ApplyExtensionUpdateRequest(string FileName, string VersionId, string? InstalledVersionId = null);
+public sealed record ApplyExtensionUpdateRequest(
+    string FileName, string VersionId, string? InstalledVersionId = null,
+    IReadOnlyList<ConfirmedExtensionReplacementDto>? Replace = null);
 /// <summary>A confirmed snapshot of updates, admitted in order in one request.</summary>
 public sealed record ApplyExtensionUpdatesRequest(IReadOnlyList<ApplyExtensionUpdateRequest>? Updates);
 public sealed record ExtensionUpdateAdmissionErrorDto(string Code, string Message);
@@ -286,9 +288,31 @@ public sealed record ExtensionUpdateAdmissionsDto(IReadOnlyList<ExtensionUpdateA
 public sealed record ExtensionUpdateSeenDto(string FileName, string VersionId);
 public sealed record MarkExtensionUpdatesSeenRequest(IReadOnlyList<ExtensionUpdateSeenDto> Updates);
 
-public sealed record InstallPluginFileRequest(string Path);
+public sealed record InstallPluginFileRequest(string Path, IReadOnlyList<ConfirmedExtensionReplacementDto>? Replace = null);
+
+/// <summary>One side of a replacement: the file on the server or the file that would take its place.</summary>
+public sealed record ExtensionReplacementFileDto(string FileName, string? Name, string? Version);
+/// <summary>
+/// An installed file an install would replace, with the incoming file that takes its place. The
+/// installed and incoming SHA-512 values are what a confirmation must name, so neither a file that
+/// changes after the prompt nor a different incoming file is ever swapped in unseen.
+/// </summary>
+public sealed record ExtensionReplacementDto(
+    ExtensionReplacementFileDto Installed, string InstalledSha512, ExtensionReplacementFileDto Incoming, string Reason,
+    string IncomingSha512);
+/// <summary>
+/// An installed file the administrator confirmed may be replaced: its name, the content they were
+/// shown and the content shown replacing it.
+/// </summary>
+public sealed record ConfirmedExtensionReplacementDto(string FileName, string Sha512, string? IncomingSha512 = null);
+/// <summary>What installing a selection would replace; empty when it installs without replacing anything.</summary>
+public sealed record ExtensionReplacementPreviewDto(IReadOnlyList<ExtensionReplacementDto> Replacements);
 public sealed record PluginInstallResultDto(
-    string FileName, bool AlreadyInstalled, bool RestartRequired, ModFileDto Plugin);
+    string FileName, bool AlreadyInstalled, bool RestartRequired, ModFileDto Plugin)
+{
+    /// <summary>Installed files a confirmed replacement removed.</summary>
+    public IReadOnlyList<string> ReplacedFiles { get; init; } = [];
+}
 
 public sealed record ModpackSummaryDto(
     string Name, string Version, string? ProjectId, string? VersionId, string Source);
@@ -300,8 +324,9 @@ public sealed record ModrinthProjectDto(
     DateTimeOffset? ModifiedAt);
 public sealed record ModrinthSearchDto(
     IReadOnlyList<ModrinthProjectDto> Projects, int Offset, int Limit, int Total);
+/// <summary>An installed copy of a project, with the content hash an install that replaces it must name.</summary>
 public sealed record InstalledModrinthVersionDto(
-    string VersionId, string VersionNumber, string FileName, DateTimeOffset? PublishedAt = null);
+    string VersionId, string VersionNumber, string FileName, DateTimeOffset? PublishedAt = null, string? Sha512 = null);
 public sealed record ModrinthDependencyDto(
     string Type, string? ProjectId, string? VersionId, string? FileName,
     string? ProjectTitle, string? ProjectUrl,
@@ -312,6 +337,8 @@ public sealed record ModrinthVersionDto(
     string FileName, long FileSize, IReadOnlyList<ModrinthDependencyDto> Dependencies)
 {
     public IReadOnlyList<InstalledModrinthVersionDto> InstalledVersions { get; init; } = [];
+    /// <summary>The SHA-512 of <see cref="FileName"/>, the file an install on this server downloads.</summary>
+    public string? FileSha512 { get; init; }
 }
 
 public sealed record PrepareModrinthPackRequest(string VersionId);
@@ -330,16 +357,26 @@ public sealed record CreateModpackServerRequest(
     bool StartOnBoot = false,
     IReadOnlyCollection<string>? SelectedOptionalFiles = null,
     string? ClientRequestId = null);
+/// <summary>
+/// A catalog install. <c>ProjectCopies</c>, when sent, lists the project's installed copies the
+/// administrator was shown, each with its content and the content shown replacing it; the job then
+/// replaces a copy of the project only when it is listed with exactly that content, and rejects the
+/// install when the folder no longer matches. The web client always sends it.
+/// </summary>
 public sealed record InstallModrinthModRequest(
     string ProjectId,
     string VersionId,
     IReadOnlyCollection<string>? SelectedDependencyProjectIds = null,
-    bool Reinstall = false);
+    bool Reinstall = false,
+    IReadOnlyList<ConfirmedExtensionReplacementDto>? Replace = null,
+    IReadOnlyList<ConfirmedExtensionReplacementDto>? ProjectCopies = null);
 public sealed record InstallModrinthPluginRequest(
     string ProjectId,
     string VersionId,
     IReadOnlyCollection<string>? SelectedDependencyProjectIds = null,
-    bool Reinstall = false);
+    bool Reinstall = false,
+    IReadOnlyList<ConfirmedExtensionReplacementDto>? Replace = null,
+    IReadOnlyList<ConfirmedExtensionReplacementDto>? ProjectCopies = null);
 
 public enum ModpackChangeStatus { Added, Modified, Removed }
 public sealed record ModpackChangeDto(

@@ -484,5 +484,78 @@ public sealed partial class ApiValidationRegressionTests
 
         using var plugins = JsonDocument.Parse(await _client!.GetStringAsync($"/api/v1/servers/{_serverId}/plugins"));
         Assert.Equal(["staged.jar", "uploaded.jar"], plugins.RootElement.EnumerateArray().Select(x => x.GetProperty("fileName").GetString()));
+
+        // Another copy of an installed plugin is offered as a replacement the browser can confirm.
+        await File.WriteAllBytesAsync(Path.Combine(instance, "staged-2.jar"), PluginJarVersion("staged", "2.0"));
+        string sha512, incomingSha512;
+        using (var conflict = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/plugins/files", """{"path":"staged-2.jar"}"""))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            using var problem = JsonDocument.Parse(await conflict.Content.ReadAsStringAsync());
+            Assert.Equal("PLUGIN_ALREADY_INSTALLED", problem.RootElement.GetProperty("code").GetString());
+            var replacement = Assert.Single(problem.RootElement.GetProperty("replacements").EnumerateArray().ToList());
+            Assert.Equal("staged.jar", replacement.GetProperty("installed").GetProperty("fileName").GetString());
+            Assert.Equal("1.0", replacement.GetProperty("installed").GetProperty("version").GetString());
+            Assert.Equal("staged-2.jar", replacement.GetProperty("incoming").GetProperty("fileName").GetString());
+            Assert.Equal("same-plugin-id", replacement.GetProperty("reason").GetString());
+            sha512 = replacement.GetProperty("installedSha512").GetString()!;
+            incomingSha512 = replacement.GetProperty("incomingSha512").GetString()!;
+        }
+        // The JAR in Files changed after the prompt: the confirmation named other incoming bytes, so
+        // nothing is replaced and the new content is offered instead.
+        await File.WriteAllBytesAsync(Path.Combine(instance, "staged-2.jar"), PluginJarVersion("staged", "2.1"));
+        using (var changed = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/plugins/files",
+                   $$"""{"path":"staged-2.jar","replace":[{"fileName":"staged.jar","sha512":"{{sha512}}","incomingSha512":"{{incomingSha512}}"}]}"""))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, changed.StatusCode);
+            using var problem = JsonDocument.Parse(await changed.Content.ReadAsStringAsync());
+            var offered = Assert.Single(problem.RootElement.GetProperty("replacements").EnumerateArray().ToList());
+            Assert.Equal("2.1", offered.GetProperty("incoming").GetProperty("version").GetString());
+            Assert.NotEqual(incomingSha512, offered.GetProperty("incomingSha512").GetString());
+            incomingSha512 = offered.GetProperty("incomingSha512").GetString()!;
+        }
+        Assert.True(File.Exists(Path.Combine(instance, "plugins", "staged.jar")));
+        using (var replaced = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/plugins/files",
+                   $$"""{"path":"staged-2.jar","replace":[{"fileName":"staged.jar","sha512":"{{sha512}}","incomingSha512":"{{incomingSha512}}"}]}"""))
+        {
+            replaced.EnsureSuccessStatusCode();
+            using var result = JsonDocument.Parse(await replaced.Content.ReadAsStringAsync());
+            Assert.Equal(["staged.jar"], result.RootElement.GetProperty("replacedFiles").EnumerateArray().Select(x => x.GetString()));
+        }
+        Assert.False(File.Exists(Path.Combine(instance, "plugins", "staged.jar")));
+        Assert.True(File.Exists(Path.Combine(instance, "plugins", "staged-2.jar")));
+
+        // An upload carries its confirmation as a JSON form field.
+        string uploadedSha, uploadedIncoming;
+        using (var multipart = new MultipartFormDataContent())
+        {
+            multipart.Add(new ByteArrayContent(PluginJarVersion("uploaded", "2.0")), "file", "uploaded-2.jar");
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/servers/{_serverId}/plugins/upload") { Content = multipart };
+            request.Headers.Add("X-XSRF-TOKEN", csrf);
+            using var response = await _client!.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            using var problem = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            uploadedSha = problem.RootElement.GetProperty("replacements")[0].GetProperty("installedSha512").GetString()!;
+            uploadedIncoming = problem.RootElement.GetProperty("replacements")[0].GetProperty("incomingSha512").GetString()!;
+        }
+        using (var multipart = new MultipartFormDataContent())
+        {
+            multipart.Add(new ByteArrayContent(PluginJarVersion("uploaded", "2.0")), "file", "uploaded-2.jar");
+            multipart.Add(new StringContent($$"""[{"fileName":"uploaded.jar","sha512":"{{uploadedSha}}","incomingSha512":"{{uploadedIncoming}}"}]"""), "replace");
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/servers/{_serverId}/plugins/upload") { Content = multipart };
+            request.Headers.Add("X-XSRF-TOKEN", csrf);
+            using var response = await _client!.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+        }
+        Assert.False(File.Exists(Path.Combine(instance, "plugins", "uploaded.jar")));
+
+        static byte[] PluginJarVersion(string id, string version)
+        {
+            using var output = new MemoryStream();
+            using (var archive = new System.IO.Compression.ZipArchive(output, System.IO.Compression.ZipArchiveMode.Create, true))
+            using (var writer = new StreamWriter(archive.CreateEntry("velocity-plugin.json").Open()))
+                writer.Write($$"""{"id":"{{id}}","name":"{{id}}","version":"{{version}}"}""");
+            return output.ToArray();
+        }
     }
 }

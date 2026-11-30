@@ -31,6 +31,7 @@ import { useRetained } from "@/hooks/use-retained"
 import { HintButton } from "@/components/controls"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePluginFileInstall } from "@/hooks/use-plugin-file-install"
+import { ExtensionReplaceDialog } from "@/components/extension-replace-dialog"
 import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
 import { FileImagePreview } from "@/components/file-image-preview"
 import { ConfirmDialog, Modal, ModalClose } from "@/components/modal"
@@ -574,6 +575,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
         confirmLabel="Replace file"
         onConfirm={() => { const file = replaceUpload; if (file) mutate.mutate(() => api.uploadFile(serverId, path, file, true)) }}
       />
+      <ExtensionReplaceDialog kind="plugin" replacements={pluginInstall.pendingReplacement} pending={pluginInstall.isPending} onConfirm={pluginInstall.confirmReplacement} onCancel={pluginInstall.cancelReplacement} />
     </Page>
   )
 }

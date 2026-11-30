@@ -106,6 +106,7 @@ public sealed class ModrinthService(
         if (string.IsNullOrWhiteSpace(projectId)) throw PanelProblems.Validation("A Modrinth project is required.");
         string suffix;
         ServerEntity? server = null;
+        IReadOnlyList<string> platforms = [];
         if (serverId.HasValue)
         {
             server = await ServerAsync(serverId.Value, cancellationToken);
@@ -120,6 +121,8 @@ public sealed class ModrinthService(
             var supported = projectType == "mod" ? SupportedModLoaders : PluginLoaders(server.Kind);
             if (!supported.Contains(selectedLoader))
                 throw PanelProblems.Validation($"The selected Modrinth {projectType} loader is unsupported.");
+            // Show the file the installer downloads, whatever loader the list is filtered by.
+            if (projectType == "plugin") platforms = JarPlatforms(server.Kind);
             suffix = (selectedVersion is null ? "?" : $"?game_versions={Uri.EscapeDataString(JsonSerializer.Serialize(new[] { selectedVersion }))}&") +
                      $"loaders={Uri.EscapeDataString(JsonSerializer.Serialize(new[] { selectedLoader }))}&include_changelog=false";
         }
@@ -130,7 +133,8 @@ public sealed class ModrinthService(
             .Where(x => server is not null || x.Loaders.Count == 0 || x.Loaders.Any(y => SupportedPackLoaders.Contains(y)))
             .OrderByDescending(x => x.PublishedAt)
             .ToList();
-        var results = (await EnrichRequiredDependenciesAsync(versions, cancellationToken)).Select(ToDto).ToList();
+        var results = (await EnrichRequiredDependenciesAsync(versions, cancellationToken))
+            .Select(x => ToDto(x, platforms)).ToList();
         if (server is not null)
         {
             var installed = await InstalledArtifactsAsync(
@@ -157,9 +161,7 @@ public sealed class ModrinthService(
         var version = await VersionAsync(versionId, cancellationToken);
         if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) || !Compatible(server, version, plugin: false))
             throw PanelProblems.Validation("The selected Modrinth version is not compatible with this server.");
-        var file = version.Files.FirstOrDefault(x => x.Primary && x.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
-                   ?? version.Files.FirstOrDefault(x => x.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
-                   ?? throw PanelProblems.Validation("The selected Modrinth version does not contain an installable JAR.");
+        var file = InstallableJar(version, []);
         return (server, version, file);
     }
 
@@ -173,7 +175,7 @@ public sealed class ModrinthService(
         var velocity = server.Kind == ServerKind.Velocity;
         if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) || !Compatible(server, version, plugin: true))
             throw PanelProblems.Validation($"The selected Modrinth version is not compatible with this {(velocity ? "Velocity proxy" : "Paper server")}.");
-        var file = InstallableJar(version);
+        var file = InstallableJar(version, JarPlatforms(server.Kind));
         return (server, version, file);
     }
 
@@ -190,6 +192,43 @@ public sealed class ModrinthService(
             .Distinct(StringComparer.Ordinal)
             .ToList();
     }
+
+    /// <summary>
+    /// The version picked automatically for a project, as the catalog lists it: the newest version for
+    /// the server's own platform, and only when there is none, the newest for a platform it also runs,
+    /// in <see cref="PluginLoaderPreference"/> order. A Paper server takes a Spigot build only when the
+    /// project publishes no installable Paper build for its Minecraft version; a Paper build always
+    /// wins, however much newer a Spigot build is. Only a version of the requested project, for the
+    /// loader and Minecraft version asked, with a JAR to install counts.
+    /// </summary>
+    public async Task<ModrinthVersionDto?> PreferredVersionAsync(
+        string projectId, Guid serverId, bool plugin, CancellationToken cancellationToken)
+    {
+        var server = await ServerAsync(serverId, cancellationToken);
+        var loaders = plugin ? PluginLoaderPreference(server.Kind) : Loader(server.Kind) is { } loader ? [loader] : [];
+        foreach (var candidate in loaders)
+        {
+            var versions = await VersionsAsync(
+                projectId, serverId, plugin ? "plugin" : "mod", null, candidate, cancellationToken);
+            if (versions.FirstOrDefault(x => IsInstallableChoice(server, projectId, candidate, x)) is { } preferred)
+                return preferred;
+        }
+        return null;
+    }
+
+    private static bool IsInstallableChoice(ServerEntity server, string projectId, string loader, ModrinthVersionDto version) =>
+        version.ProjectId.Equals(projectId, StringComparison.Ordinal) &&
+        version.Loaders.Contains(loader, StringComparer.OrdinalIgnoreCase) &&
+        (server.Kind == ServerKind.Velocity || version.GameVersions.Contains(server.Version, StringComparer.Ordinal)) &&
+        version.FileSha512 is { Length: > 0 };
+
+    /// <summary>The plugin loaders a server runs, its own platform first.</summary>
+    internal static IReadOnlyList<string> PluginLoaderPreference(ServerKind kind) => kind switch
+    {
+        ServerKind.Paper => ["paper", "spigot", "bukkit", "purpur"],
+        ServerKind.Velocity => ["velocity"],
+        _ => []
+    };
 
     /// <summary>
     /// Whether a version runs on the server's current software: its loader and, except on Velocity,
@@ -227,7 +266,8 @@ public sealed class ModrinthService(
         bool plugin,
         CancellationToken cancellationToken,
         IReadOnlyList<InstalledModrinthArtifact>? keepInstalled = null,
-        ICollection<(string ProjectId, string VersionId)>? retained = null)
+        ICollection<(string ProjectId, string VersionId)>? retained = null,
+        bool replacePinned = false)
     {
         var selected = (selectedProjectIds ?? [])
             .Where(x => !string.IsNullOrWhiteSpace(x))
@@ -280,11 +320,15 @@ public sealed class ModrinthService(
             var installed = keepInstalled?
                 .Where(x => x.ProjectId.Equals(projectId, StringComparison.Ordinal))
                 .ToList();
-            if (installed is { Count: > 0 })
+            var pinnedElsewhere = installed is { Count: > 0 } && !string.IsNullOrWhiteSpace(dependency.VersionId) &&
+                                  !installed.Any(x => x.VersionId.Equals(dependency.VersionId, StringComparison.Ordinal));
+            if (pinnedElsewhere && !replacePinned)
+                throw AlreadyInstalledConflict("dependency", dependency.ProjectTitle ?? projectId, installed!);
+            // With replacePinned a pin to another version is resolved like a missing project; the
+            // installer's plan then treats the installed copy as a conflict that only a confirmed
+            // replacement resolves.
+            if (installed is { Count: > 0 } && !pinnedElsewhere)
             {
-                if (!string.IsNullOrWhiteSpace(dependency.VersionId) &&
-                    !installed.Any(x => x.VersionId.Equals(dependency.VersionId, StringComparison.Ordinal)))
-                    throw AlreadyInstalledConflict("dependency", dependency.ProjectTitle ?? projectId, installed);
                 visitedProjects.Add(projectId);
                 versionByProject[projectId] = string.IsNullOrWhiteSpace(dependency.VersionId)
                     ? installed[0].VersionId
@@ -296,9 +340,7 @@ public sealed class ModrinthService(
             var versionId = dependency.VersionId;
             if (string.IsNullOrWhiteSpace(versionId))
             {
-                var compatible = await VersionsAsync(
-                    projectId, serverId, plugin ? "plugin" : "mod", null, null, cancellationToken);
-                versionId = compatible.FirstOrDefault()?.Id ??
+                versionId = (await PreferredVersionAsync(projectId, serverId, plugin, cancellationToken))?.Id ??
                             throw PanelProblems.Validation(
                                 $"{dependency.ProjectTitle ?? projectId} has no compatible version for this server.");
             }
@@ -399,13 +441,18 @@ public sealed class ModrinthService(
             Strings(value, "game_versions"), Strings(value, "loaders"), files, dependencies);
     }
 
-    private static ModrinthVersionDto ToDto(ModrinthVersion version)
+    private static ModrinthVersionDto ToDto(ModrinthVersion version, IReadOnlyList<string> platforms)
     {
-        var file = version.Files.FirstOrDefault(x => x.Primary) ?? version.Files.FirstOrDefault();
+        var file = (platforms.Count == 0 ? null : PreferredJar(version.Files, platforms))
+                   ?? version.Files.FirstOrDefault(x => x.Primary) ?? version.Files.FirstOrDefault();
         return new(
             version.Id, version.ProjectId, version.Name, version.Number, version.Type,
             version.PublishedAt, version.GameVersions, version.Loaders,
-            file?.FileName ?? "", file?.Size ?? 0, version.Dependencies);
+            file?.FileName ?? "", file?.Size ?? 0, version.Dependencies)
+        {
+            // The bytes the installer downloads, which an install's confirmation of the project's copies names.
+            FileSha512 = PreferredJar(version.Files, platforms)?.Sha512
+        };
     }
 
     private async Task<IReadOnlyList<ModrinthVersion>> EnrichRequiredDependenciesAsync(
@@ -490,7 +537,7 @@ public sealed class ModrinthService(
                 group => group.Key,
                 group => (IReadOnlyList<InstalledModrinthVersionDto>)group
                     .Select(x => new InstalledModrinthVersionDto(
-                        x.VersionId, x.VersionNumber, x.FileName, x.PublishedAt))
+                        x.VersionId, x.VersionNumber, x.FileName, x.PublishedAt, x.Sha512))
                     .ToList(),
                 StringComparer.Ordinal);
         return versions.Select(version => version with
@@ -535,9 +582,60 @@ public sealed class ModrinthService(
         return value;
     }
 
-    private static ModrinthFile InstallableJar(ModrinthVersion version) =>
-        version.Files.FirstOrDefault(x => x.Primary && x.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
-        ?? version.Files.FirstOrDefault(x => x.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+    private static ModrinthFile InstallableJar(ModrinthVersion version, IReadOnlyList<string> platforms) =>
+        PreferredJar(version.Files, platforms)
         ?? throw PanelProblems.Validation("The selected Modrinth version does not contain an installable JAR.");
+
+    /// <summary>
+    /// The platforms whose builds a server installs, most preferred first, when a version ships one
+    /// JAR per platform. Only Paper chooses among them (its own builds, then Spigot and Bukkit builds
+    /// it runs unchanged, then Purpur builds); every other server keeps the primary JAR.
+    /// </summary>
+    internal static IReadOnlyList<string> JarPlatforms(ServerKind kind) =>
+        kind == ServerKind.Paper ? PluginLoaderPreference(kind) : [];
+
+    private static readonly string[] PlatformTokens =
+    [
+        "paper", "purpur", "folia", "spigot", "bukkit", "velocity", "bungee", "bungeecord", "waterfall",
+        "sponge", "fabric", "forge", "neoforge", "quilt"
+    ];
+    // Sources and javadoc JARs are never runnable; an api, dev or deobf JAR sometimes is, so it ranks
+    // between them and a plain build (Motd-2.0-dev.jar beats Motd-paper-2.0-dev-sources.jar).
+    private static readonly string[] SourceTokens = ["sources", "javadoc"];
+    private static readonly string[] AuxiliaryTokens = ["api", "dev", "deobf"];
+
+    /// <summary>
+    /// The JAR a version installs. Without <paramref name="platforms"/> it is the primary JAR, or the
+    /// first JAR. With them (a Paper server), a version that ships one build per platform names them
+    /// by file (plugin-paper.jar, plugin-spigot.jar). A runnable JAR always beats a sources, javadoc,
+    /// API or dev JAR, whatever platform the latter names, so plugin.jar beats plugin-paper-sources.jar,
+    /// and an API or dev JAR beats a sources or javadoc JAR.
+    /// Among the rest the build named for the most preferred platform wins, then a file that names no
+    /// platform the server cannot run, then the primary file. So a Spigot build beats a primary
+    /// Velocity build. The catalog shows the same file the installer downloads.
+    /// </summary>
+    internal static ModrinthFile? PreferredJar(IReadOnlyList<ModrinthFile> files, IReadOnlyList<string> platforms)
+    {
+        var jars = files.Where(x => x.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (platforms.Count == 0 || jars.Count <= 1) return jars.FirstOrDefault(x => x.Primary) ?? jars.FirstOrDefault();
+        var foreign = PlatformTokens.Where(t => !platforms.Contains(t, StringComparer.Ordinal)).ToList();
+        return jars
+            .Select((file, order) => (File: file, Order: order, Tokens: FileNameTokens(file.FileName)))
+            .OrderBy(x => x.Tokens.Overlaps(SourceTokens) ? 2 : x.Tokens.Overlaps(AuxiliaryTokens) ? 1 : 0)
+            .ThenBy(x => platforms.Select((platform, tier) => x.Tokens.Contains(platform) ? tier : int.MaxValue).Min())
+            .ThenBy(x => x.Tokens.Overlaps(foreign))
+            .ThenByDescending(x => x.File.Primary)
+            .ThenBy(x => x.Order)
+            .First().File;
+    }
+
+    /// <summary>Whether a file name names a platform as one of its words (plugin-paper.jar names paper).</summary>
+    internal static bool NamesPlatform(string fileName, string platform) => FileNameTokens(fileName).Contains(platform);
+
+    private static HashSet<string> FileNameTokens(string fileName) =>
+        Path.GetFileNameWithoutExtension(fileName)
+            .ToLowerInvariant()
+            .Split(['-', '_', '.', '+', ' ', '(', ')', '[', ']'], StringSplitOptions.RemoveEmptyEntries)
+            .ToHashSet(StringComparer.Ordinal);
 
 }
