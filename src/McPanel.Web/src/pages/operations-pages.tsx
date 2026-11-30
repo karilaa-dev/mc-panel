@@ -5,6 +5,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -12,14 +13,22 @@ import {
 import { HubConnectionBuilder, LogLevel } from "@microsoft/signalr"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useParams } from "react-router-dom"
-import { Badge, Banner, Button, DropdownMenu, Input, InputArea, InputGroup, LinkButton, Switch, Table, Tabs } from "@cloudflare/kumo"
-import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, PackageIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon, ShieldCheckIcon, Terminal2Icon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon } from "@/components/icons"
+import { Badge, Banner, Button, DropdownMenu, Input, InputGroup, LinkButton, Switch, Table, Tabs } from "@cloudflare/kumo"
+import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, InfoCircleIcon, PackageIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon, ShieldCheckIcon, Terminal2Icon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon, XIcon } from "@/components/icons"
 import { api } from "@/lib/api"
+import {
+  exclusionState,
+  MAX_BACKUP_EXCLUSIONS,
+  normalizeExcludedPaths,
+  removeExcludedPath,
+  toggleExcludedPath,
+} from "@/lib/backup-exclusions"
 import { imageFileType } from "@/lib/image-file"
 import { isConsoleError } from "@/lib/terminal-format"
 import { toast } from "@/lib/toast"
 import type {
   BackupDto,
+  BackupSettingsDto,
   ConsoleEventDto,
   FileEntryDto,
   HostStatusDto,
@@ -28,16 +37,17 @@ import type {
   ServerSummaryDto,
 } from "@/lib/contracts"
 import { useRetained } from "@/hooks/use-retained"
-import { HintButton } from "@/components/controls"
+import { HintButton, SwitchField } from "@/components/controls"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePluginFileInstall } from "@/hooks/use-plugin-file-install"
 import { ExtensionReplaceDialog } from "@/components/extension-replace-dialog"
+import { BackupExclusionsModal } from "@/components/backup-exclusions-picker"
 import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
 import { FileImagePreview } from "@/components/file-image-preview"
 import { ConfirmDialog, Modal, ModalClose } from "@/components/modal"
 import { Page } from "@/components/page"
 import { PlayerInventorySheet } from "@/components/player-inventory-sheet"
-import { Section } from "@/components/section"
+import { DetailList, Section } from "@/components/section"
 import type { TerminalHandle } from "@/components/terminal-view"
 
 const consolePhaseLabels = {
@@ -339,6 +349,7 @@ type FileDialog =
   | { kind: "editing"; draft: FileDraft }
   | { kind: "operation"; operation: FileOperation; value: string }
   | { kind: "preview"; path: string }
+  | { kind: "properties"; entry: FileEntryDto }
   | { kind: "delete"; entry: FileEntryDto }
   | { kind: "replace"; file: File }
 
@@ -352,13 +363,16 @@ function ServerFiles({ serverId }: { serverId: string }) {
   const uploadRef = useRef<HTMLInputElement>(null)
   const [path, setPath] = useState("")
   const [dialog, setDialog] = useState<FileDialog>({ kind: "browsing" })
+  const [exclusionLimitError, setExclusionLimitError] = useState<string>()
   const operation = dialog.kind === "operation" ? dialog.operation : undefined
   const operationValue = dialog.kind === "operation" ? dialog.value : ""
   const editing = dialog.kind === "editing" ? dialog.draft : undefined
+  const propertiesEntry = dialog.kind === "properties" ? dialog.entry : undefined
   const deleting = dialog.kind === "delete" ? dialog.entry : undefined
   const replaceUpload = dialog.kind === "replace" ? dialog.file : undefined
   const shownOperation = useRetained(operation)
   const shownEditing = useRetained(editing)
+  const shownProperties = useRetained(propertiesEntry)
   const shownDeleting = useRetained(deleting)
   const shownReplaceUpload = useRetained(replaceUpload)
   const draft = useUnsavedChanges(Boolean(editing && editing.content !== editing.baseline.content))
@@ -372,6 +386,26 @@ function ServerFiles({ serverId }: { serverId: string }) {
   const server = useQuery({ queryKey: ["server", serverId], queryFn: () => api.server(serverId), refetchInterval: 3_000 })
   const queryKey = ["files", serverId, path]
   const files = useQuery({ queryKey, queryFn: () => api.files(serverId, path) })
+  const isGate = server.data?.kind === "Gate"
+  const supportsBackups = Boolean(server.data && server.data.kind !== "Gate")
+  const backupSettings = useQuery({
+    queryKey: ["backup-settings", serverId],
+    queryFn: () => api.backupSettings(serverId),
+    enabled: supportsBackups,
+  })
+  const excludedPaths = useMemo(
+    () => normalizeExcludedPaths(backupSettings.data?.excludedPaths ?? []),
+    [backupSettings.data?.excludedPaths],
+  )
+  const saveExclusions = useMutation({
+    mutationFn: ({ paths }: { paths: string[]; message: string }) => api.saveBackupSettings(serverId, paths),
+    onSuccess: (result, { message }) => {
+      queryClient.setQueryData<BackupSettingsDto>(["backup-settings", serverId], result)
+      setExclusionLimitError(undefined)
+      toast.success(message)
+    },
+    onError: (error) => toast.error(error.message),
+  })
   const canModify = canEditServer(server.data?.state)
   const modifyHint = server.isLoading
     ? "File changes are unavailable while the server state loads."
@@ -386,12 +420,34 @@ function ServerFiles({ serverId }: { serverId: string }) {
   })
   const segments = path.split("/").filter(Boolean)
   const join = (name: string) => [path, name].filter(Boolean).join("/")
-  const isGate = server.data?.kind === "Gate"
   const supportsPlugins = server.data?.kind === "Paper" || server.data?.kind === "Velocity"
   const pluginInstall = usePluginFileInstall(serverId)
   // A JAR directly inside plugins/ is already where the loader reads it.
   const canInstallPlugin = (entry: FileEntryDto) =>
     supportsPlugins && !entry.isDirectory && entry.name.toLowerCase().endsWith(".jar") && path !== "plugins"
+  const currentFolderExclusion = supportsBackups && path ? exclusionState(excludedPaths, path, true) : { kind: "none" as const }
+  const currentFolderAncestor =
+    currentFolderExclusion.kind === "direct"
+      ? path
+      : currentFolderExclusion.kind === "inherited"
+        ? currentFolderExclusion.ancestor
+        : undefined
+
+  function openProperties(entry: FileEntryDto) {
+    setExclusionLimitError(undefined)
+    saveExclusions.reset()
+    setDialog({ kind: "properties", entry })
+  }
+
+  function updateExclusions(nextPaths: string[], message: string) {
+    if (nextPaths.length > MAX_BACKUP_EXCLUSIONS) {
+      setExclusionLimitError(`You can exclude at most ${MAX_BACKUP_EXCLUSIONS} paths.`)
+      return
+    }
+    setExclusionLimitError(undefined)
+    saveExclusions.reset()
+    saveExclusions.mutate({ paths: nextPaths, message })
+  }
 
   async function openEditor(entry: FileEntryDto) {
     const request = { kind: "opening", path: entry.path } as const
@@ -483,6 +539,23 @@ function ServerFiles({ serverId }: { serverId: string }) {
         actions={<Button size="sm" variant="ghost" shape="square" icon={RefreshIcon} aria-label="Refresh files" loading={files.isFetching && !files.isLoading} onClick={() => void refresh()} />}
         flush
       >
+        {currentFolderAncestor && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-kumo-hairline bg-kumo-elevated px-4 py-2.5 text-sm">
+            <p className="min-w-0 text-pretty text-kumo-subtle">
+              This folder is excluded from backups via{" "}
+              <code className="font-mono text-xs text-kumo-default [overflow-wrap:anywhere]">{currentFolderAncestor}</code>.
+            </p>
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={saveExclusions.isPending}
+              loading={saveExclusions.isPending}
+              onClick={() => updateExclusions(removeExcludedPath(excludedPaths, currentFolderAncestor), `Included ${currentFolderAncestor} in backups`)}
+            >
+              Include {currentFolderAncestor}
+            </Button>
+          </div>
+        )}
         <QueryFeedback query={files} />
         {files.isLoading ? <div className="flex flex-col gap-3 p-4">{Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-8" />)}</div> : files.isError && !files.data ? null : (
           <div className="max-h-[65vh] overflow-auto">
@@ -497,12 +570,31 @@ function ServerFiles({ serverId }: { serverId: string }) {
                 {files.data?.map((entry) => {
                   const image = imageFileType(entry.path)
                   const EntryIcon = entry.isDirectory ? FolderFilledIcon : image ? PhotoIcon : FileIcon
+                  const itemExclusion = supportsBackups
+                    ? exclusionState(excludedPaths, entry.path, entry.isDirectory)
+                    : { kind: "none" as const }
                   return <Table.Row key={entry.path}>
                     <Table.Cell data-field="title">
-                      <button type="button" className="-ml-2 flex w-fit max-w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-sm text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none" onClick={() => openEntry(entry)}>
-                        <EntryIcon size={18} className={entry.isDirectory ? "shrink-0 text-(--color-kumo-brand)" : "shrink-0 text-kumo-subtle"} aria-hidden="true" />
-                        <span className="truncate" title={entry.name}>{entry.name}</span>
-                      </button>
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                        <button type="button" className="-ml-2 flex w-fit max-w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-sm text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none" onClick={() => openEntry(entry)}>
+                          <EntryIcon size={18} className={entry.isDirectory ? "shrink-0 text-(--color-kumo-brand)" : "shrink-0 text-kumo-subtle"} aria-hidden="true" />
+                          <span className="truncate" title={entry.name}>{entry.name}</span>
+                        </button>
+                        {(itemExclusion.kind === "direct" || itemExclusion.kind === "inherited") && (
+                          <Badge variant="outline">
+                            <span title={itemExclusion.kind === "inherited" ? `Excluded from backups via ${itemExclusion.ancestor}` : "Excluded from backups"}>
+                              Excluded from backups
+                            </span>
+                          </Badge>
+                        )}
+                        {itemExclusion.kind === "partial" && (
+                          <Badge variant="outline">
+                            <span title="Some items inside this folder are excluded from backups">
+                              {itemExclusion.nested.length} excluded
+                            </span>
+                          </Badge>
+                        )}
+                      </div>
                     </Table.Cell>
                     <Table.Cell data-label="Size" className="whitespace-nowrap text-kumo-subtle tabular-nums">{entry.isDirectory ? "—" : formatBytes(entry.size)}</Table.Cell>
                     <Table.Cell data-label="Modified" className="whitespace-nowrap text-kumo-subtle">{formatDate(entry.modifiedAt)}</Table.Cell>
@@ -518,6 +610,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
                           {canInstallPlugin(entry) && <DropdownMenu.Item icon={PackageIcon} disabled={!canModify || pluginInstall.isPending} onClick={() => pluginInstall.mutate({ kind: "files", path: entry.path })}>Install plugin (copy to plugins)</DropdownMenu.Item>}
                           {!entry.isDirectory && entry.name.toLowerCase().endsWith(".zip") && <DropdownMenu.Item icon={FileZipIcon} disabled={!canModify} onClick={() => mutate.mutate(() => api.extractFile(serverId, entry.path, path))}>Extract here</DropdownMenu.Item>}
                           <DropdownMenu.Item icon={ArrowsLeftRightIcon} disabled={!canModify} onClick={() => { setDialog({ kind: "operation", operation: { type: "move", entry }, value: entry.path }) }}>Move or rename</DropdownMenu.Item>
+                          <DropdownMenu.Item icon={InfoCircleIcon} onClick={() => openProperties(entry)}>Properties</DropdownMenu.Item>
                           <DropdownMenu.Separator />
                           <DropdownMenu.Item icon={TrashIcon} variant="danger" disabled={!canModify} onClick={() => setDialog({ kind: "delete", entry })}>Delete</DropdownMenu.Item>
                         </DropdownMenu.Content>
@@ -531,6 +624,105 @@ function ServerFiles({ serverId }: { serverId: string }) {
           </div>
         )}
       </Section>
+
+      <Modal
+        open={Boolean(propertiesEntry)}
+        onOpenChange={(open) => { if (!open && !saveExclusions.isPending) close("properties") }}
+        dismissible={!saveExclusions.isPending}
+        size="lg"
+        title={shownProperties?.name ?? "Properties"}
+        description={shownProperties?.isDirectory ? "Folder properties" : "File properties"}
+        footer={<ModalClose disabled={saveExclusions.isPending}>Close</ModalClose>}
+      >
+        {shownProperties && (() => {
+          const itemExclusion = supportsBackups
+            ? exclusionState(excludedPaths, shownProperties.path, shownProperties.isDirectory)
+            : { kind: "none" as const }
+          const checked = itemExclusion.kind === "direct" || itemExclusion.kind === "inherited"
+          const inherited = itemExclusion.kind === "inherited"
+          const saveError = exclusionLimitError ?? saveExclusions.error?.message
+          return (
+            <div className="flex flex-col gap-5">
+              <DetailList className="sm:grid-cols-2" items={[
+                { label: "Path", value: shownProperties.path, mono: true },
+                { label: "Type", value: shownProperties.isDirectory ? "Folder" : "File" },
+                ...(!shownProperties.isDirectory ? [{ label: "Size", value: formatBytes(shownProperties.size) }] : []),
+                { label: "Modified", value: formatDate(shownProperties.modifiedAt) },
+              ]} />
+              {supportsBackups && (
+                <div className="flex flex-col gap-3 border-t border-kumo-hairline pt-4">
+                  <h3 className="text-sm font-semibold text-kumo-default">Backups</h3>
+                  <QueryFeedback query={backupSettings} title="Could not load backup exclusions" />
+                  {backupSettings.isLoading ? (
+                    <Skeleton className="h-10" />
+                  ) : backupSettings.data ? (
+                    <>
+                      <SwitchField
+                        id="file-backup-exclusion"
+                        label="Exclude from backups"
+                        description={
+                          inherited
+                            ? `Excluded because parent folder “${itemExclusion.ancestor}” is excluded from backups.`
+                            : shownProperties.isDirectory
+                              ? "Leave this folder and everything inside it out of backups. Server exports still include everything."
+                              : "Leave this file out of backups. Server exports still include everything."
+                        }
+                        checked={checked}
+                        disabled={inherited || saveExclusions.isPending}
+                        onCheckedChange={(next) =>
+                          updateExclusions(
+                            toggleExcludedPath(excludedPaths, shownProperties.path),
+                            next
+                              ? `Excluded ${shownProperties.name} from backups`
+                              : `Included ${shownProperties.name} in backups`,
+                          )
+                        }
+                      />
+                      {itemExclusion.kind === "inherited" && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-kumo-elevated px-3 py-2.5 text-sm ring ring-kumo-hairline">
+                          <span className="text-pretty text-kumo-subtle">
+                            Remove the parent exclusion to manage this item on its own.
+                          </span>
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            disabled={saveExclusions.isPending}
+                            loading={saveExclusions.isPending}
+                            onClick={() =>
+                              updateExclusions(
+                                removeExcludedPath(excludedPaths, itemExclusion.ancestor),
+                                `Included ${itemExclusion.ancestor} in backups`,
+                              )
+                            }
+                          >
+                            Include {itemExclusion.ancestor}
+                          </Button>
+                        </div>
+                      )}
+                      {itemExclusion.kind === "partial" && (
+                        <p className="text-sm text-pretty text-kumo-subtle">
+                          {itemExclusion.nested.length === 1
+                            ? `1 item inside this folder is already excluded (${itemExclusion.nested[0]}).`
+                            : `${itemExclusion.nested.length} items inside this folder are already excluded.`}{" "}
+                          Excluding this folder replaces nested entries.
+                        </p>
+                      )}
+                      {saveError && (
+                        <Banner
+                          variant="error"
+                          role="alert"
+                          title="Could not update backup exclusion"
+                          description={saveError}
+                        />
+                      )}
+                    </>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          )
+        })()}
+      </Modal>
 
       <Modal
         open={Boolean(operation)}
@@ -680,51 +872,77 @@ function PlayerListTab({ title, description, players, addLabel, removeLabel, add
   </Section>
 }
 
-const exclusionLines = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-
 function BackupExclusionsSection({ serverId }: { serverId: string }) {
   const queryClient = useQueryClient()
+  const [pickerOpen, setPickerOpen] = useState(false)
   const settings = useQuery({ queryKey: ["backup-settings", serverId], queryFn: () => api.backupSettings(serverId) })
-  const saved = settings.data?.excludedPaths.join("\n") ?? ""
-  const [draft, setDraft] = useState<string>()
-  const dirty = draft !== undefined && exclusionLines(draft).join("\n") !== saved
-  const unsaved = useUnsavedChanges(dirty)
-  const save = useMutation({
-    mutationFn: (paths: string[]) => api.saveBackupSettings(serverId, paths),
-    onSuccess: (result) => {
-      queryClient.setQueryData(["backup-settings", serverId], result)
-      setDraft(undefined)
-      toast.success("Backup exclusions saved")
+  const excludedPaths = useMemo(
+    () => normalizeExcludedPaths(settings.data?.excludedPaths ?? []),
+    [settings.data?.excludedPaths],
+  )
+  const remove = useMutation({
+    mutationFn: ({ paths }: { paths: string[]; removed: string }) => api.saveBackupSettings(serverId, paths),
+    onSuccess: (result, { removed }) => {
+      queryClient.setQueryData<BackupSettingsDto>(["backup-settings", serverId], result)
+      toast.success(`Included ${removed} in backups`)
     },
+    onError: (error) => toast.error(error.message),
   })
-  const discard = () => { setDraft(undefined); save.reset() }
-  const submit = (event: FormEvent) => {
-    event.preventDefault()
-    if (draft !== undefined && dirty) save.mutate(exclusionLines(draft))
-  }
-  return <Section title="Excluded paths" description="Manual and scheduled backups leave these files and folders out. Use it for large data the server can rebuild, such as map renders.">
-    <QueryFeedback query={settings} />
-    <form className="flex flex-col gap-3" onSubmit={submit}>
-      <InputArea
-        label="Paths to leave out"
-        description="One path per line, relative to the server folder, for example bluemap or world/region. A folder includes everything inside it. Enter exact names; wildcards are not supported."
-        className="font-mono text-sm"
-        rows={4}
-        spellCheck={false}
-        autoComplete="off"
-        disabled={!settings.data || save.isPending}
-        value={draft ?? saved}
-        error={save.error?.message}
-        onChange={(event) => { setDraft(event.target.value); if (save.isError) save.reset() }}
+
+  return (
+    <Section
+      title="Excluded paths"
+      description="Manual, scheduled, and pre-core-change backups leave these files and folders out. Server exports always include everything."
+      actions={
+        <Button size="sm" icon={FolderIcon} disabled={!settings.data} onClick={() => setPickerOpen(true)}>
+          Browse files
+        </Button>
+      }
+    >
+      <QueryFeedback query={settings} />
+      {settings.isLoading ? (
+        <Skeleton className="h-12" />
+      ) : settings.isError && !settings.data ? null : excludedPaths.length === 0 ? (
+        <EmptyState
+          inset
+          size="sm"
+          icon={<FolderIcon />}
+          title="No excluded paths"
+          description="All server files are included in backups. Browse files to leave out large rebuildable data such as map renders."
+        />
+      ) : (
+        <ul
+          aria-label="Excluded backup paths"
+          className="flex flex-col divide-y divide-kumo-hairline rounded-lg ring ring-kumo-hairline"
+        >
+          {excludedPaths.map((item) => (
+            <li key={item} className="flex items-center justify-between gap-3 px-3 py-2">
+              <span className="min-w-0 font-mono text-sm text-kumo-default [overflow-wrap:anywhere]">{item}</span>
+              <Button
+                size="xs"
+                variant="ghost"
+                shape="square"
+                icon={<XIcon size={16} />}
+                aria-label={`Remove ${item}`}
+                disabled={remove.isPending}
+                onClick={() => remove.mutate({ paths: removeExcludedPath(excludedPaths, item), removed: item })}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="max-w-3xl text-sm text-pretty text-kumo-subtle">
+        Restoring a backup keeps the live content at the paths that backup left out. You can also toggle backup exclusions from Properties in Files.
+      </p>
+      <BackupExclusionsModal
+        serverId={serverId}
+        open={pickerOpen}
+        savedPaths={excludedPaths}
+        onOpenChange={setPickerOpen}
+        onSaved={(paths) => queryClient.setQueryData<BackupSettingsDto>(["backup-settings", serverId], { excludedPaths: paths })}
       />
-      <p className="max-w-3xl text-sm text-pretty text-kumo-subtle">Exports and the safety copy taken before a server core change always include everything. Restoring a backup keeps the live content at the paths that backup left out.</p>
-      <div className="flex flex-wrap gap-2">
-        <Button type="submit" variant="primary" loading={save.isPending} disabled={!dirty}>Save exclusions</Button>
-        <Button type="button" variant="secondary" disabled={!dirty || save.isPending} onClick={discard}>Discard</Button>
-      </div>
-    </form>
-    {unsaved.dialog}
-  </Section>
+    </Section>
+  )
 }
 
 function KeptPaths({ backup }: { backup: BackupDto }) {

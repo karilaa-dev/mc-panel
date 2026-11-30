@@ -74,7 +74,7 @@ public sealed class ServerSoftwareService(
         if (request.CreateBackup)
         {
             await operations.ProgressAsync(jobId, 5, "Creating the pre-change backup", cancellationToken);
-            await backups.CreateLockedAsync(serverId, jobId, "Before server core change", cancellationToken);
+            await backups.CreateConfiguredLockedAsync(serverId, jobId, "Before server core change", cancellationToken);
             await db.Entry(server).ReloadAsync(cancellationToken);
             EnsureStopped(server);
         }

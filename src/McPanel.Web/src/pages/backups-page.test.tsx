@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { render, screen, waitFor } from "@testing-library/react"
+import { render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { createMemoryRouter, Link, RouterProvider } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -10,6 +10,7 @@ import { BackupsPage } from "@/pages/operations-pages"
 vi.mock("@/lib/api", () => ({
   api: {
     server: vi.fn(),
+    files: vi.fn(),
     backups: vi.fn(),
     createBackup: vi.fn(),
     restoreBackup: vi.fn(),
@@ -128,63 +129,113 @@ describe("BackupsPage for Velocity", () => {
 })
 
 describe("BackupsPage excluded paths", () => {
+  const rootEntries = [
+    { name: "bluemap", path: "bluemap", isDirectory: true, size: 0, modifiedAt: "2026-07-20T00:00:00Z" },
+    { name: "logs", path: "logs", isDirectory: true, size: 0, modifiedAt: "2026-07-20T00:00:00Z" },
+    { name: "server.properties", path: "server.properties", isDirectory: false, size: 1200, modifiedAt: "2026-07-20T00:00:00Z" },
+  ]
+  const logEntries = [
+    { name: "latest.log", path: "logs/latest.log", isDirectory: false, size: 4096, modifiedAt: "2026-07-20T00:00:00Z" },
+    { name: "debug.log", path: "logs/debug.log", isDirectory: false, size: 2048, modifiedAt: "2026-07-20T00:00:00Z" },
+  ]
+  const bluemapEntries = [
+    { name: "web", path: "bluemap/web", isDirectory: true, size: 0, modifiedAt: "2026-07-20T00:00:00Z" },
+    { name: "core.conf", path: "bluemap/core.conf", isDirectory: false, size: 512, modifiedAt: "2026-07-20T00:00:00Z" },
+  ]
+
   beforeEach(() => {
     mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.backups.mockResolvedValue([])
     mockedApi.backupDownloadUrl.mockReturnValue("/download/archive.zip")
+    mockedApi.files.mockImplementation(async (_id, directory = "") => {
+      if (directory === "logs") return logEntries
+      if (directory === "bluemap") return bluemapEntries
+      return rootEntries
+    })
+    mockedApi.saveBackupSettings.mockImplementation(async (_id, excludedPaths) => ({ excludedPaths }))
   })
 
-  it("saves one trimmed path per line and keeps the format guidance visible", async () => {
-    mockedApi.backups.mockResolvedValue([])
-    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: ["logs/latest.log"] })
-    mockedApi.saveBackupSettings.mockResolvedValue({ excludedPaths: ["bluemap", "logs/latest.log"] })
+  it("opens the file explorer modal, lets the user toggle folders and nested files with checkboxes, and saves", async () => {
     const user = userEvent.setup()
     renderPage()
 
-    const field = await screen.findByLabelText("Paths to leave out")
-    await waitFor(() => expect(field).toHaveValue("logs/latest.log"))
-    expect(screen.getByText(/One path per line, relative to the server folder/)).toBeVisible()
-    const save = screen.getByRole("button", { name: "Save exclusions" })
+    expect(await screen.findByText("No excluded paths")).toBeVisible()
+    await user.click(screen.getByRole("button", { name: "Browse files" }))
+    const dialog = await screen.findByRole("dialog")
+
+    const save = within(dialog).getByRole("button", { name: "Save exclusions" })
     expect(save).toBeDisabled()
 
-    await user.clear(field)
-    await user.type(field, "  bluemap/  {enter}{enter}logs/latest.log")
+    await user.click(await within(dialog).findByRole("checkbox", { name: "Exclude bluemap from backups" }))
+    await user.click(within(dialog).getByRole("button", { name: "Open folder logs" }))
+    await user.click(await within(dialog).findByRole("checkbox", { name: "Exclude logs/latest.log from backups" }))
+
+    const selected = within(dialog).getByRole("list", { name: "Selected excluded paths" })
+    expect(selected).toHaveTextContent("bluemap")
+    expect(selected).toHaveTextContent("logs/latest.log")
+    expect(save).toBeEnabled()
+
     await user.click(save)
+    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", ["bluemap", "logs/latest.log"]))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
 
-    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", ["bluemap/", "logs/latest.log"]))
-    await waitFor(() => expect(field).toHaveValue("bluemap\nlogs/latest.log"))
+    const list = await screen.findByRole("list", { name: "Excluded backup paths" })
+    expect(list).toHaveTextContent("bluemap")
+    expect(list).toHaveTextContent("logs/latest.log")
   })
 
-  it("keeps unsaved exclusions when navigation is canceled and allows explicit discard", async () => {
-    mockedApi.backups.mockResolvedValue([])
-    const user = userEvent.setup()
-    renderPage()
-    const field = await screen.findByLabelText("Paths to leave out")
-    await waitFor(() => expect(field).toBeEnabled())
-    await user.type(field, "bluemap")
-
-    const leave = screen.getByRole("link", { name: "Leave backups" })
-    await user.click(leave)
-    await user.click(await screen.findByRole("button", { name: "Keep editing" }))
-    expect(field).toHaveValue("bluemap")
-    await user.click(leave)
-    await user.click(await screen.findByRole("button", { name: "Discard changes" }))
-    expect(await screen.findByText("Other page")).toBeVisible()
-    expect(mockedApi.saveBackupSettings).not.toHaveBeenCalled()
-  })
-
-  it("shows a rejected path next to the field and keeps the draft", async () => {
-    mockedApi.backups.mockResolvedValue([])
-    mockedApi.saveBackupSettings.mockRejectedValue(new Error("“../world” must stay inside the server folder without . or .. segments."))
+  it("shows indeterminate parent folders, disables inherited children, and allows removing exclusions directly", async () => {
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: ["bluemap", "logs/latest.log"] })
     const user = userEvent.setup()
     renderPage()
 
-    const field = await screen.findByLabelText("Paths to leave out")
-    await waitFor(() => expect(field).toBeEnabled())
-    await user.type(field, "../world")
-    await user.click(screen.getByRole("button", { name: "Save exclusions" }))
+    const list = await screen.findByRole("list", { name: "Excluded backup paths" })
+    expect(list).toHaveTextContent("bluemap")
+    expect(list).toHaveTextContent("logs/latest.log")
 
-    expect(await screen.findByText(/must stay inside the server folder/)).toBeVisible()
-    expect(field).toHaveValue("../world")
+    await user.click(screen.getByRole("button", { name: "Browse files" }))
+    const dialog = await screen.findByRole("dialog")
+
+    const logsBox = await within(dialog).findByRole("checkbox", { name: "Exclude logs from backups" })
+    expect(logsBox).toHaveAttribute("aria-checked", "mixed")
+    expect(within(dialog).getByText("1 excluded")).toBeVisible()
+
+    // Opening an excluded folder disables inherited checkboxes until the parent is included.
+    await user.click(within(dialog).getByRole("button", { name: "Open folder bluemap" }))
+    const childBox = await within(dialog).findByRole("checkbox", { name: "Exclude bluemap/core.conf from backups" })
+    expect(childBox).toBeChecked()
+    expect(childBox).toHaveAttribute("aria-disabled", "true")
+    await user.click(within(dialog).getByRole("button", { name: "Include bluemap" }))
+    await waitFor(() => expect(childBox).not.toBeChecked())
+    expect(childBox).not.toHaveAttribute("aria-disabled", "true")
+
+    // Navigate back to Root and check logs to collapse logs/latest.log into logs.
+    await user.click(within(dialog).getByRole("button", { name: "Root" }))
+    await user.click(await within(dialog).findByRole("checkbox", { name: "Exclude logs from backups" }))
+    await user.click(within(dialog).getByRole("button", { name: "Save exclusions" }))
+    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", ["logs"]))
+
+    // Remove the remaining path straight from the Backups page list.
+    await user.click(await screen.findByRole("button", { name: "Remove logs" }))
+    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", []))
+  })
+
+  it("discards unsaved modal changes on cancel and preserves selection when save fails", async () => {
+    mockedApi.saveBackupSettings.mockRejectedValueOnce(new Error("“bluemap” is or passes through a symbolic link."))
+    const user = userEvent.setup()
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Browse files" }))
+    const dialog = await screen.findByRole("dialog")
+    await user.click(await within(dialog).findByRole("checkbox", { name: "Exclude bluemap from backups" }))
+    await user.click(within(dialog).getByRole("button", { name: "Save exclusions" }))
+
+    expect(await within(dialog).findByText(/symbolic link/)).toBeVisible()
+    expect(within(dialog).getByRole("checkbox", { name: "Exclude bluemap from backups" })).toBeChecked()
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    expect(screen.getByText("No excluded paths")).toBeVisible()
   })
 
   it("lists the paths a restore keeps in its confirmation", async () => {

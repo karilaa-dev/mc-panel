@@ -17,6 +17,8 @@ vi.mock("@/lib/api", () => ({
     readFile: vi.fn(),
     saveFile: vi.fn(),
     installPluginFromFiles: vi.fn(),
+    backupSettings: vi.fn(),
+    saveBackupSettings: vi.fn(),
   },
 }))
 
@@ -53,7 +55,11 @@ function renderPage() {
 }
 
 describe("FilesPage mutation availability", () => {
-  beforeEach(() => mockedApi.files.mockResolvedValue([]))
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockedApi.files.mockResolvedValue([])
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: [] })
+  })
 
   it("shows a failed request instead of an empty directory", async () => {
     mockedApi.server.mockResolvedValue(server("Stopped"))
@@ -155,6 +161,7 @@ describe("File image preview", () => {
       static revokeObjectURL = revokeObjectURL
     })
     mockedApi.server.mockResolvedValue(server("Running"))
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: [] })
     mockedApi.files.mockResolvedValue([{ name: "server-icon.PNG", path: "server-icon.PNG", size: 100, isDirectory: false, modifiedAt: "2026-09-05T00:00:00Z" }])
     mockedApi.downloadFile.mockResolvedValue(new Blob(["image"], { type: "application/octet-stream" }))
   })
@@ -189,6 +196,7 @@ describe("FilesPage plugin installation", () => {
   it("copies a JAR into plugins from its menu and refreshes the listing", async () => {
     const user = userEvent.setup()
     mockedApi.server.mockResolvedValue(server("Running", "Velocity"))
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: [] })
     mockedApi.files.mockResolvedValue([jar])
     mockedApi.installPluginFromFiles.mockResolvedValue({
       fileName: "motd.jar", alreadyInstalled: false, restartRequired: true,
@@ -205,11 +213,117 @@ describe("FilesPage plugin installation", () => {
   it("offers Install plugin only on servers that load plugins", async () => {
     const user = userEvent.setup()
     mockedApi.server.mockResolvedValue(server("Stopped", "Fabric"))
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: [] })
     mockedApi.files.mockResolvedValue([jar])
     renderPage()
 
     await user.click(await screen.findByRole("button", { name: "Actions for motd.jar" }))
     expect(await screen.findByRole("menuitem", { name: "Move or rename" })).toBeVisible()
     expect(screen.queryByRole("menuitem", { name: /Install plugin/ })).not.toBeInTheDocument()
+  })
+})
+
+describe("FilesPage properties and backup exclusion", () => {
+  const rootEntries = [
+    { name: "bluemap", path: "bluemap", isDirectory: true, size: 0, modifiedAt: "2026-09-05T00:00:00Z" },
+    { name: "logs", path: "logs", isDirectory: true, size: 0, modifiedAt: "2026-09-05T00:00:00Z" },
+    { name: "notes.txt", path: "notes.txt", isDirectory: false, size: 2048, modifiedAt: "2026-09-05T00:00:00Z" },
+  ]
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockedApi.server.mockResolvedValue(server("Running"))
+    mockedApi.files.mockResolvedValue(rootEntries)
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: [] })
+    mockedApi.saveBackupSettings.mockImplementation(async (_id, excludedPaths) => ({ excludedPaths }))
+  })
+
+  it("toggles backup exclusion for a folder or file from its Properties modal", async () => {
+    const user = userEvent.setup()
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Actions for bluemap" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Properties" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText("bluemap", { selector: "dd" })).toBeVisible()
+
+    const toggle = await within(dialog).findByRole("switch", { name: "Exclude from backups" })
+    expect(toggle).not.toBeChecked()
+    await user.click(toggle)
+    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", ["bluemap"]))
+    await waitFor(() => expect(toggle).toBeChecked())
+
+    await user.click(within(dialog).getAllByRole("button", { name: "Close" })[0])
+    expect(await screen.findByText("Excluded from backups")).toBeVisible()
+
+    await user.click(screen.getByRole("button", { name: "Actions for bluemap" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Properties" }))
+    const reopened = await screen.findByRole("dialog")
+    await user.click(await within(reopened).findByRole("switch", { name: "Exclude from backups" }))
+    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", []))
+  })
+
+  it("collapses nested exclusions when excluding their parent folder from Properties", async () => {
+    const user = userEvent.setup()
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: ["logs/latest.log"] })
+    renderPage()
+
+    expect(await screen.findByText("1 excluded")).toBeVisible()
+    await user.click(screen.getByRole("button", { name: "Actions for logs" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Properties" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText(/1 item inside this folder is already excluded/)).toBeVisible()
+
+    await user.click(within(dialog).getByRole("switch", { name: "Exclude from backups" }))
+    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", ["logs"]))
+  })
+
+  it("explains inherited parent exclusions and lets the user include the parent folder", async () => {
+    const user = userEvent.setup()
+    mockedApi.backupSettings.mockResolvedValue({ excludedPaths: ["bluemap"] })
+    mockedApi.files.mockImplementation(async (_id, directory = "") =>
+      directory === "bluemap"
+        ? [{ name: "settings.conf", path: "bluemap/settings.conf", isDirectory: false, size: 512, modifiedAt: "2026-09-05T00:00:00Z" }]
+        : rootEntries,
+    )
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "bluemap" }))
+    expect(await screen.findByText(/This folder is excluded from backups via/)).toBeVisible()
+    await user.click(await screen.findByRole("button", { name: "Actions for settings.conf" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Properties" }))
+
+    const dialog = await screen.findByRole("dialog")
+    const toggle = await within(dialog).findByRole("switch", { name: "Exclude from backups" })
+    expect(toggle).toBeChecked()
+    expect(toggle).toBeDisabled()
+
+    await user.click(within(dialog).getByRole("button", { name: "Include bluemap" }))
+    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", []))
+  })
+
+  it("allows toggling backup exclusions even while file mutations are paused", async () => {
+    const user = userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Updating"))
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Actions for notes.txt" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Properties" }))
+    const dialog = await screen.findByRole("dialog")
+    await user.click(await within(dialog).findByRole("switch", { name: "Exclude from backups" }))
+    await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", ["notes.txt"]))
+  })
+
+  it("omits backup exclusion controls in Properties for Gate proxies", async () => {
+    const user = userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Running", "Gate"))
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Actions for notes.txt" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Properties" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText("notes.txt", { selector: "dd" })).toBeVisible()
+    expect(within(dialog).queryByRole("switch", { name: "Exclude from backups" })).not.toBeInTheDocument()
+    expect(mockedApi.backupSettings).not.toHaveBeenCalled()
   })
 })
