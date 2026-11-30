@@ -3,9 +3,12 @@ import { Navigate, useParams } from "react-router-dom"
 import { useIsMutating, useMutation, useMutationState, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { Badge, Banner, Button, LinkButton, Table, Tabs, cn } from "@cloudflare/kumo"
 import { AlertTriangleFilledIcon, ArrowUpIcon, CubeIcon, FolderIcon, ListCheckIcon, PackageIcon, RefreshIcon, UploadIcon } from "@/components/icons"
-import { ApiError, api } from "@/lib/api"
-import type { ExtensionUpdateSeenDto, ExtensionUpdatesDto, JobDto, ModFileDto, ModParseStatus, ServerKind, ServerSummaryDto } from "@/lib/contracts"
-import { applyUpdatesKey, trackUpdateJobs, unobservedMessage, type UpdateOutcome, type UpdateTarget } from "@/lib/extension-update-jobs"
+import { ApiError, api, isReplacePrompt } from "@/lib/api"
+import type { ExtensionReplacementDto, ExtensionUpdateSeenDto, ExtensionUpdatesDto, JobDto, ModFileDto, ModParseStatus, ServerKind, ServerSummaryDto } from "@/lib/contracts"
+import {
+  applyUpdatesKey, previewUpdateReplacements, trackUpdateJobs, unobservedMessage,
+  type UpdateOutcome, type UpdateReplacement, type UpdateTarget,
+} from "@/lib/extension-update-jobs"
 import { toast } from "@/lib/toast"
 import { useBelowWidth } from "@/hooks/use-mobile"
 import { useRetained } from "@/hooks/use-retained"
@@ -15,6 +18,7 @@ import { HintButton } from "@/components/controls"
 import { EmptyState, ErrorBanner, SectionSkeleton, Skeleton } from "@/components/feedback"
 import { ConfirmDialog, Sheet } from "@/components/modal"
 import { ModrinthBrowser } from "@/components/modrinth-browser"
+import { ExtensionReplaceDialog, ExtensionUpdatesReplaceDialog } from "@/components/extension-replace-dialog"
 import { ExtensionIcon } from "@/components/extension-icon"
 import { Page } from "@/components/page"
 import { DetailList, Section } from "@/components/section"
@@ -84,7 +88,7 @@ function updateTarget(file: ModFileDto): UpdateTarget | undefined {
   }
 }
 
-const updateRequest = ({ fileName, versionId, installedVersionId }: UpdateTarget) => ({ fileName, versionId, installedVersionId })
+const updateRequest = ({ fileName, versionId, installedVersionId, replace }: UpdateTarget) => ({ fileName, versionId, installedVersionId, replace })
 
 /** Files whose outcome is not a success, kept on the page after the toast is gone. */
 type UpdateReport = { total: number; updated: number; problems: Extract<UpdateOutcome, { message: string }>[] }
@@ -222,6 +226,7 @@ function PluginSources({ serverId, canModify, modifyHint }: { serverId: string; 
     />
     <LinkButton href={`/servers/${serverId}/files`} variant="secondary" icon={FolderIcon}>Open Files</LinkButton>
     <HintButton variant="primary" icon={UploadIcon} loading={install.isPending} disabled={!canModify || install.isPending} hint={modifyHint} onClick={() => uploadRef.current?.click()}>Upload plugin JAR</HintButton>
+    <ExtensionReplaceDialog kind="plugin" replacements={install.pendingReplacement} pending={install.isPending} onConfirm={install.confirmReplacement} onCancel={install.cancelReplacement} />
   </>
 }
 
@@ -324,7 +329,11 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
   // and reopened mid-update keeps them disabled instead of offering them again.
   const applying: ReadonlySet<string> = new Set(useMutationState({
     filters: { mutationKey: applyKey, status: "pending" },
-    select: (mutation) => (mutation.state.variables as UpdateTarget[] | undefined)?.map((target) => target.fileName) ?? [],
+    // A single update's variables are its target list; Update all's carry the list as `targets`.
+    select: (mutation) => {
+      const variables = mutation.state.variables as UpdateTarget[] | { targets: UpdateTarget[] } | undefined
+      return (Array.isArray(variables) ? variables : variables?.targets ?? []).map((target) => target.fileName)
+    },
   }).flat())
   const report = useQuery({
     queryKey: updateReportKey(serverId, kind),
@@ -357,13 +366,37 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
   // Single and bulk updates share one mutation key; each handler also checks it synchronously, so
   // two activations in the same tick cannot both start.
   const inFlight = () => queryClient.isMutating({ mutationKey: applyKey }) > 0
+  // A single update reports a preview that cannot be read, as it did before batching existed.
+  const previewUpdateReplacementsStrict = async (target: UpdateTarget): Promise<UpdateReplacement[]> => {
+    const preview = await api.previewExtensionUpdate(serverId, kind, updateRequest(target))
+    return preview.replacements?.length ? [{ target, replacements: preview.replacements }] : []
+  }
+  // An update that would also replace other installed files (another copy of the plugin, or a
+  // dependency at another version) waits for the administrator to confirm or cancel. `retry` marks
+  // one the queued job found while it ran (an earlier change created it), so confirming retries it.
+  type PendingReplacement = { target: UpdateTarget; replacements: ExtensionReplacementDto[]; retry?: boolean }
+  const [pendingReplacement, setPendingReplacement] = useState<PendingReplacement>()
   const apply = useMutation({
     mutationKey: applyKey,
-    mutationFn: async ([target]: UpdateTarget[]) => {
+    mutationFn: async ([target]: UpdateTarget[]): Promise<UpdateOutcome | PendingReplacement> => {
+      if (!target.replace) {
+        const [found] = await previewUpdateReplacementsStrict(target)
+        if (found) return found
+      }
       const job = await api.applyExtensionUpdate(serverId, kind, updateRequest(target))
-      return (await trackUpdateJobs([{ target, job }])).get(target.fileName)!
+      const outcome = (await trackUpdateJobs([{ target, job }])).get(target.fileName)!
+      if (outcome.status === "failed" && isReplacePrompt(outcome.message)) {
+        // The job stopped before changing anything; ask again with what is installed now.
+        const [found] = await previewUpdateReplacements(serverId, kind, [target])
+        if (found) return { ...found, retry: true }
+      }
+      return outcome
     },
     onSuccess: (outcome) => {
+      if ("replacements" in outcome) {
+        setPendingReplacement(outcome)
+        return
+      }
       const { name, versionNumber } = outcome.target
       if (outcome.status === "completed") toast.success(`${name} updated to ${versionNumber}`, { description: restartNote(1) })
       else if (outcome.status === "unknown") toast.warning(`${name} may still be updating`, { description: outcome.message })
@@ -378,10 +411,23 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
   const [confirming, setConfirming] = useState<UpdateTarget[]>()
   const confirmed = useRetained(confirming)
   const bulkPending = useIsMutating({ mutationKey: applyKey, predicate: (mutation) => mutation.options.meta?.bulk === true }) > 0
+  // Updates of an Update all that would also replace other installed files wait here, each with
+  // its own files. Before queuing (`retry` false) the administrator can replace and update all,
+  // update only the others, or cancel and queue nothing. After the batch ran (`retry` true) only
+  // the updates whose jobs stopped for an unconfirmed replacement are offered again; `base` is the
+  // report they merge into.
+  type BulkReplacement = { targets: UpdateTarget[]; entries: UpdateReplacement[]; retry: boolean; base?: UpdateReport }
+  const [bulkReplacement, setBulkReplacement] = useState<BulkReplacement>()
+  type BulkRequest = { targets: UpdateTarget[]; previewed?: boolean; base?: UpdateReport }
+  type BulkResult = { confirm: BulkReplacement } | { report: UpdateReport; retry: UpdateReplacement[] }
   const applyAll = useMutation({
     mutationKey: applyKey,
     meta: { bulk: true },
-    mutationFn: async (targets: UpdateTarget[]): Promise<UpdateReport> => {
+    mutationFn: async ({ targets, previewed = false, base }: BulkRequest): Promise<BulkResult> => {
+      if (!previewed) {
+        const entries = await previewUpdateReplacements(serverId, kind, targets)
+        if (entries.length) return { confirm: { targets, entries, retry: false } }
+      }
       let results
       try {
         ({ results } = await api.applyExtensionUpdates(serverId, kind, targets.map(updateRequest)))
@@ -404,9 +450,28 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       }
       const order = new Map(targets.map((target, index) => [target.fileName, index]))
       problems.sort((a, b) => order.get(a.target.fileName)! - order.get(b.target.fileName)!)
-      return { total: targets.length, updated: targets.length - problems.length, problems }
+      // A job that stopped for a replacement nobody confirmed changed nothing; offer just those again.
+      const conflicted = problems.flatMap((problem) => problem.status === "failed" && isReplacePrompt(problem.message) ? [problem.target] : [])
+      const retry = conflicted.length ? await previewUpdateReplacements(serverId, kind, conflicted) : []
+      let report: UpdateReport = { total: targets.length, updated: targets.length - problems.length, problems }
+      if (base) {
+        // A retry reports into the batch it came from.
+        const retried = new Set(targets.map((target) => target.fileName))
+        report = {
+          total: base.total,
+          updated: base.updated + report.updated,
+          problems: [...base.problems.filter((problem) => !retried.has(problem.target.fileName)), ...problems],
+        }
+      }
+      return { report, retry }
     },
-    onSuccess: (result) => {
+    onSuccess: (outcome) => {
+      if ("confirm" in outcome) {
+        setBulkReplacement(outcome.confirm)
+        return
+      }
+      const { report: result, retry } = outcome
+      if (retry.length) setBulkReplacement({ targets: retry.map((entry) => entry.target), entries: retry, retry: true, base: result })
       const noun = (count: number) => `${count} ${count === 1 ? kind : plural}`
       const restart = restartNote(result.updated)
       if (!result.problems.length) {
@@ -457,7 +522,16 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
       toast.error(modifyBlockedHint ?? `${title} cannot be changed right now.`)
       return
     }
-    applyAll.mutate(confirming)
+    applyAll.mutate({ targets: confirming })
+  }
+  function continueBulk(targets: UpdateTarget[], base?: UpdateReport) {
+    setBulkReplacement(undefined)
+    if (!targets.length || inFlight()) return
+    if (!canModify) {
+      toast.error(modifyBlockedHint ?? `${title} cannot be changed right now.`)
+      return
+    }
+    applyAll.mutate({ targets, previewed: true, base })
   }
   const checkedAt = updates.data?.checkedAt
   const updatesLine = updates.data?.pending
@@ -582,6 +656,44 @@ function ExtensionsPage({ kind }: { kind: ExtensionKind }) {
     >
       {confirmed && <UpdateTargetList targets={confirmed} />}
     </ConfirmDialog>
+    <ExtensionReplaceDialog
+      kind={kind}
+      replacements={pendingReplacement?.replacements}
+      onConfirm={(replace) => {
+        const target = pendingReplacement?.target
+        setPendingReplacement(undefined)
+        if (!target || inFlight()) return
+        if (!canModify) {
+          toast.error(modifyBlockedHint ?? `${title} cannot be changed right now.`)
+          return
+        }
+        apply.mutate([{ ...target, replace }])
+      }}
+      description={pendingReplacement?.retry
+        ? "While it ran, the update found another installed file to replace and changed nothing. Replacing retries the update."
+        : undefined}
+      onCancel={() => setPendingReplacement(undefined)}
+    />
+    <ExtensionUpdatesReplaceDialog
+      kind={kind}
+      entries={bulkReplacement?.entries}
+      retry={bulkReplacement?.retry}
+      others={bulkReplacement && !bulkReplacement.retry ? bulkReplacement.targets.length - bulkReplacement.entries.length : 0}
+      onConfirm={(confirmed) => {
+        const current = bulkReplacement
+        if (!current) return
+        // Same snapshot and order; only the updates with files to replace carry a confirmation.
+        const byFile = new Map(confirmed.map((entry) => [entry.target.fileName, entry.target]))
+        continueBulk(current.targets.map((target) => byFile.get(target.fileName) ?? target), current.base)
+      }}
+      onSkip={() => {
+        const current = bulkReplacement
+        if (!current) return
+        const conflicted = new Set(current.entries.map((entry) => entry.target.fileName))
+        continueBulk(current.targets.filter((target) => !conflicted.has(target.fileName)))
+      }}
+      onCancel={() => setBulkReplacement(undefined)}
+    />
     {showDetailsInSheet && <Sheet side="right" open={sheetOpen && Boolean(selected)} onOpenChange={setSheetOpen} title={sheetFile ? <DetailsTitle serverId={serverId} file={sheetFile} kind={kind} /> : `${title} details`} description={sheetFile && <FileNameLine fileName={sheetFile.fileName} />}>
       {sheetFile && <><div><StatusBadge status={sheetFile.status} /></div><DetailsContent file={sheetFile} kind={kind} action={updateAction} /></>}
     </Sheet>}

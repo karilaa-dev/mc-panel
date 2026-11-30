@@ -8,18 +8,27 @@ public sealed class PanelException(int statusCode, string code, string title, st
     public string Code { get; } = code;
     public string Title { get; } = title;
     public string? Detail { get; } = detail;
+    /// <summary>Structured problem members the browser can act on, such as files that a confirmed replacement would swap.</summary>
+    public IReadOnlyDictionary<string, object?>? Extensions { get; init; }
 }
 
 public static class PanelProblems
 {
-    public static IResult Result(PanelException exception, HttpContext context) => Results.Problem(new ProblemDetails
+    public static IResult Result(PanelException exception, HttpContext context)
     {
-        Status = exception.StatusCode,
-        Title = exception.Title,
-        Detail = exception.Detail,
-        Instance = context.Request.Path,
-        Extensions = { ["code"] = exception.Code, ["traceId"] = context.TraceIdentifier }
-    });
+        var problem = new ProblemDetails
+        {
+            Status = exception.StatusCode,
+            Title = exception.Title,
+            Detail = exception.Detail,
+            Instance = context.Request.Path,
+            Extensions = { ["code"] = exception.Code, ["traceId"] = context.TraceIdentifier }
+        };
+        if (exception.Extensions is { } extensions)
+            foreach (var (key, value) in extensions)
+                problem.Extensions.TryAdd(key, value);
+        return Results.Problem(problem);
+    }
 
     public static PanelException NotFound(string resource = "Resource") =>
         new(StatusCodes.Status404NotFound, "NOT_FOUND", $"{resource} was not found.");

@@ -107,6 +107,21 @@ public static partial class ApiEndpoints
             var job = await service.QueueAsync(id, request, token);
             return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
         });
+        // What a selection would replace beyond the project's own copies; nothing changes until a confirmed install.
+        api.MapPost("/servers/{id:guid}/mods/modrinth/preview", (
+            Guid id, InstallModrinthModRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+            service.PreviewInstallAsync(id, false, request?.ProjectId ?? "", request?.VersionId ?? "",
+                request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, token));
+        api.MapPost("/servers/{id:guid}/plugins/modrinth/preview", (
+            Guid id, InstallModrinthPluginRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+            service.PreviewInstallAsync(id, true, request?.ProjectId ?? "", request?.VersionId ?? "",
+                request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, token));
+        api.MapPost("/servers/{id:guid}/mods/updates/preview", (
+            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+            service.PreviewUpdateAsync(id, false, request, token));
+        api.MapPost("/servers/{id:guid}/plugins/updates/preview", (
+            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+            service.PreviewUpdateAsync(id, true, request, token));
         api.MapGet("/servers/{id:guid}/plugins", (Guid id, ModMetadataService service, CancellationToken token) =>
             service.ListPluginsAsync(id, token));
         api.MapPost("/servers/{id:guid}/plugins/modrinth", async (
@@ -147,7 +162,7 @@ public static partial class ApiEndpoints
         api.MapPost("/servers/{id:guid}/plugins/upload", InstallPluginUploadAsync);
         api.MapPost("/servers/{id:guid}/plugins/files", (
             Guid id, InstallPluginFileRequest request, PluginFileInstallerService service, CancellationToken token) =>
-            service.InstallFromFilesAsync(id, request?.Path ?? "", token));
+            service.InstallFromFilesAsync(id, request?.Path ?? "", token, request?.Replace));
         api.MapGet("/servers/{id:guid}/modpack/changes", (
             Guid id, ModpackService service, CancellationToken token) => service.ChangesAsync(id, token));
 
@@ -429,7 +444,18 @@ public static partial class ApiEndpoints
         catch (InvalidDataException) { throw PanelProblems.Validation("The multipart form data is invalid."); }
         if (form.Files.Count != 1) throw PanelProblems.Validation("Upload exactly one plugin JAR.");
         var file = form.Files.GetFile("file") ?? throw PanelProblems.Validation("Multipart field 'file' is required.");
-        return await service.InstallUploadAsync(id, file, token);
+        // A confirmed replacement travels as a JSON array of {fileName, sha512} in the "replace" field.
+        IReadOnlyList<ConfirmedExtensionReplacementDto>? replace = null;
+        if (form.TryGetValue("replace", out var replaceField) && !string.IsNullOrWhiteSpace(replaceField.ToString()))
+        {
+            try
+            {
+                replace = System.Text.Json.JsonSerializer.Deserialize<List<ConfirmedExtensionReplacementDto>>(
+                    replaceField.ToString(), new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+            }
+            catch (System.Text.Json.JsonException) { throw PanelProblems.Validation("The confirmed replacement is invalid."); }
+        }
+        return await service.InstallUploadAsync(id, file, token, replace);
     }
 
     private static async Task<IResult> UploadAsync(Guid id, string? path, HttpRequest request, FileManagerService files, CancellationToken token)

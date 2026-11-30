@@ -3,13 +3,15 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { api } from "@/lib/api"
+import { api, ApiError } from "@/lib/api"
 import type { ModFileDto, ServerKind } from "@/lib/contracts"
 import { ModsPage, PluginsPage } from "@/pages/mods-page"
 import { toast } from "@/lib/toast"
 import * as updateJobs from "@/lib/extension-update-jobs"
 
-vi.mock("@/lib/api", async (importOriginal) => ({ ApiError: (await importOriginal<typeof import("@/lib/api")>()).ApiError, api: {
+vi.mock("@/lib/api", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/lib/api")>()
+  return { ApiError: original.ApiError, replacementsOf: original.replacementsOf, isReplacePrompt: original.isReplacePrompt, api: {
   server: vi.fn(),
   mods: vi.fn(),
   plugins: vi.fn(),
@@ -26,8 +28,11 @@ vi.mock("@/lib/api", async (importOriginal) => ({ ApiError: (await importOrigina
   checkExtensionUpdates: vi.fn(),
   applyExtensionUpdate: vi.fn(),
   applyExtensionUpdates: vi.fn(),
+  previewModrinthInstall: vi.fn(),
+  previewExtensionUpdate: vi.fn(),
   modIconUrl: (id: string, fileName: string, revision: string) => `/api/v1/servers/${id}/mods/icon?file=${encodeURIComponent(fileName)}&v=${encodeURIComponent(revision)}`,
-} }))
+} }
+})
 
 const mockedApi = vi.mocked(api)
 const files: ModFileDto[] = [
@@ -120,6 +125,8 @@ describe("ModsPage", () => {
       id: "plugin-job", type: "InstallPlugin", state: "Completed", progress: 100, serverId: "server-1",
     })
     mockedApi.extensionUpdates.mockResolvedValue({ folder: "mods", available: 0, unseen: 0, pending: 0, checkedAt: null })
+    mockedApi.previewModrinthInstall.mockResolvedValue({ replacements: [] })
+    mockedApi.previewExtensionUpdate.mockResolvedValue({ replacements: [] })
     mockedApi.markExtensionUpdatesSeen.mockResolvedValue({ folder: "mods", available: 1, unseen: 0, pending: 0, checkedAt: "2026-11-29T08:00:00Z" })
     mockedApi.modpackChanges.mockResolvedValue({
       modpack: { name: "Pack", version: "1.0", source: "Modrinth" },
@@ -226,7 +233,7 @@ describe("ModsPage", () => {
     expect(checkbox).not.toBeChecked()
     await user.click(screen.getByRole("button", { name: "Install mod" }))
     await waitFor(() => expect(mockedApi.installModrinthMod).toHaveBeenCalledWith(
-      "server-1", "project-1", "version-1", [], false,
+      "server-1", "project-1", "version-1", [], false, undefined, [],
     ))
   })
 
@@ -256,11 +263,46 @@ describe("ModsPage", () => {
     expect(checkbox).not.toBeChecked()
     expect(checkbox).not.toHaveAttribute("aria-disabled", "true")
     expect(screen.getByRole("dialog")).toHaveTextContent(
-      "A different version is already installed: 0.100.4+1.21.8 (fabric-api-0.100.4.jar).",
+      "A different version is already installed: 0.100.4+1.21.8 (fabric-api-0.100.4.jar). Select it to replace the installed version with the one this mod requires; you will be asked to confirm.",
     )
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("remove the installed version")
     await user.click(screen.getByRole("button", { name: "Install mod" }))
     await waitFor(() => expect(mockedApi.installModrinthMod).toHaveBeenCalledWith(
-      "server-1", "project-1", "version-1", [], false,
+      "server-1", "project-1", "version-1", [], false, undefined, [],
+    ))
+  })
+
+  it("keeps a dependency pinned to another installed version selectable, and sends it once checked", async () => {
+    const user = userEvent.setup()
+    mockedApi.modrinthVersions.mockResolvedValue([{
+      id: "version-1", projectId: "project-1", name: "Build", versionNumber: "2.0",
+      versionType: "release", publishedAt: new Date().toISOString(), gameVersions: ["1.21.8"],
+      loaders: ["fabric"], fileName: "example.jar", fileSize: 100,
+      dependencies: [{
+        type: "required", projectId: "dependency-1", versionId: "dependency-version",
+        fileName: "required-api.jar", projectTitle: "Required API", projectUrl: null,
+        installedVersions: [{ versionId: "older-dependency-version", versionNumber: "0.9", fileName: "required-api-0.9.jar" }],
+      }, {
+        // Satisfied by the installed copy: nothing to install, so it cannot be selected.
+        type: "required", projectId: "dependency-2", versionId: null,
+        fileName: null, projectTitle: "Satisfied API", projectUrl: null,
+        installedVersions: [{ versionId: "any", versionNumber: "1.0", fileName: "satisfied-api.jar" }],
+      }],
+    }])
+    renderPage()
+
+    await user.click(await screen.findByRole("tab", { name: "Browse Modrinth" }))
+    await user.click(await screen.findByRole("button", { name: "Choose Example Project" }))
+    const pinned = await screen.findByRole("checkbox", { name: "Install Required API" })
+    expect(screen.getByRole("checkbox", { name: "Install Satisfied API" })).toHaveAttribute("aria-disabled", "true")
+    await user.click(pinned)
+    expect(pinned).toBeChecked()
+    await user.click(screen.getByRole("button", { name: "Install mod" }))
+    await waitFor(() => expect(mockedApi.previewModrinthInstall).toHaveBeenCalledWith("server-1", "mod", {
+      projectId: "project-1", versionId: "version-1", selectedDependencyProjectIds: ["dependency-1"], reinstall: false,
+    }))
+    await waitFor(() => expect(mockedApi.installModrinthMod).toHaveBeenCalledWith(
+      "server-1", "project-1", "version-1", ["dependency-1"], false, undefined, [],
     ))
   })
 
@@ -312,7 +354,7 @@ describe("ModsPage", () => {
     await user.click(screen.getByRole("button", { name: "Choose Example Plugin" }))
     await user.click(await screen.findByRole("button", { name: "Install plugin" }))
     await waitFor(() => expect(mockedApi.installModrinthPlugin).toHaveBeenCalledWith(
-      "server-1", "plugin-1", "version-1", ["dependency-1"], false,
+      "server-1", "plugin-1", "version-1", ["dependency-1"], false, undefined, [],
     ))
   })
 
@@ -409,7 +451,7 @@ describe("ModsPage", () => {
     expect(await within(dialog).findByRole("button", { name: "Downgrade mod" })).toBeVisible()
     expect(dialog).toHaveTextContent("This version is older; downgrading replaces it in place.")
     await user.click(within(dialog).getByRole("button", { name: "Downgrade mod" }))
-    await waitFor(() => expect(mockedApi.installModrinthMod).toHaveBeenCalledWith("server-1", "project-1", "older", [], false))
+    await waitFor(() => expect(mockedApi.installModrinthMod).toHaveBeenCalledWith("server-1", "project-1", "older", [], false, undefined, []))
   })
 
   it("offers to reinstall the exact installed plugin version and sends a real reinstall", async () => {
@@ -426,8 +468,8 @@ describe("ModsPage", () => {
     mockedApi.modrinthVersions.mockResolvedValue([{
       id: "velocity-2.6.26", projectId: "voicechat", name: "velocity-2.6.26", versionNumber: "velocity-2.6.26",
       versionType: "alpha", publishedAt: "2026-11-20T00:00:00Z", gameVersions: [], loaders: ["velocity"],
-      fileName: "voicechat-velocity-2.6.26.jar", fileSize: 100, dependencies: [],
-      installedVersions: [{ versionId: "velocity-2.6.26", versionNumber: "velocity-2.6.26", fileName: "voicechat-velocity-2.6.26.jar", publishedAt: "2026-11-20T00:00:00Z" }],
+      fileName: "voicechat-velocity-2.6.26.jar", fileSize: 100, fileSha512: "incoming-voicechat", dependencies: [],
+      installedVersions: [{ versionId: "velocity-2.6.26", versionNumber: "velocity-2.6.26", fileName: "voicechat-velocity-2.6.26.jar", publishedAt: "2026-11-20T00:00:00Z", sha512: "installed-voicechat" }],
     }])
     renderPluginsPage("Velocity")
 
@@ -440,7 +482,9 @@ describe("ModsPage", () => {
     // The dialog icon is drawn at the slot's own 40px size, so it is never cropped.
     expect(dialog.querySelector('[data-slot="dialog-icon"] [data-slot="avatar"]')).toHaveAttribute("data-size", "sm")
     await user.click(reinstall)
-    await waitFor(() => expect(mockedApi.installModrinthPlugin).toHaveBeenCalledWith("server-1", "voicechat", "velocity-2.6.26", [], true))
+    await waitFor(() => expect(mockedApi.installModrinthPlugin).toHaveBeenCalledWith("server-1", "voicechat", "velocity-2.6.26", [], true, undefined,
+      // The copy the dialog showed, so the job replaces exactly that file and content.
+      [{ fileName: "voicechat-velocity-2.6.26.jar", sha512: "installed-voicechat", incomingSha512: "incoming-voicechat" }]))
     await waitFor(() => expect(success).toHaveBeenCalledWith("Plugin reinstalled", expect.anything()))
   })
 
@@ -498,6 +542,146 @@ describe("ModsPage", () => {
     expect(screen.getByText("1 added mods")).toBeVisible()
   })
 
+  it("offers to replace a different installed copy of an uploaded plugin, and Escape keeps it", async () => {
+    const user = userEvent.setup()
+    const replacement = {
+      installed: { fileName: "Motd-spigot.jar", name: "Motd", version: "0.9" },
+      installedSha512: "abc123",
+      incoming: { fileName: "Motd-paper.jar", name: "Motd", version: "1.1" },
+      reason: "same-plugin-id" as const,
+      incomingSha512: "in-paper",
+    }
+    mockedApi.uploadPlugin.mockRejectedValueOnce(new ApiError("Motd 0.9 (Motd-spigot.jar) is already installed.", 409, "PLUGIN_ALREADY_INSTALLED", undefined, [replacement]))
+    renderPluginsPage()
+    const upload = await screen.findByRole("button", { name: "Upload plugin JAR" })
+    await waitFor(() => expect(upload).not.toHaveAttribute("aria-disabled", "true"))
+    const jar = new File(["jar"], "Motd-paper.jar", { type: "application/java-archive" })
+    await user.upload(screen.getByTestId("plugin-jar-input"), jar)
+
+    const dialog = await screen.findByRole("alertdialog", { name: "Replace the installed plugin?" })
+    const rows = within(dialog).getByRole("list", { name: "Files to replace" })
+    expect(rows).toHaveTextContent("Same plugin ID")
+    expect(rows).toHaveTextContent("InstalledMotd 0.9Motd-spigot.jar")
+    expect(rows).toHaveTextContent("Replaced byMotd 1.1Motd-paper.jar")
+    // Focus starts on the safe choice, and Escape cancels without sending anything.
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus())
+    await user.keyboard("{Escape}")
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(mockedApi.uploadPlugin).toHaveBeenCalledTimes(1)
+
+    mockedApi.uploadPlugin.mockRejectedValueOnce(new ApiError("Conflict", 409, "PLUGIN_ALREADY_INSTALLED", undefined, [replacement]))
+    mockedApi.uploadPlugin.mockResolvedValueOnce({
+      fileName: "Motd-paper.jar", alreadyInstalled: false, restartRequired: false, replacedFiles: ["Motd-spigot.jar"],
+      plugin: { fileName: "Motd-paper.jar", size: 10, metadataFormat: "plugin.yml", status: "Parsed", mods: [{ id: "Motd", name: "Motd", version: "1.1", description: null, authors: [] }] },
+    })
+    await user.upload(screen.getByTestId("plugin-jar-input"), jar)
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Replace" }))
+    // The confirmation names the file and the content it showed.
+    await waitFor(() => expect(mockedApi.uploadPlugin).toHaveBeenLastCalledWith("server-1", jar, [{ fileName: "Motd-spigot.jar", sha512: "abc123", incomingSha512: "in-paper" }]))
+  })
+
+  it("asks before a catalog install replaces another copy of the plugin and sends only the confirmed files", async () => {
+    const user = userEvent.setup()
+    mockedApi.modrinthSearch.mockResolvedValue({
+      projects: [{
+        id: "plugin-1", slug: "plugin", title: "Example Plugin", description: "A compatible plugin",
+        projectType: "plugin", author: "Author", downloads: 500, versions: ["1.21.8"],
+        categories: ["paper"], followers: 12,
+      }],
+      offset: 0, limit: 20, total: 1,
+    })
+    mockedApi.previewModrinthInstall.mockResolvedValueOnce({ replacements: [{
+      installed: { fileName: "example-spigot.jar", name: "Example", version: "1.0" },
+      installedSha512: "def456",
+      incoming: { fileName: "example-paper.jar", name: "Example", version: "1.1" },
+      reason: "same-plugin-id",
+      incomingSha512: "in-example",
+    }] })
+    renderPluginsPage()
+    await user.click(await screen.findByRole("tab", { name: "Browse Modrinth" }))
+    await user.click(await screen.findByRole("button", { name: "Choose Example Plugin" }))
+    await user.click(await screen.findByRole("button", { name: "Install plugin" }))
+
+    const dialog = await screen.findByRole("alertdialog", { name: "Replace the installed plugin?" })
+    expect(dialog).toHaveTextContent("example-spigot.jar")
+    expect(dialog).toHaveTextContent("example-paper.jar")
+    expect(mockedApi.installModrinthPlugin).not.toHaveBeenCalled()
+    await user.click(within(dialog).getByRole("button", { name: "Replace" }))
+    await waitFor(() => expect(mockedApi.installModrinthPlugin).toHaveBeenCalledWith(
+      "server-1", "plugin-1", "version-1", ["dependency-1"], false, [{ fileName: "example-spigot.jar", sha512: "def456", incomingSha512: "in-example" }], [],
+    ))
+    expect(mockedApi.previewModrinthInstall).toHaveBeenCalledTimes(1)
+  })
+
+  it("asks again when a catalog install's job finds a replacement nobody confirmed", async () => {
+    const user = userEvent.setup()
+    mockedApi.modrinthSearch.mockResolvedValue({
+      projects: [{
+        id: "plugin-1", slug: "plugin", title: "Example Plugin", description: "A compatible plugin",
+        projectType: "plugin", author: "Author", downloads: 500, versions: ["1.21.8"],
+        categories: ["paper"], followers: 12,
+      }],
+      offset: 0, limit: 20, total: 1,
+    })
+    const conflict = {
+      installed: { fileName: "example-spigot.jar", name: "Example", version: "1.0" }, installedSha512: "def456",
+      incoming: { fileName: "example-paper.jar", name: "Example", version: "1.1" }, reason: "same-plugin-id" as const, incomingSha512: "in-example",
+    }
+    // Nothing to replace when asked; the plugin appeared before the job ran.
+    mockedApi.previewModrinthInstall.mockResolvedValueOnce({ replacements: [] }).mockResolvedValueOnce({ replacements: [conflict] })
+    mockedApi.installModrinthPlugin.mockResolvedValueOnce({
+      id: "plugin-job", type: "InstallPlugin", state: "Failed", progress: 100, serverId: "server-1",
+      error: "Example 1.0 (example-spigot.jar) is already installed and would be replaced by Example 1.1 (example-paper.jar). Confirm the replacement to continue.",
+    })
+    renderPluginsPage()
+    await user.click(await screen.findByRole("tab", { name: "Browse Modrinth" }))
+    await user.click(await screen.findByRole("button", { name: "Choose Example Plugin" }))
+    await user.click(await screen.findByRole("button", { name: "Install plugin" }))
+
+    const dialog = await screen.findByRole("alertdialog", { name: "Replace the installed plugin?" })
+    expect(dialog).toHaveTextContent("example-spigot.jar")
+    await user.click(within(dialog).getByRole("button", { name: "Replace" }))
+    await waitFor(() => expect(mockedApi.installModrinthPlugin).toHaveBeenLastCalledWith(
+      "server-1", "plugin-1", "version-1", ["dependency-1"], false, [{ fileName: "example-spigot.jar", sha512: "def456", incomingSha512: "in-example" }], [],
+    ))
+    expect(mockedApi.installModrinthPlugin).toHaveBeenCalledTimes(2)
+  })
+
+  it("asks before a single update replaces another installed file and cancels without updating", async () => {
+    const user = userEvent.setup()
+    mockedApi.mods.mockResolvedValue([{
+      ...files[0],
+      modrinth: {
+        status: "Identified", projectId: "example-project", versionId: "v1", versionNumber: "1.2.3", checkedAt: "2026-11-29T08:00:00Z",
+        update: { versionId: "v2", versionNumber: "1.3.0", versionName: "Example 1.3", publishedAt: "2026-11-28T00:00:00Z", seen: true },
+      },
+    }])
+    mockedApi.previewExtensionUpdate.mockResolvedValue({ replacements: [{
+      installed: { fileName: "lib.jar", name: "Library", version: "1.0" },
+      installedSha512: "aaa",
+      incoming: { fileName: "lib-2.jar", name: "Library", version: "2.0" },
+      reason: "dependency-version",
+      incomingSha512: "bbb",
+    }] })
+    mockedApi.applyExtensionUpdate.mockResolvedValue({ id: "update-job", type: "InstallMod", state: "Running", progress: 10, serverId: "server-1" })
+    mockedApi.job.mockResolvedValue({ id: "update-job", type: "InstallMod", state: "Completed", progress: 100, serverId: "server-1" })
+    renderPage()
+
+    await user.click(await screen.findByRole("button", { name: "Update Example Mod (+1) to 1.3.0" }))
+    let dialog = await screen.findByRole("alertdialog", { name: "Replace the installed mod?" })
+    expect(dialog).toHaveTextContent("Dependency at another version")
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(mockedApi.applyExtensionUpdate).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole("button", { name: "Update Example Mod (+1) to 1.3.0" }))
+    dialog = await screen.findByRole("alertdialog", { name: "Replace the installed mod?" })
+    await user.click(within(dialog).getByRole("button", { name: "Replace" }))
+    await waitFor(() => expect(mockedApi.applyExtensionUpdate).toHaveBeenCalledWith("server-1", "mod", {
+      fileName: "example.jar", versionId: "v2", installedVersionId: "v1", replace: [{ fileName: "lib.jar", sha512: "aaa", incomingSha512: "bbb" }],
+    }))
+  })
+
   it("keeps every plugin source reachable on an empty Velocity inventory and uploads a JAR", async () => {
     const user = userEvent.setup()
     mockedApi.plugins.mockResolvedValue([])
@@ -514,7 +698,7 @@ describe("ModsPage", () => {
     await waitFor(() => expect(upload).not.toHaveAttribute("aria-disabled", "true"))
     const jar = new File(["jar"], "motd.jar", { type: "application/java-archive" })
     await user.upload(screen.getByTestId("plugin-jar-input"), jar)
-    await waitFor(() => expect(mockedApi.uploadPlugin).toHaveBeenCalledWith("server-1", jar))
+    await waitFor(() => expect(mockedApi.uploadPlugin).toHaveBeenCalledWith("server-1", jar, undefined))
     await waitFor(() => expect(mockedApi.plugins).toHaveBeenCalledTimes(2))
 
     await user.click(screen.getByRole("button", { name: "Browse Modrinth" }))
@@ -711,6 +895,119 @@ describe("ModsPage", () => {
       tracker.mockRestore()
       warning.mockRestore()
     }
+  })
+
+  const libraryReplacement = (installed: string, incoming = "lib-2.jar") => ({
+    installed: { fileName: installed, name: "Library", version: "1.0" },
+    installedSha512: `sha-${installed}`,
+    incoming: { fileName: incoming, name: "Library", version: "2.0" },
+    reason: "dependency-version" as const,
+    incomingSha512: `sha-${incoming}`,
+  })
+  const confirmedLibrary = (installed: string, incoming = "lib-2.jar") =>
+    [{ fileName: installed, sha512: `sha-${installed}`, incomingSha512: `sha-${incoming}` }]
+  const replacePrompt = "Library 1.0 (lib.jar) is already installed and would be replaced by Library 2.0 (lib-2.jar). Confirm the replacement to continue."
+
+  it("asks before Update all replaces other files, lists each under its update, and sends the confirmation only with it", async () => {
+    const success = vi.spyOn(toast, "success")
+    mockedApi.mods.mockResolvedValue([
+      withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"),
+      withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0"),
+    ])
+    mockedApi.previewExtensionUpdate.mockImplementation(async (_id, _kind, update) =>
+      ({ replacements: update.fileName === "lithium.jar" ? [libraryReplacement("lib.jar")] : [] }))
+    mockedApi.applyExtensionUpdates.mockImplementation(async (_id, _kind, updates) => admitted(updates, {}, "Completed"))
+    renderPage()
+    await screen.findByText("Sodium")
+    fireEvent.click(within(await openUpdateAll("Update 2 mods?")).getByRole("button", { name: "Update all" }))
+
+    let prompt = await screen.findByRole("alertdialog", { name: "Replace an installed file?" })
+    const groups = within(prompt).getByRole("list", { name: "Updates with files to replace" })
+    expect(groups.querySelectorAll("[data-replace-target]")).toHaveLength(1)
+    expect(within(groups).getByRole("list", { name: "Files Lithium replaces" })).toHaveTextContent("InstalledLibrary 1.0lib.jar")
+    expect(mockedApi.applyExtensionUpdates).not.toHaveBeenCalled()
+    // Cancel queues nothing, not even the update that replaces nothing else.
+    fireEvent.click(within(prompt).getByRole("button", { name: "Cancel" }))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(mockedApi.applyExtensionUpdates).not.toHaveBeenCalled()
+
+    fireEvent.click(within(await openUpdateAll("Update 2 mods?")).getByRole("button", { name: "Update all" }))
+    prompt = await screen.findByRole("alertdialog", { name: "Replace an installed file?" })
+    fireEvent.click(within(prompt).getByRole("button", { name: "Replace and update all" }))
+    await waitFor(() => expect(success).toHaveBeenCalledWith("2 mods updated", { description: undefined }))
+    // One request, in the displayed order, the confirmation carried only by Lithium.
+    expect(mockedApi.applyExtensionUpdates.mock.calls).toEqual([["server-1", "mod", [
+      { ...pair("sodium.jar", "Sodium", "0.5.11", "0.6.13"), replace: undefined },
+      { ...pair("lithium.jar", "Lithium", "0.14.3", "0.15.0"), replace: confirmedLibrary("lib.jar") },
+    ]]])
+    success.mockRestore()
+  })
+
+  it("can update only the files that replace nothing else", async () => {
+    mockedApi.mods.mockResolvedValue([
+      withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"),
+      withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0"),
+    ])
+    mockedApi.previewExtensionUpdate.mockImplementation(async (_id, _kind, update) =>
+      ({ replacements: update.fileName === "lithium.jar" ? [libraryReplacement("lib.jar")] : [] }))
+    mockedApi.applyExtensionUpdates.mockImplementation(async (_id, _kind, updates) => admitted(updates, {}, "Completed"))
+    renderPage()
+    await screen.findByText("Sodium")
+    fireEvent.click(within(await openUpdateAll("Update 2 mods?")).getByRole("button", { name: "Update all" }))
+    const prompt = await screen.findByRole("alertdialog", { name: "Replace an installed file?" })
+    fireEvent.click(within(prompt).getByRole("button", { name: "Update 1 without conflicts" }))
+    await waitFor(() => expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledTimes(1))
+    expect(mockedApi.applyExtensionUpdates.mock.calls[0][2]).toEqual([{ ...pair("sodium.jar", "Sodium", "0.5.11", "0.6.13"), replace: undefined }])
+  })
+
+  it("offers again only the updates whose jobs found a replacement while they ran, and merges the retry into the report", async () => {
+    const success = vi.spyOn(toast, "success")
+    mockedApi.mods.mockResolvedValue([
+      withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"),
+      withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0"),
+    ])
+    // Nothing conflicts up front; Lithium's job then finds a library an earlier job left behind.
+    let lithiumRuns = 0
+    mockedApi.previewExtensionUpdate.mockImplementation(async (_id, _kind, update) =>
+      ({ replacements: update.fileName === "lithium.jar" && lithiumRuns > 0 ? [libraryReplacement("lib.jar")] : [] }))
+    mockedApi.applyExtensionUpdates.mockImplementation(async (_id, _kind, updates) => admitted(updates))
+    mockedApi.job.mockImplementation(async (id) => {
+      if (id === "job-lithium.jar" && lithiumRuns++ === 0) return job(id, "Failed", replacePrompt)
+      return job(id, "Completed")
+    })
+    renderPage()
+    await screen.findByText("Sodium")
+    fireEvent.click(within(await openUpdateAll("Update 2 mods?")).getByRole("button", { name: "Update all" }))
+    const prompt = await screen.findByRole("alertdialog", { name: "Replace an installed file?" }, { timeout: 4_000 })
+    expect(prompt).toHaveTextContent("Replacing retries just this update.")
+    expect(prompt.querySelectorAll("[data-replace-target]")).toHaveLength(1)
+    expect(within(prompt).queryByRole("button", { name: /without conflicts/ })).not.toBeInTheDocument()
+    fireEvent.click(within(prompt).getByRole("button", { name: "Replace and retry" }))
+    await waitFor(() => expect(success).toHaveBeenCalledWith("2 mods updated", { description: undefined }), { timeout: 4_000 })
+    expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledTimes(2)
+    expect(mockedApi.applyExtensionUpdates.mock.calls[1][2]).toEqual([
+      { ...pair("lithium.jar", "Lithium", "0.14.3", "0.15.0"), replace: confirmedLibrary("lib.jar") },
+    ])
+    expect(screen.queryByRole("list", { name: "mods not updated" })).not.toBeInTheDocument()
+    success.mockRestore()
+  })
+
+  it("asks again when a single update's job finds a replacement nobody confirmed", async () => {
+    mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13")])
+    let runs = 0
+    mockedApi.previewExtensionUpdate.mockImplementation(async () => ({ replacements: runs > 0 ? [libraryReplacement("lib.jar")] : [] }))
+    mockedApi.applyExtensionUpdate.mockResolvedValue(job("update-job"))
+    mockedApi.job.mockImplementation(async (id) => runs++ === 0 ? job(id, "Failed", replacePrompt) : job(id, "Completed"))
+    renderPage()
+    await screen.findByText("Sodium")
+    fireEvent.click(screen.getByRole("button", { name: "Update Sodium to 0.6.13" }))
+    const prompt = await screen.findByRole("alertdialog", { name: "Replace the installed mod?" }, { timeout: 4_000 })
+    expect(prompt).toHaveTextContent("While it ran")
+    fireEvent.click(within(prompt).getByRole("button", { name: "Replace" }))
+    await waitFor(() => expect(mockedApi.applyExtensionUpdate).toHaveBeenCalledTimes(2))
+    expect(mockedApi.applyExtensionUpdate).toHaveBeenLastCalledWith("server-1", "mod", {
+      ...pair("sodium.jar", "Sodium", "0.5.11", "0.6.13"), replace: confirmedLibrary("lib.jar"),
+    })
   })
 
   it("does not claim a failure when the reply to Update all is lost", async () => {

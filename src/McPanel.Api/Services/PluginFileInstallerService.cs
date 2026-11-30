@@ -25,8 +25,10 @@ public sealed class PluginFileInstallerService(
     InstancePermissionService? permissions = null)
 {
     public async Task<PluginInstallResultDto> InstallUploadAsync(
-        Guid serverId, IFormFile file, CancellationToken cancellationToken)
+        Guid serverId, IFormFile file, CancellationToken cancellationToken,
+        IReadOnlyList<ConfirmedExtensionReplacementDto>? replace = null)
     {
+        var confirmations = ExtensionConflicts.Confirmations(replace);
         if (file is null || file.Length <= 0) throw PanelProblems.Validation("Choose a non-empty plugin JAR.");
         if (file.Length > options.Value.MaxUploadBytes) throw TooLarge();
         var clientName = file.FileName ?? "";
@@ -39,15 +41,17 @@ public sealed class PluginFileInstallerService(
             await using (var source = file.OpenReadStream())
                 await CopyToStageAsync(source, staged, cancellationToken);
             using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
-            return await ActivateAsync(serverId, staged, fileName, "an upload", cancellationToken);
+            return await ActivateAsync(serverId, staged, fileName, "an upload", confirmations, cancellationToken);
         }
         finally { DeleteStage(stage); }
     }
 
     public async Task<PluginInstallResultDto> InstallFromFilesAsync(
-        Guid serverId, string relativePath, CancellationToken cancellationToken)
+        Guid serverId, string relativePath, CancellationToken cancellationToken,
+        IReadOnlyList<ConfirmedExtensionReplacementDto>? replace = null)
     {
         if (string.IsNullOrWhiteSpace(relativePath)) throw PanelProblems.Validation("A file path is required.");
+        var confirmations = ExtensionConflicts.Confirmations(replace);
         using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
         var kind = await RequirePluginServerAsync(serverId, cancellationToken);
         var root = paths.Instance(serverId);
@@ -66,13 +70,14 @@ public sealed class PluginFileInstallerService(
             await using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
                              128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
                 await CopyToStageAsync(input, staged, cancellationToken);
-            return await ActivateAsync(serverId, staged, fileName, $"Files ({resolver.Relative(root, source)})", cancellationToken);
+            return await ActivateAsync(serverId, staged, fileName, $"Files ({resolver.Relative(root, source)})", confirmations, cancellationToken);
         }
         finally { DeleteStage(stage); }
     }
 
     private async Task<PluginInstallResultDto> ActivateAsync(
-        Guid serverId, string staged, string fileName, string origin, CancellationToken cancellationToken)
+        Guid serverId, string staged, string fileName, string origin,
+        IReadOnlyDictionary<string, (string Installed, string Incoming)> confirmations, CancellationToken cancellationToken)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
@@ -93,22 +98,47 @@ public sealed class PluginFileInstallerService(
         var target = ExtensionDirectory.Target(resolver, root, "plugins", fileName, velocity);
         var displayName = plugin.Mods[0].Name ?? pluginId;
 
+        var incoming = new ExtensionReplacementFileDto(fileName, displayName, plugin.Mods[0].Version);
+        // Every installed file this JAR would collide with: the same file name with other content,
+        // or the same plugin ID in another file. Identical content is already installed.
+        var conflicts = new List<(string Path, ExtensionReplacementDto Replacement)>();
         if (File.Exists(target))
         {
-            if (!string.Equals(await ExtensionDirectory.Sha512Async(target, cancellationToken), hash, StringComparison.OrdinalIgnoreCase))
-                throw PanelProblems.Conflict("PLUGIN_FILE_EXISTS",
-                    $"A different plugin file named {fileName} is already installed. Remove or rename it before installing this JAR.");
-            return new PluginInstallResultDto(fileName, true, server.RestartRequired, plugin);
+            var targetHash = await ExtensionDirectory.Sha512Async(target, cancellationToken);
+            if (string.Equals(targetHash, hash, StringComparison.OrdinalIgnoreCase))
+                return new PluginInstallResultDto(fileName, true, server.RestartRequired, plugin);
+            var current = await metadata.ReadPluginFileAsync(target, cancellationToken, velocityKind);
+            conflicts.Add((target, new(Side(current, fileName), targetHash, incoming, "same-file-name", hash)));
         }
         foreach (var existing in ExtensionDirectory.VisibleJars(directory, velocity))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (existing.Equals(target, StringComparison.Ordinal)) continue;
             var installed = await metadata.ReadPluginFileAsync(existing, cancellationToken, velocityKind);
             if (!installed.Mods.Any(x => string.Equals(x.Id, pluginId, StringComparison.OrdinalIgnoreCase))) continue;
-            if (string.Equals(await ExtensionDirectory.Sha512Async(existing, cancellationToken), hash, StringComparison.OrdinalIgnoreCase))
+            var existingHash = await ExtensionDirectory.Sha512Async(existing, cancellationToken);
+            if (string.Equals(existingHash, hash, StringComparison.OrdinalIgnoreCase))
                 return new PluginInstallResultDto(installed.FileName, true, server.RestartRequired, installed);
-            throw PanelProblems.Conflict("PLUGIN_ALREADY_INSTALLED",
-                $"{displayName} is already installed as {installed.FileName}. Remove the existing plugin before installing a different copy.");
+            conflicts.Add((existing, new(Side(installed, Path.GetFileName(existing)), existingHash, incoming, "same-plugin-id", hash)));
+        }
+        if (conflicts.Count > 0)
+        {
+            // The staged bytes are what replaces the installed files, so a JAR that changed in Files (or
+            // an upload of other content) since the prompt is offered again rather than swapped in.
+            if (conflicts.Any(x => !ExtensionConflicts.IsConfirmed(
+                    confirmations, x.Replacement.Installed.FileName, x.Replacement.InstalledSha512, hash)))
+            {
+                var sameName = conflicts.Any(x => x.Path.Equals(target, StringComparison.Ordinal));
+                throw ExtensionConflicts.ReplaceRequired(
+                    sameName ? "PLUGIN_FILE_EXISTS" : "PLUGIN_ALREADY_INSTALLED",
+                    sameName
+                        ? $"A different plugin file named {fileName} is already installed."
+                        : $"{displayName} is already installed in a different file.",
+                    conflicts.Select(x => x.Replacement).ToList());
+            }
+            return await ReplaceAsync(serverId, db, server, root, directory, velocity, staged, target, hash, plugin,
+                displayName, origin, fileName, conflicts.Select(x => x.Replacement).ToList(),
+                conflicts.Select(x => x.Path).ToList(), cancellationToken);
         }
 
         var temporary = Path.Combine(directory, $".plugin-{Guid.NewGuid():N}.tmp");
@@ -132,6 +162,65 @@ public sealed class PluginFileInstallerService(
         await console.LogInstallAsync(serverId,
             $"Installed plugin {displayName}{(plugin.Mods[0].Version is { } version ? $" ({version})" : "")} from {origin} as plugins/{fileName}.");
         return new PluginInstallResultDto(fileName, false, server.RestartRequired, plugin);
+    }
+
+    private static ExtensionReplacementFileDto Side(ModFileDto file, string fileName) =>
+        new(fileName, file.Mods.FirstOrDefault()?.Name ?? file.Mods.FirstOrDefault()?.Id, file.Mods.FirstOrDefault()?.Version);
+
+    /// <summary>
+    /// Swaps confirmed files for the new JAR through the same durable journal Modrinth replacements
+    /// use: each replaced file is saved and checked against the content that was confirmed, the JAR
+    /// moves in, the replaced files leave, and the database commits before the commit marker. A
+    /// failure before the marker puts the original files back.
+    /// </summary>
+    private async Task<PluginInstallResultDto> ReplaceAsync(
+        Guid serverId, StateDbContext db, ServerEntity server, string root, string directory, VelocitySecretScope? velocity,
+        string staged, string target, string hash, ModFileDto plugin, string displayName, string origin, string fileName,
+        IReadOnlyList<ExtensionReplacementDto> replacements, IReadOnlyList<string> replaced, CancellationToken cancellationToken)
+    {
+        if (ExtensionReplacement.HasPending(paths.Staging, serverId))
+            throw PanelProblems.Conflict("RECOVERY_REQUIRED", "An interrupted mod or plugin replacement must be recovered first.");
+        var expected = replacements.ToDictionary(x => x.Installed.FileName, x => x.InstalledSha512, StringComparer.Ordinal);
+        ExtensionReplacement journal;
+        try
+        {
+            journal = await ExtensionReplacement.BeginAsync(
+                ExtensionReplacement.PathFor(paths.Staging, serverId, Guid.NewGuid()), serverId, root, "plugins", velocity,
+                [(target, hash)], replaced, cancellationToken, expected);
+        }
+        catch (ExtensionContentChangedException changed)
+        {
+            throw PanelProblems.Conflict("PLUGIN_CHANGED",
+                $"{changed.FileName} changed on disk while it was being replaced. Nothing was replaced; try again.");
+        }
+        try
+        {
+            await ModrinthModInstallerService.SwapAsync(journal, [(staged, target)], replaced,
+                async moved =>
+                {
+                    server.RestartRequired |= server.State == ServerState.Running;
+                    server.UpdatedAt = DateTimeOffset.UtcNow;
+                    if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, [directory, .. moved], CancellationToken.None);
+                    await db.SaveChangesAsync(CancellationToken.None);
+                },
+                async restored =>
+                {
+                    if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, restored, CancellationToken.None);
+                });
+        }
+        catch (PanelException exception) when (exception.Code == "RECOVERY_REQUIRED")
+        {
+            await ModrinthModInstallerService.BlockForRecoveryAsync(stateFactory, serverId, exception);
+            throw;
+        }
+        var previous = string.Join(", ", replacements.Select(x =>
+            x.Installed.Version is { Length: > 0 } version ? $"{version} (plugins/{x.Installed.FileName})" : $"plugins/{x.Installed.FileName}"));
+        await console.LogInstallAsync(serverId,
+            $"Replaced {previous} with plugin {displayName}{(plugin.Mods[0].Version is { } incoming ? $" ({incoming})" : "")} from {origin} as plugins/{fileName}.");
+        return new PluginInstallResultDto(fileName, false, server.RestartRequired, plugin)
+        {
+            ReplacedFiles = replacements.Select(x => x.Installed.FileName).ToList()
+        };
     }
 
     private async Task RequireCompatibleAsync(ModFileDto plugin, string staged, bool velocity, CancellationToken cancellationToken)

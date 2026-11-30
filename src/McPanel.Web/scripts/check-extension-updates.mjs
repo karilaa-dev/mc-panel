@@ -88,6 +88,7 @@ async function checkLargeBatch(theme, width, height) {
         ? mod(name(index), `Mod ${index}`, '2.0.0', identified(`mod${index}-2`, '2.0.0', null))
         : mod(name(index), `Mod ${index} with a fairly long display name`, '1.0.0', identified(`mod${index}-1`, '1.0.0', { versionId: `mod${index}-2`, versionNumber: '2.0.0', versionName: null, publishedAt: null, seen: true })));
     }
+    else if (p === '/servers/one/mods/updates/preview') body = { replacements: [] };
     else if (p === '/servers/one/mods/updates/batch') {
       batches++;
       const { updates } = req.postDataJSON();
@@ -164,6 +165,111 @@ async function checkLargeBatch(theme, width, height) {
   await page.close();
 }
 
+/**
+ * Update all with replacements: an update that would replace another installed file is listed
+ * under its own update before anything is queued, and only that update carries the confirmation.
+ * A job that finds an unconfirmed replacement while it runs is offered again, and confirming
+ * retries just that update; the report merges into the original batch.
+ */
+async function checkBulkReplacement(theme, width, height) {
+  const page = await browser.newPage({ viewport: { width, height } });
+  const errors = [];
+  const batchRequests = [];
+  const updated = new Set();
+  const previewCalls = new Map();
+  const replacement = (installed, incoming, reason) => ({
+    installed: { fileName: installed, name: 'Shared Library', version: '1.0.0' }, installedSha512: `sha-${installed}`,
+    incoming: { fileName: incoming, name: 'Shared Library', version: '2.0.0' }, incomingSha512: `sha-${incoming}`, reason,
+  });
+  let failedOnce = false;
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
+  await page.route('**/api/v1/**', async route => {
+    const req = route.request();
+    const p = new URL(req.url()).pathname.replace('/api/v1', '');
+    const name = index => `mod-${String(index).padStart(2, '0')}.jar`;
+    let body = [];
+    if (p === '/auth/status') body = { authenticated: true, setupRequired: false };
+    else if (p === '/auth/antiforgery') body = { token: 'test-token' };
+    else if (p === '/servers') body = [server];
+    else if (p === '/servers/one') body = server;
+    else if (p === '/servers/one/extension-updates') body = { folder: 'mods', available: 3 - updated.size, unseen: 0, pending: 0, checkedAt: '2026-11-29T08:00:00Z' };
+    else if (p === '/servers/one/mods') body = Array.from({ length: 3 }, (_, index) => updated.has(name(index))
+      ? mod(name(index), `Mod ${index}`, '2.0.0', identified(`mod${index}-2`, '2.0.0', null))
+      : mod(name(index), `Mod ${index}`, '1.0.0', identified(`mod${index}-1`, '1.0.0', { versionId: `mod${index}-2`, versionNumber: '2.0.0', versionName: null, publishedAt: null, seen: true })));
+    else if (p === '/servers/one/mods/updates/preview') {
+      const { fileName } = req.postDataJSON();
+      const calls = (previewCalls.get(fileName) ?? 0) + 1;
+      previewCalls.set(fileName, calls);
+      // mod-01 conflicts up front; mod-02 only after its first job found the conflict.
+      body = { replacements: fileName === 'mod-01.jar' ? [replacement('lib-1.0.jar', 'lib-2.0.jar', 'dependency-version')]
+        : fileName === 'mod-02.jar' && calls > 1 ? [replacement('lib-legacy.jar', 'lib-2.0.jar', 'same-plugin-id')] : [] };
+    }
+    else if (p === '/servers/one/mods/updates/batch') {
+      const request = req.postDataJSON();
+      batchRequests.push(request);
+      body = { results: request.updates.map(({ fileName, versionId }) => ({ fileName, versionId, job: { id: `job-${fileName}`, type: 'InstallMod', state: 'Queued', progress: 0, serverId: 'one' }, error: null })) };
+    }
+    else if (p.startsWith('/jobs/job-')) {
+      const fileName = p.slice('/jobs/job-'.length);
+      if (fileName === 'mod-02.jar' && !failedOnce) {
+        failedOnce = true;
+        body = { id: `job-${fileName}`, type: 'InstallMod', state: 'Failed', progress: 100, serverId: 'one', error: 'Shared Library 1.0.0 (lib-legacy.jar) is already installed and would be replaced by Shared Library 2.0.0 (lib-2.0.jar). Confirm the replacement to continue.' };
+      } else {
+        updated.add(fileName);
+        body = { id: `job-${fileName}`, type: 'InstallMod', state: 'Completed', progress: 100, serverId: 'one' };
+      }
+    }
+    await route.fulfill({ json: body });
+  });
+  await page.goto(base + '/servers/one/mods');
+  await page.getByRole('row').filter({ hasText: 'mod-02.jar' }).waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some(button => button.textContent === 'Update all' && !button.hasAttribute('aria-disabled')));
+  await page.getByRole('button', { name: /Update all$/ }).click();
+  await page.getByRole('alertdialog', { name: 'Update 3 mods?' }).getByRole('button', { name: 'Update all' }).click();
+
+  // Before anything is queued: the conflicting update, with the file it replaces under it.
+  let prompt = page.getByRole('alertdialog', { name: 'Replace an installed file?' });
+  await prompt.waitFor();
+  assert.equal(batchRequests.length, 0, 'Nothing is queued before the replacement is confirmed');
+  assert.deepEqual(await prompt.locator('[data-replace-target]').evaluateAll(items => items.map(item => item.dataset.replaceTarget)), ['mod-01.jar']);
+  await prompt.getByText('lib-1.0.jar').waitFor();
+  const skip = prompt.getByRole('button', { name: 'Update 2 without conflicts' });
+  await skip.waitFor();
+  await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished)));
+  {
+    // The longest footer label stays inside the dialog and wraps rather than clipping on a phone.
+    const [skipBox, promptBox] = [await skip.boundingBox(), await prompt.boundingBox()];
+    assert.ok(skipBox.x >= promptBox.x - 1 && skipBox.x + skipBox.width <= promptBox.x + promptBox.width + 1, 'The secondary action fits the dialog');
+    assert.ok(await skip.evaluate(button => button.scrollWidth <= button.clientWidth + 1 && button.scrollHeight <= button.clientHeight + 1), 'The secondary action label is not clipped');
+  }
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'No horizontal page scroll with the replace prompt');
+  await page.screenshot({ path: join(evidence, `mods-update-all-replace-${theme}-${width}.png`) });
+  await prompt.getByRole('button', { name: 'Replace and update all' }).click();
+  await prompt.waitFor({ state: 'detached' });
+
+  prompt = page.getByRole('alertdialog', { name: 'Replace an installed file?' });
+  await prompt.getByRole('button', { name: 'Replace and retry' }).waitFor({ timeout: 30_000 });
+  // One batch, in the displayed order; only mod-01 carries its confirmation.
+  assert.deepEqual(batchRequests[0], { updates: [
+    { fileName: 'mod-00.jar', versionId: 'mod0-2', installedVersionId: 'mod0-1' },
+    { fileName: 'mod-01.jar', versionId: 'mod1-2', installedVersionId: 'mod1-1', replace: [{ fileName: 'lib-1.0.jar', sha512: 'sha-lib-1.0.jar', incomingSha512: 'sha-lib-2.0.jar' }] },
+    { fileName: 'mod-02.jar', versionId: 'mod2-2', installedVersionId: 'mod2-1' },
+  ] });
+  // The job that found a conflict while it ran is offered again, alone.
+  assert.deepEqual(await prompt.locator('[data-replace-target]').evaluateAll(items => items.map(item => item.dataset.replaceTarget)), ['mod-02.jar']);
+  await prompt.getByText('lib-legacy.jar').waitFor();
+  await page.screenshot({ path: join(evidence, `mods-update-all-retry-${theme}-${width}.png`) });
+  await prompt.getByRole('button', { name: 'Replace and retry' }).click();
+  await page.getByText('3 mods updated').waitFor({ timeout: 30_000 });
+  assert.deepEqual(batchRequests[1], { updates: [
+    { fileName: 'mod-02.jar', versionId: 'mod2-2', installedVersionId: 'mod2-1', replace: [{ fileName: 'lib-legacy.jar', sha512: 'sha-lib-legacy.jar', incomingSha512: 'sha-lib-2.0.jar' }] },
+  ] }, 'The retry sends only the update that needed the replacement');
+  assert.equal(batchRequests.length, 2);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 try {
   for (const [theme, width, height] of [['light', 1440, 900], ['dark', 1440, 900], ['dark', 390, 844]]) {
     const page = await browser.newPage({ viewport: { width, height } });
@@ -173,6 +279,7 @@ try {
     let applied = false;
     let lithiumApplied = false;
     const updateRequests = [];
+    const previewRequests = [];
     const batchRequests = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
@@ -190,6 +297,7 @@ try {
       else if (p === '/servers/one') body = server;
       else if (p === '/servers/one/extension-updates') body = summary();
       else if (p === '/servers/one/extension-updates/seen') { seen = true; body = summary(); }
+      else if (p === '/servers/one/mods/updates/preview') { previewRequests.push(req.postDataJSON()); body = { replacements: [] }; }
       else if (p === '/servers/one/mods/updates') {
         const request = req.postDataJSON();
         updateRequests.push(request);
@@ -332,6 +440,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
     await checkLargeBatch(theme, width, height);
+    await checkBulkReplacement(theme, width, height);
   }
   console.log(`Extension update views passed. Screenshots: ${evidence}`);
 } finally {

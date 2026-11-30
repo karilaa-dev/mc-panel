@@ -994,6 +994,80 @@ public sealed class ExtensionIndexServiceTests : IDisposable
             Assert.Equal(LibABytes, await File.ReadAllBytesAsync(Path.Combine(fixture.Folder, "lib-a.jar")));
             Assert.Equal(["lib-a.jar", "lib-b.jar", "sodium-0.5.jar"],
                 Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)).Order(StringComparer.Ordinal).ToArray()!);
+
+            // The administrator can confirm the replacement the conflict listed, and only then is it replaced.
+            var preview = await installer.PreviewInstallAsync(fixture.ServerId, false, "sodium", "sodium-new", ["lib-c"], false, CancellationToken.None);
+            var replacement = Assert.Single(preview.Replacements);
+            Assert.Equal("lib-a.jar", replacement.Installed.FileName);
+            Assert.Equal("lib-a-2.jar", replacement.Incoming.FileName);
+            Assert.Equal("dependency-version", replacement.Reason);
+            var confirmed = await WaitForJobAsync(queue, (await installer.QueueAsync(fixture.ServerId,
+                new("sodium", "sodium-new", ["lib-c"], Replace: [new("lib-a.jar", replacement.InstalledSha512, replacement.IncomingSha512)]),
+                CancellationToken.None)).Id);
+            Assert.Equal(JobState.Completed, confirmed.State);
+            Assert.Equal(["lib-a-2.jar", "lib-b.jar", "lib-c.jar", "sodium-0.6.jar"],
+                Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)).Order(StringComparer.Ordinal).ToArray()!);
+        }
+        finally
+        {
+            await queue.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task A_dependency_bump_onto_an_occupied_file_name_is_confirmed_in_one_prompt()
+    {
+        // lib-a 2 replaces the installed lib-a 1, and an unrelated local file already holds lib-a-2.jar.
+        var fixture = await DependencyFixtureAsync($"[{Dependency("lib-c")}]", libCDependencies: $"[{Dependency("lib-a")}]");
+        var squatter = Encoding.UTF8.GetBytes("an unrelated local build");
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "lib-a-2.jar"), squatter);
+        await fixture.Index.RefreshAsync(fixture.ServerId, force: true, CancellationToken.None);
+        var (queue, installer) = await InstallerAsync(fixture);
+        await queue.StartAsync(CancellationToken.None);
+        string[] Files() => Directory.GetFiles(fixture.Folder).Select(x => Path.GetFileName(x)!).Order(StringComparer.Ordinal).ToArray();
+        string[] before = ["lib-a-2.jar", "lib-a.jar", "lib-b.jar", "sodium-0.5.jar"];
+        async Task AssertUnchangedAsync()
+        {
+            Assert.Equal(before, Files());
+            Assert.Equal(LibABytes, await File.ReadAllBytesAsync(Path.Combine(fixture.Folder, "lib-a.jar")));
+            Assert.Equal(squatter, await File.ReadAllBytesAsync(Path.Combine(fixture.Folder, "lib-a-2.jar")));
+        }
+        try
+        {
+            // One preview lists both the library bump and the file it would overwrite.
+            var preview = await installer.PreviewInstallAsync(fixture.ServerId, false, "sodium", "sodium-new", ["lib-c"], false, CancellationToken.None);
+            var replacements = preview.Replacements.OrderBy(x => x.Installed.FileName, StringComparer.Ordinal).ToList();
+            Assert.Equal(["lib-a-2.jar", "lib-a.jar"], replacements.Select(x => x.Installed.FileName).ToArray());
+            Assert.Equal(["same-file-name", "dependency-version"], replacements.Select(x => x.Reason).ToArray());
+            Assert.All(replacements, x => Assert.Equal("lib-a-2.jar", x.Incoming.FileName));
+            await AssertUnchangedAsync();
+
+            // Cancelled: queued without confirmations, nothing is written.
+            var cancelled = await WaitForJobAsync(queue, (await installer.QueueAsync(fixture.ServerId,
+                new("sodium", "sodium-new", ["lib-c"]), CancellationToken.None)).Id);
+            Assert.Equal(JobState.Failed, cancelled.State);
+            await AssertUnchangedAsync();
+
+            // Either confirmation alone still writes nothing.
+            foreach (var only in replacements)
+            {
+                var partial = await WaitForJobAsync(queue, (await installer.QueueAsync(fixture.ServerId,
+                    new("sodium", "sodium-new", ["lib-c"], Replace: [new(only.Installed.FileName, only.InstalledSha512, only.IncomingSha512)]),
+                    CancellationToken.None)).Id);
+                Assert.Equal(JobState.Failed, partial.State);
+                await AssertUnchangedAsync();
+                var again = await installer.PreviewInstallAsync(fixture.ServerId, false, "sodium", "sodium-new", ["lib-c"], false, CancellationToken.None);
+                Assert.Equal(2, again.Replacements.Count);
+            }
+
+            // Both confirmed: the install completes on the first retry.
+            var confirmed = await WaitForJobAsync(queue, (await installer.QueueAsync(fixture.ServerId,
+                new("sodium", "sodium-new", ["lib-c"],
+                    Replace: replacements.Select(x => new ConfirmedExtensionReplacementDto(x.Installed.FileName, x.InstalledSha512, x.IncomingSha512)).ToList()),
+                CancellationToken.None)).Id);
+            Assert.Equal(JobState.Completed, confirmed.State);
+            Assert.Equal(["lib-a-2.jar", "lib-b.jar", "lib-c.jar", "sodium-0.6.jar"], Files());
+            Assert.Equal(LibA2Bytes, await File.ReadAllBytesAsync(Path.Combine(fixture.Folder, "lib-a-2.jar")));
         }
         finally
         {

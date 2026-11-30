@@ -95,7 +95,13 @@ metadata (Fabric or Quilt `icon`, the largest plain positive size key; Forge or 
 `logoFile`), served by `GET /servers/{id}/mods/icon?file=<name>.jar&v=<iconRevision>`
 (at most 1 MiB, magic bytes checked, 404 otherwise). `iconRevision` changes with the
 logo's bytes, so a cached response never shows other art. Catalog versions list
-`installedVersions` with each installed copy's `publishedAt`. The selected version is an
+`installedVersions` with each installed copy's `publishedAt` and `sha512`, and each version's
+`fileSha512`, the file an install on this server downloads (on Paper, the build named for
+Paper, then Spigot, Bukkit or Purpur, before a primary JAR for another platform). A catalog
+install may send `projectCopies: [{ "fileName", "sha512", "incomingSha512" }]`, the copies
+the dialog showed; the job then replaces a copy of the project only when it is listed with
+exactly that content and incoming file, and otherwise fails with `INSTALL_CHANGED` (409)
+without changing anything. The selected version is an
 Install with no copy, a Reinstall when every copy is that version, an Update when it is
 newer than every other copy, a Downgrade when older than every other copy, and otherwise
 (a tie, copies on both sides, or a missing date) a neutral Replace. The finished job

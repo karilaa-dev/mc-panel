@@ -279,27 +279,62 @@ public sealed class ExtensionIndexService(
                                       (force || x.CheckedAt is null || x.CheckedFor != key ||
                                        now - x.CheckedAt.Value >= CheckInterval))
                 .ToList();
-            if (due.Count > 0 && Loaders(server.Kind) is { } loaders)
+            if (due.Count > 0 && LoaderTiers(server.Kind) is { } tiers)
             {
-                var latest = new Dictionary<string, ModrinthVersion>(StringComparer.OrdinalIgnoreCase);
+                var platforms = ModrinthService.JarPlatforms(server.Kind);
+                // The offered version per content hash, and whether it came from the server's own platform.
+                var latest = new Dictionary<string, (ModrinthVersion Version, bool Preferred)>(StringComparer.OrdinalIgnoreCase);
                 // Group by the channel list's contents; each row's array is a new instance.
                 foreach (var group in due.GroupBy(x => string.Join(',', VersionTypes(x.VersionType)), StringComparer.Ordinal))
-                foreach (var chunk in group.Select(x => x.Sha512).Distinct(StringComparer.Ordinal).Chunk(100))
                 {
-                    var body = new Dictionary<string, object>
+                    // Ask for the server's own platform first, as the catalog does. A content hash
+                    // falls through to a broader tier only when the preferred one has no version for it,
+                    // or only one older than the installed version, so a Spigot build published after
+                    // the Paper build of the same release is never chosen over it, while a Spigot-only
+                    // release newer than every Paper build is still offered.
+                    var rowsByHash = group
+                        .GroupBy(x => x.Sha512, StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(x => x.Key, x => x.First(), StringComparer.OrdinalIgnoreCase);
+                    var pending = rowsByHash.Keys.ToList();
+                    for (var tier = 0; tier < tiers.Length; tier++)
                     {
-                        ["hashes"] = chunk,
-                        ["algorithm"] = "sha512",
-                        ["loaders"] = loaders
-                    };
-                    // Velocity's own version is not a Minecraft version, so its plugins are not filtered by one.
-                    if (server.Kind != ServerKind.Velocity) body["game_versions"] = new[] { server.Version };
-                    if (group.Key.Length > 0) body["version_types"] = group.Key.Split(',');
-                    using var json = await http.JsonPostAsync(
-                        new Uri("https://api.modrinth.com/v2/version_files/update"), body,
-                        cancellationToken, DownloadPolicy.Modrinth);
-                    foreach (var (hash, version) in HashVersionMap(json, "update metadata"))
-                        latest[hash] = version;
+                        var loaders = tiers[tier];
+                        var preferred = tier == 0 && tiers.Length > 1;
+                        if (pending.Count == 0) break;
+                        var answered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var chunk in pending.Chunk(100))
+                        {
+                            var body = new Dictionary<string, object>
+                            {
+                                ["hashes"] = chunk,
+                                ["algorithm"] = "sha512",
+                                ["loaders"] = loaders
+                            };
+                            // Velocity's own version is not a Minecraft version, so its plugins are not filtered by one.
+                            if (server.Kind != ServerKind.Velocity) body["game_versions"] = new[] { server.Version };
+                            if (group.Key.Length > 0) body["version_types"] = group.Key.Split(',');
+                            using var json = await http.JsonPostAsync(
+                                new Uri("https://api.modrinth.com/v2/version_files/update"), body,
+                                cancellationToken, DownloadPolicy.Modrinth);
+                            foreach (var (hash, version) in HashVersionMap(json, "update metadata"))
+                            {
+                                if (!version.Loaders.Any(x => loaders.Contains(x, StringComparer.OrdinalIgnoreCase)) ||
+                                    !rowsByHash.TryGetValue(hash, out var asked)) continue;
+                                if (IsInstalledVersion(asked, version))
+                                {
+                                    // The installed version is this platform's newest: nothing to offer,
+                                    // unless the installed file is another platform's build of it.
+                                    if (IsBuildCorrection(asked, version, platforms)) latest[hash] = (version, preferred);
+                                    answered.Add(hash);
+                                    continue;
+                                }
+                                if (!IsOffer(asked, version, preferred, platforms)) continue;
+                                latest[hash] = (version, preferred);
+                                answered.Add(hash);
+                            }
+                        }
+                        pending.RemoveAll(answered.Contains);
+                    }
                 }
 
                 using var _ = await _indexLock.AcquireAsync(serverId, cancellationToken);
@@ -313,9 +348,9 @@ public sealed class ExtensionIndexService(
                     if (original is null || row.Sha512 != original.Sha512 || row.VersionId != original.VersionId) continue;
                     row.CheckedAt = checkedAt;
                     row.CheckedFor = key;
-                    latest.TryGetValue(row.Sha512, out var candidate);
-                    if (candidate is not null && IsUpdate(row, candidate))
+                    if (latest.TryGetValue(row.Sha512, out var offer) && IsOffer(row, offer.Version, offer.Preferred, platforms))
                     {
+                        var candidate = offer.Version;
                         row.LatestVersionId = candidate.Id;
                         row.LatestVersionNumber = Limit(candidate.Number, 128);
                         row.LatestVersionName = Limit(candidate.Name, 256);
@@ -487,9 +522,21 @@ public sealed class ExtensionIndexService(
     /// A cached result applies only while the server still matches it.
     /// </summary>
     internal static string? CompatibilityKey(ServerEntity server) =>
-        Loaders(server.Kind) is { } loaders
-            ? $"{string.Join(',', loaders)}|{(server.Kind == ServerKind.Velocity ? "" : server.Version)}"
+        LoaderTiers(server.Kind) is { } tiers
+            ? $"{string.Join('>', tiers.Select(x => string.Join(',', x)))}|{(server.Kind == ServerKind.Velocity ? "" : server.Version)}"
             : null;
+
+    /// <summary>
+    /// The loaders an update check asks for, most preferred first, in the order automatic dependency
+    /// selection uses (<see cref="ModrinthService.PluginLoaderPreference"/>): Paper prefers Paper builds,
+    /// then Spigot and Bukkit builds it runs unchanged, then Purpur builds. The order is part of the
+    /// compatibility key, so results recorded under another preference are checked again at once.
+    /// </summary>
+    internal static string[][]? LoaderTiers(ServerKind kind) => kind switch
+    {
+        ServerKind.Paper => ModrinthService.PluginLoaderPreference(kind).Select(x => new[] { x }).ToArray(),
+        _ => Loaders(kind) is { } loaders ? [loaders] : null
+    };
 
     internal static string[]? Loaders(ServerKind kind) => kind switch
     {
@@ -508,6 +555,77 @@ public sealed class ExtensionIndexService(
         "beta" => ["release", "beta"],
         _ => []
     };
+
+    private static bool IsInstalledVersion(ExtensionFileEntity row, ModrinthVersion candidate) =>
+        candidate.Id == row.VersionId ||
+        candidate.Files.Any(x => x.Sha512.Equals(row.Sha512, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Whether a check result is offered: a newer release, or, from the server's own platform only,
+    /// that platform's build of the release already installed. Release numbers are the evidence; a
+    /// Paper build of 1.2 corrects an installed Spigot 1.2 even when it was published first, while an
+    /// older Paper release is never offered over a newer build for another platform.
+    /// On a server that chooses among platform builds (<paramref name="platforms"/>, Paper), a release
+    /// whose number is plainly lower than the installed one (1.1 against 1.2) is never an update, even
+    /// when it was published later; numbers that do not compare that way keep the date rule. The
+    /// installed version's own build for the preferred platform is offered when the installed file is
+    /// clearly another platform's build of it (<see cref="IsBuildCorrection"/>).
+    /// </summary>
+    internal static bool IsOffer(
+        ExtensionFileEntity row, ModrinthVersion candidate, bool preferredPlatform, IReadOnlyList<string> platforms) =>
+        IsUpdate(row, candidate) &&
+        !(platforms.Count > 0 && CompareReleaseNumbers(candidate.Number, row.VersionNumber) < 0) ||
+        preferredPlatform && IsPlatformCorrection(row, candidate) ||
+        IsBuildCorrection(row, candidate, platforms);
+
+    /// <summary>
+    /// Whether the installed file is the wrong build of its own version: the version ships one JAR per
+    /// platform, the installed bytes are one of them, and the build the installer now picks names the
+    /// server's own platform while the installed one does not (plugin-spigot.jar installed from a
+    /// version that also ships plugin-paper.jar). Once the preferred build is installed it no longer applies.
+    /// </summary>
+    internal static bool IsBuildCorrection(ExtensionFileEntity row, ModrinthVersion candidate, IReadOnlyList<string> platforms) =>
+        platforms.Count > 0 && candidate.Id == row.VersionId && candidate.ProjectId == row.ProjectId &&
+        candidate.Files.FirstOrDefault(x => x.Sha512.Equals(row.Sha512, StringComparison.OrdinalIgnoreCase)) is { } installed &&
+        ModrinthService.PreferredJar(candidate.Files, platforms) is { } preferred &&
+        !preferred.Sha512.Equals(row.Sha512, StringComparison.OrdinalIgnoreCase) &&
+        ModrinthService.NamesPlatform(preferred.FileName, platforms[0]) &&
+        !ModrinthService.NamesPlatform(installed.FileName, platforms[0]);
+
+    /// <summary>
+    /// Compares release numbers made only of dot-separated integers (an optional leading "v"), so
+    /// 1.10 is above 1.9; null when either is not such a number.
+    /// </summary>
+    internal static int? CompareReleaseNumbers(string? left, string? right)
+    {
+        static int[]? Parse(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            var text = value.Trim();
+            if (text.StartsWith('v') || text.StartsWith('V')) text = text[1..];
+            var parts = text.Split('.');
+            var numbers = new int[parts.Length];
+            for (var i = 0; i < parts.Length; i++)
+                if (parts[i].Length is 0 or > 9 || !parts[i].All(char.IsAsciiDigit) || !int.TryParse(parts[i], out numbers[i]))
+                    return null;
+            return numbers;
+        }
+        if (Parse(left) is not { } a || Parse(right) is not { } b) return null;
+        for (var i = 0; i < Math.Max(a.Length, b.Length); i++)
+        {
+            var difference = (i < a.Length ? a[i] : 0).CompareTo(i < b.Length ? b[i] : 0);
+            if (difference != 0) return difference;
+        }
+        return 0;
+    }
+
+    /// <summary>Another build of the installed release: same project and release number, other version and bytes.</summary>
+    internal static bool IsPlatformCorrection(ExtensionFileEntity row, ModrinthVersion candidate) =>
+        candidate.ProjectId == row.ProjectId &&
+        !IsInstalledVersion(row, candidate) &&
+        row.VersionNumber is { Length: > 0 } installed &&
+        candidate.Number.Equals(installed, StringComparison.Ordinal) &&
+        candidate.Files.Any(x => x.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase));
 
     internal static bool IsUpdate(ExtensionFileEntity row, ModrinthVersion candidate) =>
         candidate.ProjectId == row.ProjectId &&

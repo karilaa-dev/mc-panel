@@ -15,11 +15,11 @@ const servers = {
 };
 const catalog = { vanilla: ['26.3'], paper: ['26.3'], fabric: ['26.3'], forge: [], neoForge: [], paperBuilds: {}, fabricLoaders: [], fabricInstallers: [], forgeBuilds: {}, neoForgeBuilds: {}, fetchedAt: '2026-11-29T00:00:00Z' };
 const project = (id, title, author, type, categories) => ({ id, slug: id, title, description: `${title} fixture.`, projectType: type, author, iconUrl: `https://cdn.modrinth.com/data/${id}/icon.png`, downloads: 79_400_000, versions: ['26.3'], categories, featuredGalleryUrl: null, followers: 3500, modifiedAt: '2026-11-27T00:00:00Z' });
-const version = (projectId, id, versionNumber, versionType, publishedAt, installedVersions) => ({ id, projectId, name: versionNumber, versionNumber, versionType, publishedAt, gameVersions: ['26.3'], loaders: ['fabric', 'velocity'], fileName: `${id}.jar`, fileSize: 1000, dependencies: [], installedVersions });
+const version = (projectId, id, versionNumber, versionType, publishedAt, installedVersions) => ({ id, projectId, name: versionNumber, versionNumber, versionType, publishedAt, gameVersions: ['26.3'], loaders: ['fabric', 'velocity'], fileName: `${id}.jar`, fileSize: 1000, fileSha512: `sha-${id}`, dependencies: [], installedVersions });
 // Geckolib 5.5.7 is installed. The list offers a newer and an older build; the installed one is
 // filtered out of it but still carries its release date.
-const gecko = [{ versionId: 'gecko-557', versionNumber: '5.5.7', fileName: 'geckolib-fabric-5.5.7.jar', publishedAt: '2026-10-01T00:00:00Z' }];
-const voice = [{ versionId: 'velocity-2.6.26', versionNumber: 'velocity-2.6.26', fileName: 'voicechat-velocity-2.6.26.jar', publishedAt: '2026-11-20T00:00:00Z' }];
+const gecko = [{ versionId: 'gecko-557', versionNumber: '5.5.7', fileName: 'geckolib-fabric-5.5.7.jar', publishedAt: '2026-10-01T00:00:00Z', sha512: 'sha-installed-gecko' }];
+const voice = [{ versionId: 'velocity-2.6.26', versionNumber: 'velocity-2.6.26', fileName: 'voicechat-velocity-2.6.26.jar', publishedAt: '2026-11-20T00:00:00Z', sha512: 'sha-installed-voice' }];
 const versions = {
   // 5.5.7-hotfix shares the installed build's release date, so it has no direction: a plain replacement.
   geckolib: [version('geckolib', 'gecko-560', '5.6.0', 'release', '2026-11-01T00:00:00Z', gecko), version('geckolib', 'gecko-557h', '5.5.7-hotfix', 'release', '2026-10-01T00:00:00Z', gecko), version('geckolib', 'gecko-550', '5.5.0', 'release', '2026-08-01T00:00:00Z', gecko)],
@@ -73,6 +73,7 @@ try {
     const page = await browser.newPage({ viewport: { width, height } });
     const errors = [];
     const installs = [];
+    const previews = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
     await page.route('https://cdn.modrinth.com/**', route => route.fulfill({ contentType: 'image/svg+xml', body: icons[new URL(route.request().url()).pathname.split('/')[2]] ?? rectSvg(64, 64) }));
@@ -91,6 +92,9 @@ try {
       else if (p.startsWith('/modrinth/projects/') || p.startsWith('/modrinth/project/')) {
         const id = p.split('/')[3];
         body = versions[id] ?? [];
+      } else if (p.endsWith('/modrinth/preview') && req.method() === 'POST') {
+        previews.push(JSON.parse(req.postData()));
+        body = { replacements: [] };
       } else if (p.endsWith('/modrinth') && req.method() === 'POST') {
         installs.push(JSON.parse(req.postData()));
         body = { id: 'job', type: 'InstallPlugin', state: 'Completed', progress: 100, serverId: 'proxy', message: 'Completed' };
@@ -113,7 +117,11 @@ try {
     await reinstall.click();
     await dialog.waitFor({ state: 'hidden' });
     await page.getByText('Plugin reinstalled').waitFor();
-    assert.deepEqual(installs.at(-1), { projectId: 'voicechat', versionId: 'velocity-2.6.26', selectedDependencyProjectIds: [], reinstall: true });
+    // The install names the copy the dialog showed, with its content and the content replacing it.
+    assert.deepEqual(installs.at(-1), { projectId: 'voicechat', versionId: 'velocity-2.6.26', selectedDependencyProjectIds: [], reinstall: true,
+      projectCopies: [{ fileName: 'voicechat-velocity-2.6.26.jar', sha512: 'sha-installed-voice', incomingSha512: 'sha-velocity-2.6.26' }] });
+    // The install first asks what it would replace beyond the project's own copies; nothing here.
+    assert.deepEqual(previews.at(-1), { projectId: 'voicechat', versionId: 'velocity-2.6.26', selectedDependencyProjectIds: [], reinstall: true });
 
     // A newer mod build is an update; an older one, compared with the filtered installed date, a downgrade.
     dialog = await open(page, 'fabric', 'mod', 'Geckolib');
@@ -137,7 +145,8 @@ try {
     assert.deepEqual(clipped, [], 'No prompt text is clipped');
     await replace.click();
     await dialog.waitFor({ state: 'hidden' });
-    assert.deepEqual(installs.at(-1), { projectId: 'geckolib', versionId: 'gecko-557h', selectedDependencyProjectIds: [], reinstall: false });
+    assert.deepEqual(installs.at(-1), { projectId: 'geckolib', versionId: 'gecko-557h', selectedDependencyProjectIds: [], reinstall: false,
+      projectCopies: [{ fileName: 'geckolib-fabric-5.5.7.jar', sha512: 'sha-installed-gecko', incomingSha512: 'sha-gecko-557h' }] });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'No horizontal page scroll');
     assert.deepEqual(errors, []);
     await page.close();

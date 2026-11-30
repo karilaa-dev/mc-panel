@@ -16,6 +16,9 @@ import type {
   JobDto,
   ExtensionUpdateSeenDto,
   ApplyExtensionUpdateDto,
+  ConfirmedExtensionReplacementDto,
+  ExtensionReplacementDto,
+  ExtensionReplacementPreviewDto,
   ExtensionUpdateAdmissionDto,
   ExtensionUpdatesDto,
   ModFileDto,
@@ -54,18 +57,38 @@ export class ApiError extends Error {
   readonly status: number
   readonly code?: string
   readonly errors?: Record<string, string[]>
+  /** Installed files a confirmed replacement would swap, when the conflict can be resolved that way. */
+  readonly replacements?: ExtensionReplacementDto[]
 
   constructor(
     message: string,
     status: number,
     code?: string,
     errors?: Record<string, string[]>,
+    replacements?: ExtensionReplacementDto[],
   ) {
     super(message)
     this.status = status
     this.code = code
     this.errors = errors
+    this.replacements = replacements
   }
+}
+
+/**
+ * How a queued install or update says it stopped for a replacement that was not confirmed: a job
+ * keeps only its error text, which ends with this sentence (ExtensionConflicts.ConfirmSingle and
+ * ConfirmMany on the server). The browser then asks for a fresh preview to show the prompt.
+ */
+const replacePrompt = /Confirm the replacements? to continue\.$/
+
+export function isReplacePrompt(message: string | null | undefined): boolean {
+  return Boolean(message && replacePrompt.test(message.trim()))
+}
+
+/** The replacements a conflict offers, or undefined when the error cannot be resolved by replacing files. */
+export function replacementsOf(error: unknown): ExtensionReplacementDto[] | undefined {
+  return error instanceof ApiError && error.status === 409 && error.replacements?.length ? error.replacements : undefined
 }
 
 let antiforgeryToken: string | undefined
@@ -105,7 +128,7 @@ async function request<T>(path: string, options: RequestInit = {}, responseType:
   if (!response.ok) {
     if (response.status === 401 && !path.startsWith("/auth/")) { antiforgeryToken = undefined; window.dispatchEvent(new Event("mcpanel-session-expired")) }
     const problem = typeof body === "object" && body !== null
-      ? body as { detail?: string; title?: string; code?: string; errors?: Record<string, string[]> }
+      ? body as { detail?: string; title?: string; code?: string; errors?: Record<string, string[]>; replacements?: ExtensionReplacementDto[] }
       : undefined
     if (response.status === 400 && problem?.code === "ANTIFORGERY_FAILED") {
       antiforgeryToken = undefined
@@ -115,6 +138,7 @@ async function request<T>(path: string, options: RequestInit = {}, responseType:
       response.status,
       problem?.code,
       problem?.errors,
+      Array.isArray(problem?.replacements) ? problem.replacements : undefined,
     )
   }
   return body as T
@@ -353,15 +377,16 @@ export const api = {
     }),
   mods: (id: string) => request<ModFileDto[]>(`${serverPath(id)}/mods`),
   plugins: (id: string) => request<ModFileDto[]>(`${serverPath(id)}/plugins`),
-  uploadPlugin: (id: string, file: File) => {
+  uploadPlugin: (id: string, file: File, replace?: ConfirmedExtensionReplacementDto[]) => {
     const body = new FormData()
     body.set("file", file)
+    if (replace?.length) body.set("replace", JSON.stringify(replace))
     return request<PluginInstallResultDto>(`${serverPath(id)}/plugins/upload`, { method: "POST", body })
   },
-  installPluginFromFiles: (id: string, path: string) =>
+  installPluginFromFiles: (id: string, path: string, replace?: ConfirmedExtensionReplacementDto[]) =>
     request<PluginInstallResultDto>(`${serverPath(id)}/plugins/files`, {
       method: "POST",
-      body: JSON.stringify({ path }),
+      body: JSON.stringify({ path, replace }),
     }),
   installModrinthMod: (
     id: string,
@@ -369,10 +394,12 @@ export const api = {
     versionId: string,
     selectedDependencyProjectIds: string[] = [],
     reinstall = false,
+    replace?: ConfirmedExtensionReplacementDto[],
+    projectCopies?: ConfirmedExtensionReplacementDto[],
   ) =>
     request<JobDto>(`${serverPath(id)}/mods/modrinth`, {
       method: "POST",
-      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall }),
+      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall, replace, projectCopies }),
     }),
   installModrinthPlugin: (
     id: string,
@@ -380,10 +407,28 @@ export const api = {
     versionId: string,
     selectedDependencyProjectIds: string[] = [],
     reinstall = false,
+    replace?: ConfirmedExtensionReplacementDto[],
+    projectCopies?: ConfirmedExtensionReplacementDto[],
   ) =>
     request<JobDto>(`${serverPath(id)}/plugins/modrinth`, {
       method: "POST",
-      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall }),
+      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall, replace, projectCopies }),
+    }),
+  /** What a catalog install would replace beyond the project's own copies; changes nothing. */
+  previewModrinthInstall: (
+    id: string,
+    kind: "mod" | "plugin",
+    body: { projectId: string; versionId: string; selectedDependencyProjectIds: string[]; reinstall: boolean },
+  ) =>
+    request<ExtensionReplacementPreviewDto>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/modrinth/preview`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  /** What applying one offered update would replace besides its own file; changes nothing. */
+  previewExtensionUpdate: (id: string, kind: "mod" | "plugin", update: ApplyExtensionUpdateDto) =>
+    request<ExtensionReplacementPreviewDto>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/updates/preview`, {
+      method: "POST",
+      body: JSON.stringify(update),
     }),
   /** The logo a mod JAR embeds; only meaningful when the inventory reports `hasIcon`. */
   modIconUrl: (id: string, fileName: string, revision: string) =>
