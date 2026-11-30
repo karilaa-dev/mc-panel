@@ -137,7 +137,7 @@ public sealed class SchemaMigrationTests : IDisposable
         }
         Assert.Equal(4, await SchemaMigration.CheckAsync(FileName));
         await SchemaMigration.MigrateAsync(FileName);
-        Assert.Equal(5, await SchemaMigration.CheckAsync(FileName));
+        Assert.Equal(SchemaMigration.CurrentVersion, await SchemaMigration.CheckAsync(FileName));
         await using var db = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={FileName};Pooling=False").Options);
         var row = await db.ExtensionFiles.SingleAsync();
         Assert.Equal("sodium", row.ProjectId);
@@ -145,6 +145,25 @@ public sealed class SchemaMigrationTests : IDisposable
         Assert.Null(row.ProjectCheckedAt);
         var backup = Assert.Single(Directory.GetFiles(Path.Combine(_root, "schema-backups"), "*.db"));
         Assert.Equal(4, await SchemaMigration.CheckAsync(backup));
+    }
+
+    [Fact]
+    public async Task Backup_exclusion_migration_keeps_servers_and_backups_complete()
+    {
+        var serverId = Guid.NewGuid();
+        await using (var connection = new SqliteConnection($"Data Source={FileName};Pooling=False"))
+        {
+            await connection.OpenAsync();
+            for (var version = 1; version <= 5; version++) await ExecuteAsync(connection, SchemaMigration.Script(version));
+            await ExecuteAsync(connection, "CREATE TABLE __McPanelSchema (Version INTEGER NOT NULL PRIMARY KEY, AppliedAt TEXT NOT NULL); INSERT INTO __McPanelSchema VALUES (1,'x'),(2,'x'),(3,'x'),(4,'x'),(5,'x');");
+            await ExecuteAsync(connection, $"INSERT INTO Backups (Id, ServerId, FileName, Size, CreatedAt, Reason, State) VALUES ('{Guid.NewGuid().ToString().ToUpperInvariant()}', '{serverId.ToString().ToUpperInvariant()}', 'a.zip', 1, 0, 'Manual', 'Completed');");
+        }
+        Assert.Equal(5, await SchemaMigration.CheckAsync(FileName));
+        await SchemaMigration.MigrateAsync(FileName);
+        Assert.Equal(6, await SchemaMigration.CheckAsync(FileName));
+        await using var db = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={FileName};Pooling=False").Options);
+        // Backups taken before the migration are complete, so restoring them replaces every path.
+        Assert.Null((await db.Backups.SingleAsync()).ExcludedPathsJson);
     }
 
     [Fact]

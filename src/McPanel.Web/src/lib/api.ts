@@ -4,6 +4,7 @@ import type {
   AuditEventDto,
   AuthStatusDto,
   BackupDto,
+  BackupSettingsDto,
   CatalogDto,
   ConsoleEventDto,
   CreateServerRequest,
@@ -420,6 +421,9 @@ export const api = {
   ),
 
   backups: (id: string) => request<BackupDto[]>(`${serverPath(id)}/backups`),
+  backupSettings: (id: string) => request<BackupSettingsDto>(`${serverPath(id)}/backups/settings`),
+  saveBackupSettings: (id: string, excludedPaths: string[]) =>
+    request<BackupSettingsDto>(`${serverPath(id)}/backups/settings`, { method: "PUT", body: JSON.stringify({ excludedPaths }) }),
   createBackup: (id: string) =>
     request<JobDto>(`${serverPath(id)}/backups`, { method: "POST" }),
   restoreBackup: (id: string, backupId: string) =>

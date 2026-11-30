@@ -31,8 +31,38 @@ public sealed partial class BackupService(
     {
         await EnsureServerAsync(serverId, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        return await db.Backups.Where(x => x.ServerId == serverId).OrderByDescending(x => x.CreatedAt)
-            .Select(x => new BackupDto(x.Id, x.FileName, x.Size, x.CreatedAt, x.Reason, x.State, x.Pinned, x.VerifiedAt)).ToListAsync(cancellationToken);
+        var rows = await db.Backups.AsNoTracking().Where(x => x.ServerId == serverId).OrderByDescending(x => x.CreatedAt)
+            .ToListAsync(cancellationToken);
+        return rows.Select(x => new BackupDto(x.Id, x.FileName, x.Size, x.CreatedAt, x.Reason, x.State, x.Pinned, x.VerifiedAt,
+            BackupExclusions.ReadOrEmpty(x.ExcludedPathsJson))).ToList();
+    }
+
+    public async Task<BackupSettingsDto> GetSettingsAsync(Guid serverId, CancellationToken cancellationToken)
+    {
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        var json = await db.Servers.AsNoTracking().Where(x => x.Id == serverId).Select(x => new { x.BackupExclusionsJson })
+            .SingleOrDefaultAsync(cancellationToken) ?? throw PanelProblems.NotFound("Server");
+        return new BackupSettingsDto(BackupExclusions.ReadOrEmpty(json.BackupExclusionsJson));
+    }
+
+    // Not under the server lock: a running backup already read its list, and the next capture reads the new one.
+    public async Task<BackupSettingsDto> SaveSettingsAsync(Guid serverId, SaveBackupSettingsRequest request, CancellationToken cancellationToken)
+    {
+        if (request?.ExcludedPaths is null) throw PanelProblems.Validation("Excluded paths are required.");
+        var excluded = BackupExclusions.Normalize(request.ExcludedPaths);
+        var root = paths.Instance(serverId);
+        foreach (var path in excluded)
+        {
+            try { _ = resolver.Resolve(root, path); }
+            catch (PanelException exception) when (exception.Code == "PATH_OUTSIDE_SERVER")
+            { throw new PanelException(400, "BACKUP_EXCLUSION_INVALID", $"“{path}” is or passes through a symbolic link. Exclude a real file or folder."); }
+        }
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        var server = await db.Servers.FindAsync([serverId], cancellationToken) ?? throw PanelProblems.NotFound("Server");
+        server.BackupExclusionsJson = BackupExclusions.Write(excluded);
+        server.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(cancellationToken);
+        return new BackupSettingsDto(excluded);
     }
 
     public async Task<JobDto> QueueCreateAsync(Guid serverId, string reason, CancellationToken cancellationToken)
@@ -73,14 +103,29 @@ public sealed partial class BackupService(
         db.Backups.Remove(backup); await db.SaveChangesAsync(cancellationToken);
     }
 
+    // Manual, scheduled and retried backups apply the instance's configured exclusions.
     internal async Task CreateAsync(Guid serverId, Guid jobId, string reason, CancellationToken cancellationToken)
     {
         using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
-        await CreateLockedAsync(serverId, jobId, reason, cancellationToken);
+        string[] excluded;
+        await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
+        {
+            var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken) ?? throw PanelProblems.NotFound("Server");
+            try { excluded = BackupExclusions.Read(server.BackupExclusionsJson); }
+            catch (InvalidDataException)
+            { throw new PanelException(409, "BACKUP_EXCLUSION_INVALID", "The saved backup exclusions are invalid. Review them on the Backups page."); }
+        }
+        await CreateLockedAsync(serverId, jobId, reason, cancellationToken, excluded);
     }
 
-    internal async Task<BackupEntity> CreateLockedAsync(Guid serverId, Guid jobId, string reason, CancellationToken cancellationToken)
+    /// <param name="excludedPaths">
+    /// Normalized paths to leave out (see <see cref="BackupExclusions"/>). Exports and safety copies before core
+    /// changes pass none, so they stay complete.
+    /// </param>
+    internal async Task<BackupEntity> CreateLockedAsync(Guid serverId, Guid jobId, string reason, CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? excludedPaths = null)
     {
+        var excluded = new HashSet<string>(BackupExclusions.Normalize(excludedPaths ?? []), StringComparer.Ordinal);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.FindAsync([serverId], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         var running = supervisor.IsRunning(serverId);
@@ -89,7 +134,7 @@ public sealed partial class BackupService(
         var pauseSaves = running && server.Kind != ServerKind.Velocity;
         var softwareMetadataJson = JsonSerializer.Serialize(
             SoftwareActivationService.SoftwareMetadataSnapshot.Capture(server), MetadataJsonOptions);
-        var measured = ArchiveIO.Measure(paths.Instance(serverId));
+        var measured = ArchiveIO.Measure(paths.Instance(serverId), excluded);
         var modpackMeasured = ArchiveIO.Measure(paths.ServerModpack(serverId));
         if (measured.Bytes > options.Value.MaxBackupBytes || measured.Entries > options.Value.MaxBackupEntries)
             throw new PanelException(409, "BACKUP_LIMIT_EXCEEDED", "The server exceeds the configured trusted backup limits.");
@@ -149,7 +194,7 @@ public sealed partial class BackupService(
                     if (DateTimeOffset.UtcNow - lastProgress < TimeSpan.FromSeconds(1)) return;
                     lastProgress = DateTimeOffset.UtcNow;
                     await operations.ProgressAsync(jobId, 35 + (int)Math.Min(25, bytes * 25 / Math.Max(1, measured.Bytes)), $"Copied {bytes:N0} of {measured.Bytes:N0} bytes", snapshotCancellation.Token);
-                });
+                }, excluded);
                 if (Directory.Exists(paths.ServerModpack(serverId)))
                     await ArchiveIO.CopyAsync(paths.ServerModpack(serverId), modpackStage, snapshotCancellation.Token);
             }
@@ -208,6 +253,7 @@ public sealed partial class BackupService(
                     Size = new FileInfo(destination).Length,
                     Reason = reason,
                     SoftwareMetadataJson = softwareMetadataJson,
+                    ExcludedPathsJson = BackupExclusions.Write(excluded.Order(StringComparer.Ordinal).ToArray()),
                     Sha256 = await ArchiveIO.Sha256Async(destination, cancellationToken),
                     VerifiedAt = DateTimeOffset.UtcNow,
                     Pinned = reason.Contains("restore", StringComparison.OrdinalIgnoreCase)
@@ -249,38 +295,49 @@ public sealed partial class BackupService(
         if (server.State != ServerState.Stopped || supervisor.IsRunning(serverId)) throw PanelProblems.Conflict("SERVER_NOT_STOPPED", "Stop the server before restoring a backup.");
         var backup = await db.Backups.AsNoTracking().SingleOrDefaultAsync(x => x.ServerId == serverId && x.Id == backupId, cancellationToken) ?? throw PanelProblems.NotFound("Backup");
         var backupMetadata = ReadSoftwareMetadata(backup);
+        // The paths this capture left out keep their live content, whatever the instance's settings say now.
+        var excluded = ReadExcludedPaths(backup);
+        var excludedSet = new HashSet<string>(excluded, StringComparer.Ordinal);
         var originalMetadata = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(server);
         var modpackBackup = BackupModpackState(serverId, backupId);
         var restoreModpack = backupMetadata?.ModpackName is not null && Directory.Exists(modpackBackup);
         var targetMetadata = (backupMetadata ?? originalMetadata) with { RestartRequired = false };
         if (backupMetadata?.ModpackName is not null && !restoreModpack)
             targetMetadata = WithoutModpack(targetMetadata);
+        // The port lives in velocity.toml too. When that file is kept live, so is the port it binds, so the
+        // backup's port is neither applied, journaled nor checked for collisions.
+        if (BackupExclusions.Covers(excluded, VelocityToml.FileName))
+            targetMetadata = targetMetadata with { VelocityPort = originalMetadata.VelocityPort };
         await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);
         var archivePath = Path.Combine(paths.ServerBackups(serverId), backup.FileName);
         if (!File.Exists(archivePath)) throw PanelProblems.NotFound("Backup file");
         if (backup.Sha256 is not null && await ArchiveIO.Sha256Async(archivePath, cancellationToken) != backup.Sha256)
             throw new InvalidDataException("The backup checksum does not match. Preserve the file and select another recovery copy.");
         using (var archive = ZipFile.OpenRead(archivePath))
-        { ValidateArchiveLimits(archive); ArchiveIO.RequireSpace(paths.Data, checked(archive.Entries.Sum(x => x.Length) + ArchiveIO.Measure(paths.Instance(serverId)).Bytes * 2), options.Value.ReservedDiskBytes); }
+        { ValidateArchiveLimits(archive); ArchiveIO.RequireSpace(paths.Data, checked(archive.Entries.Sum(x => x.Length) + ArchiveIO.Measure(paths.Instance(serverId), excludedSet).Bytes * 2), options.Value.ReservedDiskBytes); }
         // Retention during the safety backup must not delete the selected restore source.
         await db.Backups.Where(x => x.Id == backupId).ExecuteUpdateAsync(setters => setters.SetProperty(x => x.Pinned, true), cancellationToken);
         await operations.ProgressAsync(jobId, 5, "Creating mandatory safety backup", cancellationToken);
-        await CreateLockedAsync(serverId, jobId, "Pre-restore safety", cancellationToken);
+        // Preserved paths are never replaced, so the safety copy leaves out the same paths.
+        await CreateLockedAsync(serverId, jobId, "Pre-restore safety", cancellationToken, excluded);
         var restore = new RestoreTransaction(paths, Guid.NewGuid(), serverId, originalMetadata,
-            targetMetadata, backupMetadata is not null, restoreModpack);
+            targetMetadata, backupMetadata is not null, restoreModpack, excluded);
         Directory.CreateDirectory(restore.Stage);
         try
         {
             await operations.ProgressAsync(jobId, 40, "Validating and extracting backup", cancellationToken);
             await ExtractSafeAsync(archivePath, restore.Stage, cancellationToken);
             if (restoreModpack) await ArchiveIO.CopyAsync(modpackBackup, restore.ModpackStage, cancellationToken);
+            restore.PrepareExcludedPaths();
             var launchTarget = ProcessSupervisor.ResolveLaunchTarget(restore.Stage, targetMetadata.LaunchTarget);
-            if (!File.Exists(launchTarget))
+            var keptLaunchTarget = BackupExclusions.Covers(excluded, Path.GetRelativePath(restore.Stage, launchTarget)) &&
+                File.Exists(ProcessSupervisor.ResolveLaunchTarget(paths.Instance(serverId), targetMetadata.LaunchTarget));
+            if (!File.Exists(launchTarget) && !keptLaunchTarget)
                 throw new PanelException(400, "OPERATION_FAILED", "The backup does not contain this server's launch target.");
             // Another server's lock may have claimed the port while the safety backup ran.
             await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);
             restore.Activate();
-            if (permissions is not null) await permissions.NormalizeInstanceAsync(serverId, cancellationToken);
+            if (permissions is not null) await permissions.NormalizeInstanceAsync(serverId, cancellationToken, excluded);
             targetMetadata.Restore(server);
             await db.SaveChangesAsync(cancellationToken);
             restore.MarkCommitted();
@@ -350,6 +407,13 @@ public sealed partial class BackupService(
         }
     }
 
+    private static string[] ReadExcludedPaths(BackupEntity backup)
+    {
+        try { return BackupExclusions.Read(backup.ExcludedPathsJson); }
+        catch (InvalidDataException)
+        { throw new PanelException(400, "BACKUP_METADATA_INVALID", "The backup's excluded path list is invalid."); }
+    }
+
     private static SoftwareActivationService.SoftwareMetadataSnapshot WithoutModpack(
         SoftwareActivationService.SoftwareMetadataSnapshot metadata) => metadata with
     {
@@ -387,7 +451,7 @@ public sealed partial class BackupService(
                     restore.TargetMetadata.Restore(server);
                     await state.SaveChangesAsync(cancellationToken);
                     if (permissions is not null)
-                        await permissions.NormalizeInstanceAsync(restore.ServerId, cancellationToken);
+                        await permissions.NormalizeInstanceAsync(restore.ServerId, cancellationToken, restore.ExcludedPaths);
                     restore.Commit();
                     server.ClearRecovery();
                     await state.SaveChangesAsync(cancellationToken);
@@ -433,7 +497,10 @@ public sealed partial class BackupService(
 
     internal sealed class RestoreTransaction
     {
+        // Version 2 journals carry excluded paths. A restore without them still writes version 1, which older
+        // panels can recover; they reject version 2 and keep it for repair instead of dropping preserved data.
         private const int JournalVersion = 1;
+        private const int ExcludedPathsJournalVersion = 2;
         private readonly PanelPaths _paths;
         private RestoreJournal _journal;
         private enum RestorePhase { Staged, Activated, CommitRecorded, Committed, FilesRestored, RolledBack }
@@ -446,12 +513,14 @@ public sealed partial class BackupService(
             SoftwareActivationService.SoftwareMetadataSnapshot originalMetadata,
             SoftwareActivationService.SoftwareMetadataSnapshot targetMetadata,
             bool changeModpackState,
-            bool restoreModpack)
+            bool restoreModpack,
+            IReadOnlyCollection<string>? excludedPaths = null)
         {
             _paths = paths;
-            _journal = new RestoreJournal(JournalVersion, operationId, serverId, false,
-                originalMetadata, targetMetadata, changeModpackState, restoreModpack,
-                Directory.Exists(paths.ServerModpack(serverId)));
+            var excluded = BackupExclusions.Normalize(excludedPaths ?? []);
+            _journal = new RestoreJournal(excluded.Length == 0 ? JournalVersion : ExcludedPathsJournalVersion,
+                operationId, serverId, false, originalMetadata, targetMetadata, changeModpackState, restoreModpack,
+                Directory.Exists(paths.ServerModpack(serverId)), excluded.Length == 0 ? null : excluded);
         }
 
         private RestoreTransaction(PanelPaths paths, RestoreJournal journal)
@@ -467,6 +536,7 @@ public sealed partial class BackupService(
         public bool HasJournal => File.Exists(JournalPath);
         public SoftwareActivationService.SoftwareMetadataSnapshot OriginalMetadata => _journal.OriginalMetadata;
         public SoftwareActivationService.SoftwareMetadataSnapshot TargetMetadata => _journal.TargetMetadata;
+        public IReadOnlyList<string> ExcludedPaths => _journal.ExcludedPaths ?? [];
         public string Stage => Path.Combine(_paths.Staging, $"backup-restore-stage-{_journal.OperationId:N}");
         public string ModpackStage => Path.Combine(_paths.Staging, $"backup-restore-modpack-stage-{_journal.OperationId:N}");
         private string Old => Path.Combine(_paths.Staging, $"backup-restore-old-{_journal.OperationId:N}");
@@ -475,12 +545,45 @@ public sealed partial class BackupService(
         private string CurrentModpack => _paths.ServerModpack(ServerId);
         private string JournalPath => Path.Combine(_paths.Staging, $"backup-restore-{_journal.OperationId:N}.json");
 
+        /// <summary>
+        /// Clears staged content at excluded paths and checks that each live entry there can move into the stage.
+        /// Runs before activation, so after the journal exists anything at an excluded stage path is live data.
+        /// </summary>
+        public void PrepareExcludedPaths()
+        {
+            if (_phase != RestorePhase.Staged) throw new InvalidOperationException("The backup restore is already activated.");
+            foreach (var path in ExcludedPaths)
+            {
+                RequireNoLinkedAncestors(Current, path);
+                var staged = Combine(Stage, path);
+                if (!RequireDirectoryAncestors(Stage, path, create: false))
+                {
+                    if (EntryExists(Combine(Current, path)))
+                        throw new PanelException(409, "BACKUP_EXCLUSION_CONFLICT",
+                            $"The backup has a file where the folder above “{path}” belongs, so the live “{path}” cannot be kept. Restore a different backup or move that live data first.");
+                    continue;
+                }
+                if (!EntryExists(staged)) continue;
+                if (IsRealDirectory(staged)) Directory.Delete(staged, true);
+                else File.Delete(staged);
+            }
+        }
+
         public void Activate()
         {
             if (_phase != RestorePhase.Staged) throw new InvalidOperationException("The backup restore is already activated.");
             WriteJournal(_journal);
             _phase = RestorePhase.Activated;
             Directory.Move(Current, Old);
+            // Excluded live entries are renamed, never copied, so their content and metadata stay as they are.
+            foreach (var path in ExcludedPaths)
+            {
+                var live = Combine(Old, path);
+                if (!EntryExists(live)) continue;
+                RequireNoLinkedAncestors(Old, path);
+                RequireDirectoryAncestors(Stage, path, create: true);
+                MoveEntry(live, Combine(Stage, path));
+            }
             Directory.Move(Stage, Current);
             if (!_journal.ChangeModpackState) return;
             if (Directory.Exists(CurrentModpack)) Directory.Move(CurrentModpack, ModpackOld);
@@ -512,6 +615,7 @@ public sealed partial class BackupService(
         {
             if (!CanRollback)
                 throw new InvalidOperationException("The backup restore cannot be rolled back.");
+            ReturnExcludedPaths();
             RestoreOriginal(Current, Old, originalRequired: true);
             if (_journal.ChangeModpackState)
                 RestoreOriginal(CurrentModpack, ModpackOld, _journal.HadOriginalModpack);
@@ -545,10 +649,19 @@ public sealed partial class BackupService(
             var journal = JsonSerializer.Deserialize<RestoreJournal>(
                               File.ReadAllText(journalPath), MetadataJsonOptions)
                           ?? throw new InvalidDataException("The backup restore journal is empty.");
-            if (journal.Version != JournalVersion || journal.OperationId != operationId ||
+            if (journal.Version is not (JournalVersion or ExcludedPathsJournalVersion) || journal.OperationId != operationId ||
                 journal.ServerId == Guid.Empty || journal.OriginalMetadata is null || journal.TargetMetadata is null ||
-                journal.RestoreModpack && !journal.ChangeModpackState)
+                journal.RestoreModpack && !journal.ChangeModpackState ||
+                (journal.Version == JournalVersion) != (journal.ExcludedPaths is null))
                 throw new InvalidDataException("The backup restore journal is invalid.");
+            if (journal.ExcludedPaths is { } excluded)
+            {
+                string[] normalized;
+                try { normalized = BackupExclusions.Normalize(excluded); }
+                catch (PanelException exception) { throw new InvalidDataException("The backup restore journal is invalid.", exception); }
+                if (normalized.Length == 0 || !normalized.SequenceEqual(excluded, StringComparer.Ordinal))
+                    throw new InvalidDataException("The backup restore journal is invalid.");
+            }
             return new RestoreTransaction(paths, journal);
         }
 
@@ -567,6 +680,83 @@ public sealed partial class BackupService(
                 ServerImportService.FlushJournalDirectory(_paths.Staging);
             }
             finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
+        }
+
+        // Puts each kept live entry back into the original tree before that tree returns. Until the stage becomes
+        // current a kept entry is in the original tree or the stage; afterwards it is in the original or current tree.
+        private void ReturnExcludedPaths()
+        {
+            if (!Directory.Exists(Old)) return;
+            var holder = Directory.Exists(Stage) ? Stage : Current;
+            foreach (var path in ExcludedPaths)
+            {
+                var kept = Combine(holder, path);
+                if (!Directory.Exists(holder) || !RequireDirectoryAncestors(holder, path, create: false) || !EntryExists(kept)) continue;
+                RequireNoLinkedAncestors(holder, path);
+                var original = Combine(Old, path);
+                if (EntryExists(original))
+                    throw new IOException($"Both the original and restored trees hold the kept path {path}.");
+                RequireNoLinkedAncestors(Old, path);
+                if (!RequireDirectoryAncestors(Old, path, create: true))
+                    throw new IOException($"A file blocks returning the kept path {path}.");
+                MoveEntry(kept, original);
+            }
+        }
+
+        private static string Combine(string root, string relative) =>
+            Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+
+        private static bool EntryExists(string path)
+        {
+            try { _ = File.GetAttributes(path); return true; }
+            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        }
+
+        private static bool IsRealDirectory(string path) =>
+            (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory;
+
+        // A link is renamed as the link itself; a real directory moves as a whole. Neither is ever followed.
+        private static void MoveEntry(string source, string destination)
+        {
+            if (EntryExists(destination)) throw new IOException($"A restore destination already exists: {destination}");
+            if (IsRealDirectory(source) || (File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0 && Directory.Exists(source))
+                Directory.Move(source, destination);
+            else File.Move(source, destination);
+        }
+
+        // Refuses a kept path whose parent folders include a link: its content would live outside the instance.
+        private static void RequireNoLinkedAncestors(string root, string relative)
+        {
+            var current = root;
+            var segments = relative.Split('/');
+            foreach (var segment in segments[..^1])
+            {
+                current = Path.Combine(current, segment);
+                if (!EntryExists(current)) return;
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    throw new PanelException(409, "BACKUP_EXCLUSION_CONFLICT",
+                        $"The kept path “{relative}” passes through a symbolic link, so it cannot be preserved safely.");
+                if (!IsRealDirectory(current)) return;
+            }
+        }
+
+        // Returns false when a parent of the path is not a real directory. With create, missing parents are made.
+        private static bool RequireDirectoryAncestors(string root, string relative, bool create)
+        {
+            var current = root;
+            var segments = relative.Split('/');
+            foreach (var segment in segments[..^1])
+            {
+                current = Path.Combine(current, segment);
+                if (!EntryExists(current))
+                {
+                    if (!create) return true;
+                    Directory.CreateDirectory(current);
+                    continue;
+                }
+                if (!IsRealDirectory(current)) return false;
+            }
+            return true;
         }
 
         private static void RestoreOriginal(string current, string old, bool originalRequired)
@@ -601,7 +791,8 @@ public sealed partial class BackupService(
             SoftwareActivationService.SoftwareMetadataSnapshot TargetMetadata,
             bool ChangeModpackState,
             bool RestoreModpack,
-            bool HadOriginalModpack);
+            bool HadOriginalModpack,
+            string[]? ExcludedPaths = null);
     }
 
     private async Task ExtractSafeAsync(string archivePath, string destination, CancellationToken cancellationToken)

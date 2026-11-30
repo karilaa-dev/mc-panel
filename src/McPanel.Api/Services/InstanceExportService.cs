@@ -129,6 +129,7 @@ public sealed class InstanceExportService(PanelPaths paths, IDbContextFactory<St
             InstancePermissionService.ProtectExportedSecrets(server.Kind, source, paths.Instance(server.Id));
             server.State = ServerState.Stopped; server.ProcessId = null; server.StartedAt = null;
             server.StartOnBoot = false; server.CrashRecovery = false; server.CrashAttempts = 0;
+            server.BackupExclusionsJson = BackupExclusions.Sanitize(server.BackupExclusionsJson);
             if (server.IconRevision is { } revision && !ValidIcon(revision)) throw new InvalidDataException("Invalid instance icon revision.");
         }
         var moved = new List<(string Source, string Destination, bool Directory)>(); var committed = false;

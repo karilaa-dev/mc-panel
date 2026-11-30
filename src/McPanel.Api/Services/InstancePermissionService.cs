@@ -9,14 +9,22 @@ public sealed class InstancePermissionService(
     PanelPaths paths,
     IDbContextFactory<StateDbContext> stateFactory)
 {
-    public async Task NormalizeInstanceAsync(Guid serverId, CancellationToken cancellationToken = default)
+    /// <param name="preserved">
+    /// Slash-separated instance paths whose entries keep their current modes, such as live data a backup restore
+    /// kept in place. They are ignored while velocity.toml is untrusted, and Velocity secrets are always protected.
+    /// </param>
+    public async Task NormalizeInstanceAsync(Guid serverId, CancellationToken cancellationToken = default,
+        IReadOnlyCollection<string>? preserved = null)
     {
         if (OperatingSystem.IsWindows()) return;
         var kind = await KindAsync(serverId, cancellationToken);
         if (kind is null) return;
         var root = paths.Instance(serverId);
         var velocity = kind == ServerKind.Velocity ? VelocityProxyService.SecretScope(root) : null;
-        NormalizeTree(root, kind == ServerKind.Gate, velocity: velocity);
+        var skip = velocity is { ConfigTrusted: false } || preserved is null
+            ? null
+            : new HashSet<string>(preserved, StringComparer.Ordinal);
+        NormalizeTree(root, kind == ServerKind.Gate, velocity: velocity, skip: skip);
         if (velocity is not null) ProtectVelocitySecret(velocity);
     }
 
@@ -100,7 +108,8 @@ public sealed class InstancePermissionService(
     }
 
 #pragma warning disable CA1416 // Guarded by the public non-Windows entry points and import call site.
-    internal static void NormalizeTree(string root, bool privateInstance, bool tolerateMissing = false, VelocitySecretScope? velocity = null)
+    internal static void NormalizeTree(string root, bool privateInstance, bool tolerateMissing = false, VelocitySecretScope? velocity = null,
+        IReadOnlySet<string>? skip = null)
     {
         if (!Directory.Exists(root)) return;
         var enumeration = new EnumerationOptions
@@ -113,8 +122,18 @@ public sealed class InstancePermissionService(
         string[] directories;
         try
         {
-            files = Directory.EnumerateFiles(root, "*", enumeration).ToArray();
-            directories = Directory.EnumerateDirectories(root, "*", enumeration).Prepend(root).ToArray();
+            if (skip is { Count: > 0 })
+            {
+                // Skipped entries are never opened, so a large preserved tree is not walked or rewritten.
+                var entries = ArchiveIO.Walk(root, skip).ToArray();
+                files = entries.OfType<FileInfo>().Select(x => x.FullName).ToArray();
+                directories = entries.OfType<DirectoryInfo>().Select(x => x.FullName).Prepend(root).ToArray();
+            }
+            else
+            {
+                files = Directory.EnumerateFiles(root, "*", enumeration).ToArray();
+                directories = Directory.EnumerateDirectories(root, "*", enumeration).Prepend(root).ToArray();
+            }
         }
         catch (Exception exception) when (tolerateMissing && exception is FileNotFoundException or DirectoryNotFoundException)
         { return; }

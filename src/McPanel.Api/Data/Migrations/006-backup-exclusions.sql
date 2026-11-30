@@ -1,0 +1,2 @@
+ALTER TABLE Servers ADD COLUMN BackupExclusionsJson TEXT NULL;
+ALTER TABLE Backups ADD COLUMN ExcludedPathsJson TEXT NULL;

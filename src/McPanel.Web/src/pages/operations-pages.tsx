@@ -12,13 +12,14 @@ import {
 import { HubConnectionBuilder, LogLevel } from "@microsoft/signalr"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useParams } from "react-router-dom"
-import { Badge, Banner, Button, DropdownMenu, Input, InputGroup, LinkButton, Switch, Table, Tabs } from "@cloudflare/kumo"
+import { Badge, Banner, Button, DropdownMenu, Input, InputArea, InputGroup, LinkButton, Switch, Table, Tabs } from "@cloudflare/kumo"
 import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, PackageIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon, ShieldCheckIcon, Terminal2Icon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import { imageFileType } from "@/lib/image-file"
 import { isConsoleError } from "@/lib/terminal-format"
 import { toast } from "@/lib/toast"
 import type {
+  BackupDto,
   ConsoleEventDto,
   FileEntryDto,
   HostStatusDto,
@@ -677,6 +678,63 @@ function PlayerListTab({ title, description, players, addLabel, removeLabel, add
   </Section>
 }
 
+const exclusionLines = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+
+function BackupExclusionsSection({ serverId }: { serverId: string }) {
+  const queryClient = useQueryClient()
+  const settings = useQuery({ queryKey: ["backup-settings", serverId], queryFn: () => api.backupSettings(serverId) })
+  const saved = settings.data?.excludedPaths.join("\n") ?? ""
+  const [draft, setDraft] = useState<string>()
+  const dirty = draft !== undefined && exclusionLines(draft).join("\n") !== saved
+  const save = useMutation({
+    mutationFn: (paths: string[]) => api.saveBackupSettings(serverId, paths),
+    onSuccess: (result) => {
+      queryClient.setQueryData(["backup-settings", serverId], result)
+      setDraft(undefined)
+      toast.success("Backup exclusions saved")
+    },
+  })
+  const discard = () => { setDraft(undefined); save.reset() }
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    if (draft !== undefined && dirty) save.mutate(exclusionLines(draft))
+  }
+  return <Section title="Excluded paths" description="Manual and scheduled backups leave these files and folders out. Use it for large data the server can rebuild, such as map renders.">
+    <QueryFeedback query={settings} />
+    <form className="flex flex-col gap-3" onSubmit={submit}>
+      <InputArea
+        label="Paths to leave out"
+        description="One path per line, relative to the server folder, for example bluemap or world/region. A folder includes everything inside it. Enter exact names; wildcards are not supported."
+        className="font-mono text-sm"
+        rows={4}
+        spellCheck={false}
+        autoComplete="off"
+        disabled={!settings.data || save.isPending}
+        value={draft ?? saved}
+        error={save.error?.message}
+        onChange={(event) => { setDraft(event.target.value); if (save.isError) save.reset() }}
+      />
+      <p className="max-w-3xl text-sm text-pretty text-kumo-subtle">Exports and the safety copy taken before a server core change always include everything. Restoring a backup keeps the live content at the paths that backup left out.</p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" variant="primary" loading={save.isPending} disabled={!dirty}>Save exclusions</Button>
+        <Button type="button" variant="secondary" disabled={!dirty || save.isPending} onClick={discard}>Discard</Button>
+      </div>
+    </form>
+  </Section>
+}
+
+function KeptPaths({ backup }: { backup: BackupDto }) {
+  const paths = backup.excludedPaths ?? []
+  if (!paths.length) return null
+  return <div className="flex flex-col gap-2 rounded-lg p-3 ring ring-kumo-hairline">
+    <p className="text-sm font-medium text-kumo-default">Kept as they are now</p>
+    <p className="text-sm text-pretty text-kumo-subtle">This backup left these paths out. Restoring keeps the current files there, including changes and new files, and replaces everything else.</p>
+    <ul aria-label="Paths kept during restore" className="flex max-h-40 flex-col gap-1 overflow-y-auto font-mono text-sm text-kumo-default [overflow-wrap:anywhere]">
+      {paths.map((path) => <li key={path}>{path}</li>)}
+    </ul>
+  </div>
+}
+
 export function BackupsPage() {
   const { serverId = "" } = useParams()
   const queryClient = useQueryClient()
@@ -731,7 +789,7 @@ export function BackupsPage() {
           <Table.Header><Table.Row><th scope="col">Created</th><th scope="col">Reason</th><th scope="col">Size</th><th scope="col">Status</th><th scope="col"><span className="sr-only">Actions</span></th></Table.Row></Table.Header>
           <Table.Body>{backups.data.map((backup) => <Table.Row key={backup.id}>
             <Table.Cell data-label="Created" data-field="title" className="whitespace-nowrap">{formatDate(backup.createdAt)}</Table.Cell>
-            <Table.Cell data-label="Reason"><span className="flex flex-wrap items-center gap-x-3 gap-y-1">{backup.reason}{backup.pinned && <Badge variant="outline" icon={<PinIcon className="size-3.5!" />}>Pinned</Badge>}</span></Table.Cell>
+            <Table.Cell data-label="Reason"><span className="flex flex-wrap items-center gap-x-3 gap-y-1">{backup.reason}{backup.pinned && <Badge variant="outline" icon={<PinIcon className="size-3.5!" />}>Pinned</Badge>}{Boolean(backup.excludedPaths?.length) && <Badge variant="outline">{backup.excludedPaths?.length === 1 ? "1 path excluded" : `${backup.excludedPaths?.length} paths excluded`}</Badge>}</span></Table.Cell>
             <Table.Cell data-label="Size" className="whitespace-nowrap tabular-nums">{formatBytes(backup.size)}</Table.Cell>
             <Table.Cell data-field="status"><Badge variant={backup.state === "Completed" ? "success" : backup.state === "Failed" ? "error" : "neutral"} appearance="dot">{backup.state}</Badge></Table.Cell>
             <Table.Cell data-field="actions" className="text-right"><div className="flex justify-end gap-1">
@@ -742,7 +800,7 @@ export function BackupsPage() {
                 description={velocity ? "The proxy must be stopped. Its current files are saved in a safety backup before they are replaced." : "The server must be stopped. Current data is protected with a safety backup before files are replaced."}
                 confirmLabel="Restore backup"
                 onConfirm={() => restore.mutate(backup.id)}
-              />
+              ><KeptPaths backup={backup} /></ConfirmDialog>
               <DropdownMenu>
                 <DropdownMenu.Trigger render={<Button variant="ghost" size="sm" shape="square" icon={<DotsIcon size={20} stroke={2} />} aria-label={`More actions for ${backup.fileName}`} />} />
                 <DropdownMenu.Content align="end">
@@ -755,6 +813,7 @@ export function BackupsPage() {
           </Table.Row>)}</Table.Body>
         </Table> : <EmptyState inset size="sm" icon={<ArchiveIcon />} title="No backups yet" description={velocity ? "Create an archive to keep a copy of your current proxy setup." : "Create a manual backup or add one to a schedule."} />}
       </Section>
+      <BackupExclusionsSection serverId={serverId} />
       <ConfirmDialog
         open={Boolean(deleting)}
         onOpenChange={(open) => { if (!open) setDeleting(undefined) }}
