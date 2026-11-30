@@ -686,6 +686,7 @@ function BackupExclusionsSection({ serverId }: { serverId: string }) {
   const saved = settings.data?.excludedPaths.join("\n") ?? ""
   const [draft, setDraft] = useState<string>()
   const dirty = draft !== undefined && exclusionLines(draft).join("\n") !== saved
+  const unsaved = useUnsavedChanges(dirty)
   const save = useMutation({
     mutationFn: (paths: string[]) => api.saveBackupSettings(serverId, paths),
     onSuccess: (result) => {
@@ -720,6 +721,7 @@ function BackupExclusionsSection({ serverId }: { serverId: string }) {
         <Button type="button" variant="secondary" disabled={!dirty || save.isPending} onClick={discard}>Discard</Button>
       </div>
     </form>
+    {unsaved.dialog}
   </Section>
 }
 

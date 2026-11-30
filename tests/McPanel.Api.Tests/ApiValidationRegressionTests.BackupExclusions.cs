@@ -319,6 +319,39 @@ public sealed partial class ApiValidationRegressionTests
     }
 
     [Fact]
+    public async Task Recovery_retries_a_partial_rollback_with_kept_entries_split_between_trees()
+    {
+        var instance = _paths!.Instance(_serverId);
+        var operation = Guid.NewGuid();
+        var old = Path.Combine(_paths.Staging, $"backup-restore-old-{operation:N}");
+        var original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(await ReadServerAsync());
+        var transaction = new BackupService.RestoreTransaction(
+            _paths, operation, _serverId, original, original, false, false, ["a", "b", "c"]);
+        foreach (var name in transaction.ExcludedPaths) WriteFile(instance, name, "live " + name);
+        Directory.CreateDirectory(transaction.Stage);
+        transaction.PrepareExcludedPaths();
+        transaction.Activate();
+
+        // Model interruption after a and b moved to Stage, while c was still in Old.
+        Directory.Move(instance, transaction.Stage);
+        File.Move(Path.Combine(transaction.Stage, "c"), Path.Combine(old, "c"));
+        // Force recovery to stop after returning a by blocking b's destination.
+        WriteFile(old, "b", "blocker");
+        var backups = _factory!.Services.GetRequiredService<BackupService>();
+        await using var db = await CreateStateAsync();
+        Assert.Contains(_serverId, await backups.RecoverInterruptedRestoresAsync(db, default));
+        Assert.Equal("live a", File.ReadAllText(Path.Combine(old, "a")));
+        Assert.Equal("live b", File.ReadAllText(Path.Combine(transaction.Stage, "b")));
+        Assert.Equal("live c", File.ReadAllText(Path.Combine(old, "c")));
+
+        File.Delete(Path.Combine(old, "b"));
+        Assert.Empty(await backups.RecoverInterruptedRestoresAsync(db, default));
+        foreach (var name in transaction.ExcludedPaths)
+            Assert.Equal("live " + name, File.ReadAllText(Path.Combine(instance, name)));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(_paths.Staging, "backup-restore-*"));
+    }
+
+    [Fact]
     public async Task Restore_journals_without_exclusions_keep_the_original_format()
     {
         var original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(await ReadServerAsync());

@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
+import { createMemoryRouter, Link, RouterProvider } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
@@ -43,15 +43,11 @@ function server(state: ServerState, kind: ServerSummaryDto["kind"] = "Paper"): S
 
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(
-    <MemoryRouter initialEntries={["/servers/server-1/backups"]}>
-      <QueryClientProvider client={client}>
-        <Routes>
-          <Route path="/servers/:serverId/backups" element={<BackupsPage />} />
-        </Routes>
-      </QueryClientProvider>
-    </MemoryRouter>,
-  )
+  const router = createMemoryRouter([
+    { path: "/servers/:serverId/backups", element: <><BackupsPage /><Link to="/other">Leave backups</Link></> },
+    { path: "/other", element: <p>Other page</p> },
+  ], { initialEntries: ["/servers/server-1/backups"] })
+  return render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
 }
 
 beforeEach(() => {
@@ -156,6 +152,24 @@ describe("BackupsPage excluded paths", () => {
 
     await waitFor(() => expect(mockedApi.saveBackupSettings).toHaveBeenCalledWith("server-1", ["bluemap/", "logs/latest.log"]))
     await waitFor(() => expect(field).toHaveValue("bluemap\nlogs/latest.log"))
+  })
+
+  it("keeps unsaved exclusions when navigation is canceled and allows explicit discard", async () => {
+    mockedApi.backups.mockResolvedValue([])
+    const user = userEvent.setup()
+    renderPage()
+    const field = await screen.findByLabelText("Paths to leave out")
+    await waitFor(() => expect(field).toBeEnabled())
+    await user.type(field, "bluemap")
+
+    const leave = screen.getByRole("link", { name: "Leave backups" })
+    await user.click(leave)
+    await user.click(await screen.findByRole("button", { name: "Keep editing" }))
+    expect(field).toHaveValue("bluemap")
+    await user.click(leave)
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }))
+    expect(await screen.findByText("Other page")).toBeVisible()
+    expect(mockedApi.saveBackupSettings).not.toHaveBeenCalled()
   })
 
   it("shows a rejected path next to the field and keeps the draft", async () => {
