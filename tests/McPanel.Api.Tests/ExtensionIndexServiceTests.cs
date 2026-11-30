@@ -761,6 +761,8 @@ public sealed class ExtensionIndexServiceTests : IDisposable
         Assert.Equal("UPDATE_CHANGED", stale.Code);
 
         // Check: due at once, well inside the daily interval, and filtered by the new version.
+        // A result must name the new Minecraft version to count.
+        fixture.Handler.UpdateVersion = NewVersion.Replace("\"game_versions\":[\"1.21.1\"]", "\"game_versions\":[\"1.21.4\"]");
         fixture.Clock.Now = fixture.Clock.Now.AddMinutes(5);
         var summary = await fixture.Index.RefreshAsync(fixture.ServerId, force: false, CancellationToken.None);
         var requests = fixture.Handler.Bodies("/v2/version_files/update");

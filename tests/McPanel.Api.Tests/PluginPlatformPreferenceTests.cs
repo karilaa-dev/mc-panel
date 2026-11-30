@@ -49,7 +49,7 @@ public sealed class PluginPlatformPreferenceTests : IDisposable
         // The preferred tier answered, so broader platforms were never asked.
         var request = Assert.Single(fixture.Handler.UpdateRequests);
         Assert.Equal(["paper"], request);
-        Assert.StartsWith("paper>spigot>bukkit>purpur|", row.CheckedFor);
+        Assert.StartsWith("paper!>spigot>bukkit>purpur|", row.CheckedFor);
     }
 
     [Fact]
@@ -105,26 +105,165 @@ public sealed class PluginPlatformPreferenceTests : IDisposable
     }
 
     [Fact]
-    public async Task An_older_paper_release_is_never_offered_over_a_newer_spigot_build()
+    public async Task An_older_paper_build_rules_out_a_newer_spigot_release_until_no_paper_build_exists()
     {
         var fixture = await CreateAsync();
         var installed = Jar("name: Motd\nversion: 1.2\nmain: example.Motd\n# spigot 1.2\n");
+        var newer = Jar("name: Motd\nversion: 1.3\nmain: example.Motd\n# spigot 1.3\n");
         fixture.Handler.Identities[Sha512(installed)] = Version("motd-1.2-spigot", "1.2", "Motd-1.2-spigot.jar", installed, "2026-08-01T00:00:00Z", "spigot");
-        // Paper builds stopped at 1.1; the newest Spigot build is the installed one.
+        // Paper builds stopped at 1.1, while Spigot has a newer 1.3.
         fixture.Handler.UpdateByLoader["paper"] = Version("motd-1.1-paper", "1.1", "Motd-1.1-paper.jar", PaperUpdate, "2026-07-01T00:00:00Z", "paper");
-        fixture.Handler.UpdateByLoader["spigot"] = fixture.Handler.Identities[Sha512(installed)];
+        fixture.Handler.UpdateByLoader["spigot"] = Version("motd-1.3-spigot", "1.3", "Motd-1.3-spigot.jar", newer, "2026-09-01T00:00:00Z", "spigot");
         await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "Motd-1.2-spigot.jar"), installed);
 
         await fixture.Index.RefreshAsync(fixture.ServerId, force: false, CancellationToken.None);
 
+        // The Paper build settles it: no downgrade, and Spigot is never asked.
         Assert.Null((await SingleRowAsync(fixture)).LatestVersionId);
-        Assert.Equal([["paper"], ["spigot"]], fixture.Handler.UpdateRequests.ToArray());
+        Assert.Equal([["paper"]], fixture.Handler.UpdateRequests.ToArray());
 
-        // A newer Spigot-only release is still offered once Paper has nothing newer.
-        var newer = Jar("name: Motd\nversion: 1.3\nmain: example.Motd\n# spigot 1.3\n");
-        fixture.Handler.UpdateByLoader["spigot"] = Version("motd-1.3-spigot", "1.3", "Motd-1.3-spigot.jar", newer, "2026-09-01T00:00:00Z", "spigot");
+        // With no compatible Paper build, the newer Spigot release is offered.
+        fixture.Handler.UpdateByLoader.TryRemove("paper", out _);
         await fixture.Index.RefreshAsync(fixture.ServerId, force: true, CancellationToken.None);
         Assert.Equal("motd-1.3-spigot", (await SingleRowAsync(fixture)).LatestVersionId);
+        Assert.Equal([["paper"], ["paper"], ["spigot"]], fixture.Handler.UpdateRequests.ToArray());
+    }
+
+    [Theory]
+    [InlineData("other-project")]
+    [InlineData("no-jar")]
+    [InlineData("other-minecraft")]
+    [InlineData("other-loader")]
+    public async Task A_paper_answer_that_is_not_installable_for_the_file_does_not_stop_the_spigot_fallback(string defect)
+    {
+        var fixture = await CreateAsync();
+        var newer = Jar("name: Motd\nversion: 1.3\nmain: example.Motd\n# spigot 1.3\n");
+        fixture.Handler.Identities[Sha512(InstalledPaper)] = Version("motd-1.0", "1.0", "Motd-1.0.jar", InstalledPaper, "2026-06-01T00:00:00Z", "spigot");
+        var paper = Version("motd-1.1-paper", "1.1", "Motd-1.1-paper.jar", PaperUpdate, "2026-07-01T00:00:00Z", "paper");
+        fixture.Handler.UpdateByLoader["paper"] = defect switch
+        {
+            "other-project" => paper.Replace("\"project_id\":\"motd\"", "\"project_id\":\"other\""),
+            "no-jar" => paper.Replace("Motd-1.1-paper.jar", "Motd-1.1-paper.zip"),
+            "other-minecraft" => paper.Replace("\"game_versions\":[\"1.21.1\"]", "\"game_versions\":[\"1.20.4\"]"),
+            _ => paper.Replace("\"loaders\":[\"paper\"]", "\"loaders\":[\"fabric\"]")
+        };
+        fixture.Handler.UpdateByLoader["spigot"] = Version("motd-1.3-spigot", "1.3", "Motd-1.3-spigot.jar", newer, "2026-09-01T00:00:00Z", "spigot");
+        // The project's Paper listing has nothing installable either, so there is no Paper build.
+        fixture.Handler.VersionsByLoader["/v2/project/motd/version|paper"] = $"[{fixture.Handler.UpdateByLoader["paper"]}]";
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "Motd-1.0.jar"), InstalledPaper);
+
+        await fixture.Index.RefreshAsync(fixture.ServerId, force: false, CancellationToken.None);
+
+        Assert.Equal("motd-1.3-spigot", (await SingleRowAsync(fixture)).LatestVersionId);
+        Assert.Equal([["paper"], ["spigot"]], fixture.Handler.UpdateRequests.ToArray());
+        Assert.Equal(["paper"], fixture.Handler.VersionListLoaders.ToArray());
+    }
+
+    [Fact]
+    public async Task A_zip_only_newest_paper_release_falls_back_to_the_newest_installable_paper_jar_not_spigot()
+    {
+        var fixture = await CreateAsync();
+        var copy = Jar("name: MotdCopy\nversion: 1.0\nmain: example.MotdCopy\n# paper 1.0 copy\n");
+        var newer = Jar("name: Motd\nversion: 1.3\nmain: example.Motd\n# spigot 1.3\n");
+        var beta = Jar("name: Motd\nversion: 1.2.5\nmain: example.Motd\n# paper beta\n");
+        fixture.Handler.Identities[Sha512(InstalledPaper)] = Version("motd-1.0", "1.0", "Motd-1.0.jar", InstalledPaper, "2026-06-01T00:00:00Z", "paper");
+        fixture.Handler.Identities[Sha512(copy)] = Version("motd-1.0-copy", "1.0", "MotdCopy-1.0.jar", copy, "2026-06-01T00:00:00Z", "paper");
+        // The update endpoint answers with the newest Paper release only, and it ships a ZIP.
+        var zipOnly = Version("motd-1.2-paper", "1.2", "Motd-1.2-paper.zip", PaperUpdate, "2026-08-01T00:00:00Z", "paper");
+        fixture.Handler.UpdateByLoader["paper"] = zipOnly;
+        fixture.Handler.UpdateByLoader["spigot"] = Version("motd-1.3-spigot", "1.3", "Motd-1.3-spigot.jar", newer, "2026-09-01T00:00:00Z", "spigot");
+        // Newest first: a beta JAR the release channel ignores, another project, a malformed entry,
+        // the ZIP release, a Paper JAR without a version ID, then the installable Paper 1.1 JAR.
+        fixture.Handler.VersionsByLoader["/v2/project/motd/version|paper"] = $$"""
+            [
+              {{Version("motd-1.2.5-beta", "1.2.5", "Motd-1.2.5-paper.jar", beta, "2026-08-20T00:00:00Z", "paper").Replace("\"version_type\":\"release\"", "\"version_type\":\"beta\"")}},
+              {{Version("other-1.4", "1.4", "Other-1.4.jar", newer, "2026-08-15T00:00:00Z", "paper").Replace("\"project_id\":\"motd\"", "\"project_id\":\"other\"")}},
+              {"id":"broken","project_id":"motd"},
+              {{zipOnly}},
+              {{Version("motd-1.1.5-paper", "1.1.5", "Motd-1.1.5-paper.jar", PaperUpdate, "2026-07-15T00:00:00Z", "paper").Replace("\"id\":\"motd-1.1.5-paper\",", "")}},
+              {{Version("motd-1.1-paper", "1.1", "Motd-1.1-paper.jar", PaperUpdate, "2026-07-01T00:00:00Z", "paper")}}
+            ]
+            """;
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "Motd-1.0.jar"), InstalledPaper);
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "MotdCopy-1.0.jar"), copy);
+
+        await fixture.Index.RefreshAsync(fixture.ServerId, force: false, CancellationToken.None);
+
+        await using var db = await fixture.State.CreateDbContextAsync();
+        var rows = await db.ExtensionFiles.AsNoTracking().OrderBy(x => x.FileName).ToListAsync();
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row => Assert.Equal("motd-1.1-paper", row.LatestVersionId));
+        // Spigot is never asked, and the project's Paper versions are read once for both files.
+        Assert.Equal([["paper"]], fixture.Handler.UpdateRequests.ToArray());
+        Assert.Equal(["paper"], fixture.Handler.VersionListLoaders.ToArray());
+    }
+
+    [Fact]
+    public async Task An_older_installable_paper_jar_behind_a_zip_only_release_still_rules_out_a_newer_spigot_release()
+    {
+        var fixture = await CreateAsync();
+        var installed = Jar("name: Motd\nversion: 1.2\nmain: example.Motd\n# spigot 1.2\n");
+        var newer = Jar("name: Motd\nversion: 1.3\nmain: example.Motd\n# spigot 1.3\n");
+        fixture.Handler.Identities[Sha512(installed)] = Version("motd-1.2-spigot", "1.2", "Motd-1.2-spigot.jar", installed, "2026-08-01T00:00:00Z", "spigot");
+        var zipOnly = Version("motd-1.4-paper", "1.4", "Motd-1.4-paper.zip", PaperUpdate, "2026-10-01T00:00:00Z", "paper");
+        fixture.Handler.UpdateByLoader["paper"] = zipOnly;
+        fixture.Handler.UpdateByLoader["spigot"] = Version("motd-1.3-spigot", "1.3", "Motd-1.3-spigot.jar", newer, "2026-09-01T00:00:00Z", "spigot");
+        fixture.Handler.VersionsByLoader["/v2/project/motd/version|paper"] =
+            $"[{zipOnly},{Version("motd-1.1-paper", "1.1", "Motd-1.1-paper.jar", PaperUpdate, "2026-07-01T00:00:00Z", "paper")}]";
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "Motd-1.2-spigot.jar"), installed);
+
+        await fixture.Index.RefreshAsync(fixture.ServerId, force: false, CancellationToken.None);
+
+        // Paper 1.1 is installable, so it settles the file: no downgrade, and no Spigot.
+        Assert.Null((await SingleRowAsync(fixture)).LatestVersionId);
+        Assert.Equal([["paper"]], fixture.Handler.UpdateRequests.ToArray());
+        Assert.Equal(["paper"], fixture.Handler.VersionListLoaders.ToArray());
+    }
+
+    [Fact]
+    public async Task No_paper_answer_at_all_falls_back_to_spigot_without_reading_the_project()
+    {
+        var fixture = await CreateAsync();
+        var newer = Jar("name: Motd\nversion: 1.3\nmain: example.Motd\n# spigot 1.3\n");
+        fixture.Handler.Identities[Sha512(InstalledPaper)] = Version("motd-1.0", "1.0", "Motd-1.0.jar", InstalledPaper, "2026-06-01T00:00:00Z", "spigot");
+        fixture.Handler.UpdateByLoader["spigot"] = Version("motd-1.3-spigot", "1.3", "Motd-1.3-spigot.jar", newer, "2026-09-01T00:00:00Z", "spigot");
+        await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "Motd-1.0.jar"), InstalledPaper);
+
+        await fixture.Index.RefreshAsync(fixture.ServerId, force: false, CancellationToken.None);
+
+        Assert.Equal("motd-1.3-spigot", (await SingleRowAsync(fixture)).LatestVersionId);
+        Assert.Equal([["paper"], ["spigot"]], fixture.Handler.UpdateRequests.ToArray());
+        Assert.Empty(fixture.Handler.VersionListLoaders);
+    }
+
+    [Fact]
+    public async Task Automatic_selection_takes_an_older_paper_build_over_a_newer_spigot_one_and_spigot_only_without_paper()
+    {
+        var fixture = await CreateAsync();
+        var newer = Jar("name: Motd\nversion: 1.3\nmain: example.Motd\n# spigot 1.3\n");
+        var paper = Version("motd-1.1-paper", "1.1", "Motd-1.1-paper.jar", PaperUpdate, "2026-07-01T00:00:00Z", "paper");
+        var spigot = Version("motd-1.3-spigot", "1.3", "Motd-1.3-spigot.jar", newer, "2026-09-01T00:00:00Z", "spigot");
+        fixture.Handler.VersionsByLoader["/v2/project/motd/version|paper"] = $"[{paper}]";
+        fixture.Handler.VersionsByLoader["/v2/project/motd/version|spigot"] = $"[{spigot}]";
+
+        var chosen = await fixture.Modrinth.PreferredVersionAsync("motd", fixture.ServerId, plugin: true, CancellationToken.None);
+        Assert.Equal("motd-1.1-paper", chosen?.Id);
+        Assert.Equal(["paper"], fixture.Handler.VersionListLoaders.ToArray());
+
+        // A Paper listing with nothing installable (no JAR) does not count as a Paper build.
+        fixture.Handler.VersionsByLoader["/v2/project/motd/version|paper"] = $"[{paper.Replace("Motd-1.1-paper.jar", "Motd-1.1-paper.zip")}]";
+        chosen = await fixture.Modrinth.PreferredVersionAsync("motd", fixture.ServerId, plugin: true, CancellationToken.None);
+        Assert.Equal("motd-1.3-spigot", chosen?.Id);
+
+        // Nor does a Paper listing of another project's version.
+        fixture.Handler.VersionsByLoader["/v2/project/motd/version|paper"] = $"[{paper.Replace("\"project_id\":\"motd\"", "\"project_id\":\"other\"")}]";
+        chosen = await fixture.Modrinth.PreferredVersionAsync("motd", fixture.ServerId, plugin: true, CancellationToken.None);
+        Assert.Equal("motd-1.3-spigot", chosen?.Id);
+
+        // No Paper build at all: Spigot.
+        fixture.Handler.VersionsByLoader["/v2/project/motd/version|paper"] = "[]";
+        chosen = await fixture.Modrinth.PreferredVersionAsync("motd", fixture.ServerId, plugin: true, CancellationToken.None);
+        Assert.Equal("motd-1.3-spigot", chosen?.Id);
     }
 
     [Theory]
@@ -200,7 +339,7 @@ public sealed class PluginPlatformPreferenceTests : IDisposable
         await fixture.Index.RefreshAsync(fixture.ServerId, force: false, CancellationToken.None);
 
         Assert.Null((await SingleRowAsync(fixture)).LatestVersionId);
-        Assert.Equal([["paper"], ["spigot"]], fixture.Handler.UpdateRequests.ToArray());
+        Assert.Equal([["paper"]], fixture.Handler.UpdateRequests.ToArray());
 
         // Numbers that do not compare that way keep the date rule.
         await File.WriteAllBytesAsync(Path.Combine(fixture.Folder, "Motd-1.2-spigot.jar"), installed);
@@ -571,6 +710,9 @@ public sealed class PluginPlatformPreferenceTests : IDisposable
         public ConcurrentDictionary<string, string> UpdateByLoader { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<string, string> Responses { get; } = new(StringComparer.Ordinal);
         public ConcurrentQueue<string[]> UpdateRequests { get; } = new();
+        /// <summary>Project version lists by "path|loader", and the loaders they were asked for.</summary>
+        public ConcurrentDictionary<string, string> VersionsByLoader { get; } = new(StringComparer.Ordinal);
+        public ConcurrentQueue<string> VersionListLoaders { get; } = new();
         public int JarDownloads => _jarDownloads;
         private int _jarDownloads;
 
@@ -603,11 +745,23 @@ public sealed class PluginPlatformPreferenceTests : IDisposable
                     entries.AddRange(hashes.Where(Identities.ContainsKey).Select(hash => $"\"{hash}\":{Identities[hash]}"));
                 response = "{" + string.Join(",", entries) + "}";
             }
+            else if (VersionListLoader(request.RequestUri) is { } listLoader &&
+                     VersionsByLoader.TryGetValue($"{path}|{listLoader}", out var listed))
+            {
+                VersionListLoaders.Enqueue(listLoader);
+                response = listed;
+            }
             else if (Responses.TryGetValue(path, out var configured)) response = configured;
             else if (path == "/v2/projects") response = "[]";
             else throw new InvalidOperationException($"Unexpected Modrinth request: {request.RequestUri}");
             return new(HttpStatusCode.OK) { Content = new StringContent(response) };
         }
+    }
+
+    private static string? VersionListLoader(Uri uri)
+    {
+        var query = System.Web.HttpUtility.ParseQueryString(uri.Query)["loaders"];
+        return query is null ? null : JsonSerializer.Deserialize<string[]>(query)?.SingleOrDefault();
     }
 
     private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory

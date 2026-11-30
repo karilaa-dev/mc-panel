@@ -197,7 +197,9 @@ public sealed class ModrinthService(
     /// The version picked automatically for a project, as the catalog lists it: the newest version for
     /// the server's own platform, and only when there is none, the newest for a platform it also runs,
     /// in <see cref="PluginLoaderPreference"/> order. A Paper server takes a Spigot build only when the
-    /// project publishes no Paper build for its Minecraft version.
+    /// project publishes no installable Paper build for its Minecraft version; a Paper build always
+    /// wins, however much newer a Spigot build is. Only a version of the requested project, for the
+    /// loader and Minecraft version asked, with a JAR to install counts.
     /// </summary>
     public async Task<ModrinthVersionDto?> PreferredVersionAsync(
         string projectId, Guid serverId, bool plugin, CancellationToken cancellationToken)
@@ -208,10 +210,17 @@ public sealed class ModrinthService(
         {
             var versions = await VersionsAsync(
                 projectId, serverId, plugin ? "plugin" : "mod", null, candidate, cancellationToken);
-            if (versions.FirstOrDefault() is { } preferred) return preferred;
+            if (versions.FirstOrDefault(x => IsInstallableChoice(server, projectId, candidate, x)) is { } preferred)
+                return preferred;
         }
         return null;
     }
+
+    private static bool IsInstallableChoice(ServerEntity server, string projectId, string loader, ModrinthVersionDto version) =>
+        version.ProjectId.Equals(projectId, StringComparison.Ordinal) &&
+        version.Loaders.Contains(loader, StringComparer.OrdinalIgnoreCase) &&
+        (server.Kind == ServerKind.Velocity || version.GameVersions.Contains(server.Version, StringComparer.Ordinal)) &&
+        version.FileSha512 is { Length: > 0 };
 
     /// <summary>The plugin loaders a server runs, its own platform first.</summary>
     internal static IReadOnlyList<string> PluginLoaderPreference(ServerKind kind) => kind switch
