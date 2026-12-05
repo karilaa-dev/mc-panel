@@ -1,8 +1,7 @@
 # Production operations
 
-This release targets one trusted administrator on a private host. Do not forward
-the panel port from a router. Stable publication requires the acceptance evidence
-in `PRODUCTION-READINESS.md`; configuration alone does not establish readiness.
+This release targets one trusted administrator on a private host. Restrict the
+panel port to the private LAN or VPN.
 
 ## Private HTTPS
 
@@ -42,9 +41,6 @@ still restore with their included instances and are labeled as legacy backups in
 the UI. Existing archives are preserved. New instance collections use `instances`;
 older single-instance `server` exports remain supported.
 
-The installer gives the panel read access to `mcpanel.env` with root ownership,
-the `mcpanel` group, and mode `0640`.
-
 Remote copies are optional. "Off-host" means storing a copy on another machine
 so it survives loss of this host. Without a configured destination, no remote
 backup overdue incident is raised.
@@ -59,9 +55,8 @@ credentials. Keep both private.
 
 Use a systemd mount with explicit dependencies on `mcpanel.service`. Ensure a
 failed mount cannot silently fall back to a local directory. The panel performs
-one capture when overdue, every 30 minutes by default. It copies to a partial
-file, flushes it, reads it back, checks SHA-256, and then publishes its final name.
-The Backups tab shows saved bundles and remote-copy verification. Activity shows
+one capture when overdue, every 30 minutes by default. The Backups tab shows
+saved bundles and remote-copy verification. Activity shows
 backup jobs and failures. When a remote destination is configured, no verified
 copy from the last hour creates an incident. Automatic remote replication covers
 panel backups only; export and store instance data separately.
@@ -87,7 +82,7 @@ incidents produce recovery notifications.
 2. Run the release binary with `--mcpanel-restore-bundle BUNDLE NEW_DATA NEW_CONFIG`.
    Both destination paths must be absent. Extraction checks version, file hashes,
    sizes, paths, and available space before activating the result. Existing data
-   is never overwritten. SQLite snapshots are created with its backup API.
+   is never overwritten.
 3. For new panel-only backups, import an instance export into the restored panel
    while it is stopped:
 
@@ -110,12 +105,9 @@ incidents produce recovery notifications.
    desired schedules and automatic recovery. Capture and verify a new off-host
    panel backup and a separate instance export before declaring recovery complete.
 
-A server export contains the instance, launch metadata, and modpack baseline.
-Create it from Backups and download it from Activity. With the panel stopped,
-run `--mcpanel-import-export EXPORT` using the destination installation's
-`MCPANEL_DATA_DIR` and `MCPANEL_CONFIG_DIR`. Conflicting IDs, names, ports, or
-existing directories are rejected. Gate relationships require a whole-panel
-bundle. Inspect imported Java settings before starting.
+For a legacy single-server export, use the same import command. To preserve
+managed Gate relationships in an instance export, select both the proxy and
+its backends.
 
 ## Account recovery and incidents
 
@@ -125,13 +117,10 @@ session stamp, records the reset, and restarts the panel. Workloads in the runti
 continue running. Custom installations can invoke `--mcpanel-reset-admin` as root
 with their data/config environment after stopping their panel unit.
 
-Activity retains jobs across navigation and restarts. A queued action is not a
-completed action. Running backups support cancellation; destructive operations
-can only be canceled before they start. Interrupted operations need review.
-Supported retries validate current server state and retain a link to the prior
-job. Servers with failed recovery remain blocked until journal recovery succeeds.
-Use Retry recovery after repairing the underlying filesystem problem. Preserve
-staging journals, software rollback directories, and backup files for repair.
+Use Activity to check the final result or cancel a pending job. A running
+backup also supports cancellation. If a server requires recovery, preserve its
+staging journals, software rollback directories and backup files. Repair the
+underlying storage problem before choosing **Retry recovery**.
 
 Audit records include authentication requests, commands, file changes, restores,
 deletions, and configuration mutations, with actor, route, outcome, time, and
@@ -142,45 +131,35 @@ writes fail.
 
 ## Upgrade and rollback
 
-The installer defaults to stable releases. Select `--release vX.Y.Z` to pin an
-immutable release; `--release main` explicitly opts into rolling development.
-Stable tags require release notes and acceptance evidence; their assets cannot
-be replaced by the workflow. Enable GitHub's immutable-release protection and
-protect version tags and the `production-release` environment before publication.
-The [GitHub release API](https://docs.github.com/en/rest/releases/releases) defines
-latest stable selection separately from prereleases.
+Pin an immutable release with `--release vX.Y.Z`. The default release is `main`.
+Protect version tags, enable immutable releases and require approval for the
+`production-release` environment.
 
-Schema 2 adopts populated legacy schema 1 through an additive transaction, keeping
-a consistent pre-migration database snapshot in `data/schema-backups`. Runtime
-protocol 1 and console schema 1 remain unchanged. The staged binary checks schema
-and active runtime compatibility before replacement. This first runtime upgrade
-requires idle workloads if the old runtime lacks save leases; later compatible
-runtimes can remain active while the panel updates. An incompatible or unknown
-schema fails closed. Never delete a database to force an upgrade.
+Check for pre-migration snapshots in `data/schema-backups`. If preflight
+reports an incompatible runtime, stop the workloads and retry. Preserve the
+databases when investigating a rejected migration.
 
-The previous binaries remain in a dated sibling rollback directory. For rollback
-within this additive schema transition, stop the panel and run the current binary
-with `--mcpanel-prepare-rollback` using the installation data/config environment.
-This snapshots state, translates new terminal job states for older readers, and
-refuses rollback while recovery-required servers exist. Then preserve the current
-installation, restore the prior binaries, and start the panel. Automatic update
-rollback runs this same check and leaves the panel stopped if it cannot pass. Leave `state.db`
-and `console.db` in place: the previous application ignores additive tables and
-columns, and the console schema is unchanged. Never restore an old database over
-newer world progress as an automatic rollback. If a future release changes this
-compatibility, its preflight must reject the update until an explicit data
-recovery procedure is supplied. Retain pre-migration snapshots for manual repair.
+To roll back, stop the panel and run the current binary with
+`--mcpanel-prepare-rollback` using the installation data/config environment.
+Resolve any recovery-required servers first. Preserve the current installation,
+restore the previous binaries from the dated sibling directory and start the
+panel. Leave the databases in place to preserve newer world progress, and
+retain the pre-migration snapshots for manual repair.
 
 ## Operational acceptance run
 
-Run `sudo python3 tests/production-soak.py --hours 24 --evidence /var/tmp/mcpanel-soak-UNIQUE`
-from a checkout matching the installed release. The harness requires an existing,
-stopped, EULA-accepted Vanilla server as a source. It copies only the JAR and
-launch metadata, creates a separate world and administrator, uses separate
-systemd services and ports, and preserves the original installation. It checks
-real cgroup enforcement, repeated backups, panel death during save suspension,
-rejection of interrupted snapshots, runtime recovery while the panel is offline,
-explicit stops, and console retention. Its result and journals remain in the
-evidence directory. A short smoke run is useful but is not a 24-hour acceptance.
-Keep the matching immutable MC Panel release assets and Java installers alongside
-off-host bundles so a clean-host drill can proceed without upstream downloads.
+Tag the candidate with its release notes and acceptance record. Configure a
+required reviewer on the `production-release` environment. When the tag
+workflow finishes packaging, download its release artifact for the soak host's
+architecture. From the tagged checkout, run
+`sudo python3 tests/production-soak.py --candidate /path/to/mcpanel-COMMIT-RID.tar.gz --hours 24 --evidence /var/tmp/mcpanel-soak-UNIQUE`.
+The host needs a stopped, EULA-accepted Vanilla server as a source.
+
+After the run, set the `production-release` environment variable
+`MCPANEL_STABLE_SOAK_RESULT` to the contents of `result.json` before approving
+publication. The job checks the duration, successful cycles and exact candidate
+archive digest and publishes the report with the release. Tag builds retain
+their candidates for seven days. The protected release reviewer also verifies a
+clean-host recovery from an off-host copy no more than an hour old, a disk-full
+drill, and a live-workload upgrade from the intended prior release. Keep Java installers and matching release assets with the backups
+for offline recovery.

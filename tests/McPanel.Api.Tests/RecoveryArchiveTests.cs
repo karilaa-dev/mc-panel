@@ -39,13 +39,19 @@ public sealed class RecoveryArchiveTests : IDisposable
         await SchemaMigration.MigrateAsync(paths.StateDatabase);
         await using (var db = Open(paths.StateDatabase)) { db.Jobs.Add(new() { Id = Guid.NewGuid(), Type = "Backup", State = JobState.Interrupted }); await db.SaveChangesAsync(); }
         await ProductionCommand.PrepareRollbackAsync(paths, default);
+        var snapshots = Path.Combine(_root, "schema-backups");
+        var original = Assert.Single(Directory.GetFiles(snapshots, "pre-rollback-*.db"));
+        await ProductionCommand.PrepareRollbackAsync(paths, default);
+        Assert.Equal(2, Directory.GetFiles(snapshots, "pre-rollback-*.db").Length);
+        await using (var beforeRollback = Open(original))
+            Assert.Equal(JobState.Interrupted, (await beforeRollback.Jobs.SingleAsync()).State);
         await using (var db = Open(paths.StateDatabase))
         {
             Assert.Equal(JobState.Failed, (await db.Jobs.SingleAsync()).State);
             db.Servers.Add(new() { Id = Guid.NewGuid(), Name = "Blocked", Version = "1", JavaRuntimeId = "java", RecoveryRequired = true }); await db.SaveChangesAsync();
         }
         await Assert.ThrowsAsync<InvalidDataException>(() => ProductionCommand.PrepareRollbackAsync(paths, default));
-        Assert.NotEmpty(Directory.GetFiles(Path.Combine(_root, "schema-backups")));
+        Assert.Equal(2, Directory.GetFiles(snapshots, "pre-rollback-*.db").Length);
     }
 
     [Fact]

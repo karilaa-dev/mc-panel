@@ -1,7 +1,12 @@
 using System.Net;
 using System.Text.Json;
 using System.Net.Http.Json;
+using McPanel.Api.Data;
+using McPanel.Api.Services;
+using Microsoft.AspNetCore.Http.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -20,6 +25,42 @@ public sealed class ApiSmokeTests : IAsyncLifetime
         Environment.SetEnvironmentVariable("MCPANEL_CONFIG_DIR", Path.Combine(_root, "config"));
         _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => { builder.UseEnvironment("Testing"); builder.ConfigureLogging(logging => logging.AddProvider(_setupTokens)); });
         return Task.CompletedTask;
+    }
+
+    [Fact]
+    public void Wire_states_and_server_eligibility_match_the_browser_contract()
+    {
+        var options = _factory!.Services.GetRequiredService<IOptions<JsonOptions>>().Value.SerializerOptions;
+        using var cases = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "lifecycle-cases.test.json")));
+        var servers = cases.RootElement.GetProperty("server");
+        Assert.Equal(Enum.GetValues<ServerState>().Length, servers.EnumerateObject().Count());
+        foreach (var state in Enum.GetValues<ServerState>())
+        {
+            var wireName = JsonSerializer.SerializeToElement(state, options).GetString()!;
+            var phase = servers.GetProperty(wireName).GetString();
+            Assert.Equal(phase == "online", ServerLifecycle.IsStable(state, processRunning: true));
+            Assert.Equal(phase == "offline", ServerLifecycle.IsStable(state, processRunning: false));
+        }
+        var jobs = cases.RootElement.GetProperty("job");
+        Assert.Equal(Enum.GetValues<JobState>().Length, jobs.EnumerateObject().Count());
+        foreach (var state in Enum.GetValues<JobState>())
+        {
+            var wireName = JsonSerializer.SerializeToElement(state, options).GetString()!;
+            Assert.Equal(jobs.GetProperty(wireName).GetString() != "active", JobLifecycle.IsTerminal(state));
+        }
+    }
+
+    [Theory]
+    [InlineData("/api/v1/auth/setup")]
+    [InlineData("/api/v1/auth/login")]
+    public async Task Public_auth_writes_require_the_antiforgery_header(string path)
+    {
+        using var client = _factory!.CreateClient();
+        await AntiforgeryAsync(client); // Client has the antiforgery cookie only.
+        using var response = await client.PostAsJsonAsync(path, new { });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("ANTIFORGERY_FAILED", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
     }
 
     [Fact]
@@ -61,6 +102,12 @@ public sealed class ApiSmokeTests : IAsyncLifetime
         { Content = JsonContent.Create(new { token = _setupTokens.Latest, username = "admin", password = "a-long-test-password" }) };
         setup.Headers.Add("X-XSRF-TOKEN", csrf);
         Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(setup)).StatusCode);
+        using var upload = new MultipartFormDataContent();
+        upload.Add(new StringContent("fixture"), "file", "fixture.txt");
+        using var rejectedUpload = await client.PostAsync($"/api/v1/servers/{Guid.NewGuid()}/files/upload", upload);
+        Assert.Equal(HttpStatusCode.BadRequest, rejectedUpload.StatusCode);
+        Assert.Equal("ANTIFORGERY_FAILED", (await rejectedUpload.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+
         var authenticatedAntiforgery = await client.GetFromJsonAsync<JsonElement>("/api/v1/auth/antiforgery");
         csrf = authenticatedAntiforgery.GetProperty("token").GetString()!;
         using var invalidCreate = new HttpRequestMessage(HttpMethod.Post, "/api/v1/servers") { Content = JsonContent.Create(new { eulaAccepted = true }) };

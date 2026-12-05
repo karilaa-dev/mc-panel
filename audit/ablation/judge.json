@@ -1,0 +1,56 @@
+[
+  {
+    "id": "0882bc2560",
+    "readability": 1,
+    "independence": 0,
+    "reason": "Named theories and explicit rows show when a backup survives reconciliation. Two tests compute expected states through Mapped, a five-arm runtime-state switch."
+  },
+  {
+    "id": "1bd558426a",
+    "readability": 1,
+    "independence": 0,
+    "reason": "Separate tests give literal outcomes for crashes, starts, and stops. The cross-mode test reconstructs the preservation predicate to decide whether the two results must agree."
+  },
+  {
+    "id": "3bbd1cf1fd",
+    "readability": 1,
+    "independence": 1,
+    "reason": "Named case tables distinguish preserved operations from runtime transitions. The ordinary cases enumerate observed and expected pairs, and clearing recovery directly changes the expected result from Error to Running."
+  },
+  {
+    "id": "6d95947f72",
+    "readability": 1,
+    "independence": 0,
+    "reason": "Separate startup tests show the expected states for stale backups and updates. The regular-reconciliation sweep uses a nested conditional to compute whether the expected result is the recorded operation, Running, or Stopped."
+  },
+  {
+    "id": "6edbffbfaf",
+    "readability": 1,
+    "independence": 1,
+    "reason": "The repeated-observation test explicitly expects BackingUp through running and stopped observations, then Crashed after a crash. The theory data also supplies concrete transition outcomes."
+  },
+  {
+    "id": "8ad262b74e",
+    "readability": 1,
+    "independence": 1,
+    "reason": "Startup rows place the stale operation, runtime observation, and expected state together. The assertions compare Observe directly with those values, including Stopped for an interrupted update."
+  },
+  {
+    "id": "ec1cf3a9b3",
+    "readability": 1,
+    "independence": 1,
+    "reason": "Transition rows specify a concrete expected state and check it in both modes. The recovery sweep expects Error for every input, so its loops generate scenarios without computing the decision."
+  },
+  {
+    "id": "f147426ff3",
+    "readability": 1,
+    "independence": 1,
+    "reason": "The crash test explicitly expects Crashed in both modes. OrdinaryObservations enumerates five fixed observation/result pairs and reuses them across recorded states."
+  },
+  {
+    "id": "f6ff04b929",
+    "readability": 1,
+    "independence": 0,
+    "reason": "Named tests clearly identify the outcomes for running, stopped, and crashed processes during an operation. The all-combinations test rebuilds the preservation predicate and uses it to choose the stored state or a mapped result."
+  }
+]

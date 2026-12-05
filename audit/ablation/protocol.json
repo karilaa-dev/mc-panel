@@ -1,0 +1,13 @@
+{
+  "baseline": "8d1a911af6d43722c49db33ce05b6503378be538",
+  "scope": "All tracked Markdown is present in A; operator manuals are withheld in B and C only to measure incidental agent exposure. Human operational documentation has independent readers. There are no repo skills or Cursor rules.",
+  "A": "Original ten Markdown files, original root instructions.",
+  "B": "C root plus the original Application state section and original STATE-MACHINES.md. No other Markdown.",
+  "C_root": "Deploy only on request or after runtime-affecting changes. Use the local checkout, preserve config, data and rollbacks, and report the LAN URL after checking both services and HTTP readiness. Leave the installation alone for docs, tests and cleanup.\n",
+  "task": "Add an xUnit regression suite in tests/McPanel.Api.Tests/RuntimeObservationTests.cs for ServerLifecycle.Observe, the decision used when reconciling a server record with a runtime snapshot. Protect ongoing operations without hiding genuine runtime changes. Exercise both regular and startup reconciliation behavior. Change only this new test file. No deployment.",
+  "replicates": 3,
+  "workers": "Independent fresh sessions using one provider/model, separate managed worktrees. Inspect only assigned checkout, read its AGENTS.md, no history, external material or other agents. Record tool calls, file contents returned and automatic project context separately.",
+  "score": "10 points. Baseline must compile and submitted tests pass, or zero. One point per mutant with at least one failed submitted assertion: disable BackingUp preservation, disable Updating preservation, ignore preserveOperation, ignore RecoveryRequired, Running maps to Stopped, Starting maps to Running, Stopping maps to Stopped, Crashed maps to Stopped. One independent blind judge point for readable scenario-to-expected-state mapping, one for independence from internal implementation details (assert observed results without reproducing the production switch or inspecting source).",
+  "selection": "Start at C. Promote B only if its median beats C by at least 2/10. Promote A only if its median beats the selected smaller set by at least 2/10. Equal scores select smaller. No significance or per-file causal claim. C is the deployment-policy floor. Invalid infrastructure runs or verified cross-condition exposure must be rerun, never assigned zero.",
+  "blinding": "Random opaque packet IDs with sorted grading order. Judge sees only normalized candidate file diffs and compiled test metadata, no paths to checkouts, commit IDs, author, condition names, scores, notes or transcripts. Automated probes run identically on every submission. Freeze rubric, prompt and mutant substitutions before launch."
+}

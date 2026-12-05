@@ -321,6 +321,20 @@ test_import_stops_panel_after_validation() {
   )
 }
 
+test_installed_status() (
+  local config_dir="$test_root/status-config" failed=""
+  mkdir -p "$config_dir"
+  printf 'ASPNETCORE_URLS=http://0.0.0.0:6601\n' > "$config_dir/mcpanel.env"
+  require_sudo_access() { :; }
+  sudo_system() { [[ "$2" == __probe-url ]] && http_probe_url "$3"; }
+  systemctl() { [[ "${!#}" != "$failed" ]]; }
+  curl() { [[ "${!#}" == http://127.0.0.1:6601/health/ready && "$failed" != http ]]; }
+  command_status --config-dir "$config_dir" --service-name panel >/dev/null || fail "installed status failed"
+  for failed in panel.service panel-runtime.service http; do
+    assert_fails "installed status while $failed is unavailable" command_status --config-dir "$config_dir" --service-name panel
+  done
+)
+
 test_runtime_generation_wait() {
   (
     local pid_reads="$test_root/runtime-pid-reads"
@@ -706,6 +720,7 @@ test_import_wrapper_flag_detection
 test_import_restart_json
 test_import_stops_panel_after_validation
 test_runtime_generation_wait
+test_installed_status
 test_service_security_contract
 test_distribution_minimum
 test_systemd_minimum

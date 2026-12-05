@@ -155,15 +155,13 @@ The default installation paths are:
 | --- | --- |
 | `/usr/local/bin/mcpanel` | Global system-management command |
 | `/opt/mcpanel` | Application files |
-| `/etc/mcpanel` | Root-owned, generally readable service configuration (no secrets) |
+| `/etc/mcpanel` | Root-owned service configuration |
 | `/var/lib/mcpanel` | Databases, server instances, logs, and backups |
 
 See [deploy/README.md](deploy/README.md) for Java discovery, service commands,
 updates, backups, and recovery.
 
 ## Local development
-
-The [state machine inventory](STATE-MACHINES.md) maps server, job, recovery and browser transitions to their implementations and regression tests.
 
 Start a repo-local instance on port 8080:
 
@@ -178,37 +176,15 @@ The script prints the local-network URL; the application logs a setup token if n
 ./reset-and-start-local.sh
 ```
 
-Run the checks with:
-
-```bash
-npm ci --prefix src/McPanel.Web
-npm run typecheck --prefix src/McPanel.Web
-npm run lint --prefix src/McPanel.Web
-npm test --prefix src/McPanel.Web
-npm run build --prefix src/McPanel.Web
-dotnet test McPanel.slnx --configuration Release
-```
-
-The API notes are in [src/McPanel.Api/CONTRACT.md](src/McPanel.Api/CONTRACT.md).
+The [validation workflow](.github/workflows/build-release.yml) has the commands for running the build, lints and tests locally.
 
 ### Minecraft memory
 
-The Java heap size slider sets both the initial and maximum heap: choosing 4096 MiB launches Java with
-`-Xms4096M -Xmx4096M`. MC Panel does not calculate an additional JVM overhead
-budget, impose a Minecraft process memory cap, throttle memory, or disable swap.
-Native Java memory and filesystem cache can make measured server usage exceed
-the selected heap size. Host memory limits still apply. Existing heap selections
-are preserved; legacy total-memory settings are ignored for Minecraft launches.
-The dashboard and server overview show **Server RAM** in the same way as
-`docker stats` on Linux. MC Panel subtracts inactive file cache from the
-server's cgroup memory usage, falling back to the server process's resident
-memory when cgroup accounting is unavailable. Java servers show usage alone.
-Gate proxies also show their configured process memory limit.
-
-If you update while a server or proxy is running, the existing runtime keeps
-reporting RAM with its previous calculation, including inactive file cache on
-cgroup hosts. The runtime restarts automatically once all servers and proxies
-are stopped. The new RAM calculation takes effect after that restart.
+The RAM slider sets the initial and maximum Java heap. For example, 4096 MiB
+sets `-Xms4096M -Xmx4096M`. Native allocations and filesystem cache can
+raise total memory use above this value. **Server RAM** excludes inactive
+file cache when cgroup accounting is available. Gate also displays its process limit.
+After an update the metric changes when the runtime restarts, once all workloads stop.
 
 Updating from the previous memory policy requires stopping running workloads
 first. The updater checks for `minecraft-heap-only` runtime support before

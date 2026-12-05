@@ -1,0 +1,10 @@
+{
+  "protocol.json": {
+    "sha256": "0f744a0b35e2e4938117a27dc5ec597c92e4a1876c8a633a29b473350807b724",
+    "git_blob": "af2ed5d8713b768b6a5bc921cb75c74f64299000"
+  },
+  "mutants.json": {
+    "sha256": "2345d5b99ed7f5019b23d03c3c9735895f3a1045bdceed18882270ab1aece504",
+    "git_blob": "cec9cdc6e1da24c7f79ce07643c9a8845071987f"
+  }
+}

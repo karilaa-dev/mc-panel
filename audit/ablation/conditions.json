@@ -1,0 +1,36 @@
+{
+  "A": {
+    "commit": "b958dbc0c75a3d0fce23f28e725fce555583a6a9",
+    "non_text_tree_sha256": "aec7c8f19333405aaf5713a29a97bae5f89bdf9b17a8230e838e9c32e6cd821f",
+    "markdown_bytes": {
+      "AGENTS.md": 1783,
+      "PRODUCTION-READINESS.md": 6795,
+      "README.md": 9007,
+      "SECURITY.md": 2279,
+      "STATE-MACHINES.md": 27707,
+      "deploy/GATE.md": 5358,
+      "deploy/PRODUCTION.md": 11551,
+      "deploy/README.md": 9480,
+      "deploy/VELOCITY.md": 9632,
+      "src/McPanel.Api/CONTRACT.md": 14790
+    },
+    "tree": "44f182d8819324fd3d12134adb8b1e00b0abfc30"
+  },
+  "B": {
+    "commit": "db9bad4bf14edda077217f4cd2de73a375b3b088",
+    "non_text_tree_sha256": "aec7c8f19333405aaf5713a29a97bae5f89bdf9b17a8230e838e9c32e6cd821f",
+    "markdown_bytes": {
+      "AGENTS.md": 534,
+      "STATE-MACHINES.md": 27707
+    },
+    "tree": "cbed33fb9d121d88f8e1f59341c088df331118d5"
+  },
+  "C": {
+    "commit": "2a32c7fded8a505055d8d3211c5e097420f5b7d9",
+    "non_text_tree_sha256": "aec7c8f19333405aaf5713a29a97bae5f89bdf9b17a8230e838e9c32e6cd821f",
+    "markdown_bytes": {
+      "AGENTS.md": 250
+    },
+    "tree": "3e78840ee40f737fcb22a3b41ee15fa9a7bf0c6c"
+  }
+}
