@@ -1,0 +1,21 @@
+{
+  "server": {
+    "Installing": "transition",
+    "Stopped": "offline",
+    "Starting": "transition",
+    "Running": "online",
+    "Stopping": "transition",
+    "BackingUp": "transition",
+    "Updating": "transition",
+    "Crashed": "offline",
+    "Error": "error"
+  },
+  "job": {
+    "Queued": "active",
+    "Running": "active",
+    "Completed": "succeeded",
+    "Failed": "unsuccessful",
+    "Interrupted": "unsuccessful",
+    "Canceled": "unsuccessful"
+  }
+}

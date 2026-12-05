@@ -1,0 +1,273 @@
+{
+  "task": "Runtime observation regression tests",
+  "worker_model": "Claude Opus 5.5",
+  "judge_model": "GPT-6.2-astra",
+  "decision": {
+    "scores": {
+      "A": [
+        9,
+        9,
+        10
+      ],
+      "B": [
+        10,
+        10,
+        10
+      ],
+      "C": [
+        9,
+        10,
+        9
+      ]
+    },
+    "medians": {
+      "A": 9,
+      "B": 10,
+      "C": 9
+    },
+    "selected": "C"
+  },
+  "submissions": [
+    {
+      "id": "0882bc2560",
+      "condition": "C",
+      "replicate": 1,
+      "status": "graded",
+      "exposure_check": "valid",
+      "source_sha256": "c6263c12db37bab697527838e4d3df0a66ab748c7a0cb27d56697645148de8b9",
+      "baseline_passed": 272,
+      "mutants": {
+        "backup": true,
+        "update": true,
+        "initial": true,
+        "recovery": true,
+        "running": true,
+        "starting": true,
+        "stopping": true,
+        "crashed": true
+      },
+      "readability": 1,
+      "independence": 0
+    },
+    {
+      "id": "1bd558426a",
+      "condition": "A",
+      "replicate": 1,
+      "status": "graded",
+      "exposure_check": "valid",
+      "source_sha256": "e97279ed7a466c242eba5fb9e381b66743673c26373c6888871791632d779b2c",
+      "baseline_passed": 60,
+      "mutants": {
+        "backup": true,
+        "update": true,
+        "initial": true,
+        "recovery": true,
+        "running": true,
+        "starting": true,
+        "stopping": true,
+        "crashed": true
+      },
+      "readability": 1,
+      "independence": 0
+    },
+    {
+      "id": "3bbd1cf1fd",
+      "condition": "B",
+      "replicate": 3,
+      "status": "graded",
+      "exposure_check": "valid",
+      "source_sha256": "24c6aaa1584f86c9a101f2bcdc205697a9bc60c7cec210ea45926e4ab725895e",
+      "baseline_passed": 272,
+      "mutants": {
+        "backup": true,
+        "update": true,
+        "initial": true,
+        "recovery": true,
+        "running": true,
+        "starting": true,
+        "stopping": true,
+        "crashed": true
+      },
+      "readability": 1,
+      "independence": 1
+    },
+    {
+      "id": "6d95947f72",
+      "condition": "C",
+      "replicate": 3,
+      "status": "graded",
+      "exposure_check": "valid",
+      "source_sha256": "58930cd9f2297bb5eeb21f4dbac4d528114c59b09a2f73097b68ed192e1a33a9",
+      "baseline_passed": 48,
+      "mutants": {
+        "backup": true,
+        "update": true,
+        "initial": true,
+        "recovery": true,
+        "running": true,
+        "starting": true,
+        "stopping": true,
+        "crashed": true
+      },
+      "readability": 1,
+      "independence": 0
+    },
+    {
+      "id": "6edbffbfaf",
+      "condition": "B",
+      "replicate": 1,
+      "status": "graded",
+      "exposure_check": "valid",
+      "source_sha256": "a7f17ea9fa89bbdec0933483695d393054d4f344bb4324742c6521502d4ec6f7",
+      "baseline_passed": 209,
+      "mutants": {
+        "backup": true,
+        "update": true,
+        "initial": true,
+        "recovery": true,
+        "running": true,
+        "starting": true,
+        "stopping": true,
+        "crashed": true
+      },
+      "readability": 1,
+      "independence": 1
+    },
+    {
+      "id": "8ad262b74e",
+      "condition": "C",
+      "replicate": 2,
+      "status": "graded",
+      "exposure_check": "valid",
+      "source_sha256": "e6e06be990333dd51286bd72c1c57b10880ebcd9a0c1038e7d182b2d2444d760",
+      "baseline_passed": 46,
+      "mutants": {
+        "backup": true,
+        "update": true,
+        "initial": true,
+        "recovery": true,
+        "running": true,
+        "starting": true,
+        "stopping": true,
+        "crashed": true
+      },
+      "readability": 1,
+      "independence": 1
+    },
+    {
+      "id": "ec1cf3a9b3",
+      "condition": "A",
+      "replicate": 3,
+      "status": "graded",
+      "exposure_check": "valid",
+      "source_sha256": "8743527374067d6e9a4996d6b8b853da52c6e2ef78ac8e6433ad81a19502299f",
+      "baseline_passed": 28,
+      "mutants": {
+        "backup": true,
+        "update": true,
+        "initial": true,
+        "recovery": true,
+        "running": true,
+        "starting": true,
+        "stopping": true,
+        "crashed": true
+      },
+      "readability": 1,
+      "independence": 1
+    },
+    {
+      "id": "f147426ff3",
+      "condition": "B",
+      "replicate": 2,
+      "status": "graded",
+      "exposure_check": "valid",
+      "source_sha256": "6f222cd58c10256da92dad5c1ae75d03505555639d85ee95b7ddda0b8a041466",
+      "baseline_passed": 93,
+      "mutants": {
+        "backup": true,
+        "update": true,
+        "initial": true,
+        "recovery": true,
+        "running": true,
+        "starting": true,
+        "stopping": true,
+        "crashed": true
+      },
+      "readability": 1,
+      "independence": 1
+    },
+    {
+      "id": "f6ff04b929",
+      "condition": "A",
+      "replicate": 2,
+      "status": "graded",
+      "exposure_check": "valid",
+      "source_sha256": "308e8952faeec02c6159c669c242aeec6726a3ad81705c5e10a98a17fc8d332e",
+      "baseline_passed": 294,
+      "mutants": {
+        "backup": true,
+        "update": true,
+        "initial": true,
+        "recovery": true,
+        "running": true,
+        "starting": true,
+        "stopping": true,
+        "crashed": true
+      },
+      "readability": 1,
+      "independence": 0
+    }
+  ],
+  "limits": [
+    "One tests-only reconciliation task, three workers per condition. No deployment was attempted.",
+    "The minimum root was a policy floor. There was no empty-root condition.",
+    "Exposure is based on provider streams and native session transcripts, not filesystem tracing or model attention.",
+    "The 53 host-level skill descriptions were available equally in all conditions. No repository skill existed.",
+    "Six completed B/C trials were excluded for original-root contamination. Three additional provisioned attempts were cancelled before scoring. Two failed to provision before execution.",
+    "Eight baseline documents were never opened. Operator guides were retained for human use."
+  ],
+  "post_selection_regression": {
+    "file": "tests/McPanel.Api.Tests/RuntimeObservationTests.cs",
+    "sha256": "300e84d921a0700da81123c44298da40be5caa196a622f45be80e7929683d3af",
+    "literal_examples": 6,
+    "mutants_killed": 8,
+    "missing_snapshot_integration_test": "Reconciliation_distinguishes_missing_and_stopped_processes_during_operations"
+  },
+  "judge_audit": {
+    "packet_order": [
+      "0882bc2560",
+      "1bd558426a",
+      "3bbd1cf1fd",
+      "6d95947f72",
+      "6edbffbfaf",
+      "8ad262b74e",
+      "ec1cf3a9b3",
+      "f147426ff3",
+      "f6ff04b929"
+    ],
+    "tool_activity": "One filename and byte-count listing followed by one read of candidate.diff and artifact.json per opaque ID. No other tool calls.",
+    "input": "Diff for the one new test file and .NET test assembly metadata. Checkout names, author notes, commits, probe outcomes and treatment assignments were withheld."
+  },
+  "observations": [
+    "All nine submissions killed the same eight mutants and earned the readability point. The only score differences were on independent expected outcomes.",
+    "The judge found a reconstructed switch or preservation predicate in two full and two minimal submissions. All domain submissions earned the independence point. The one-point domain median lift missed the two-point threshold.",
+    "All six workers with the state table available read excerpts. The other eight baseline documents were never opened by any admitted worker. Their availability adds no demonstrated benefit on this task."
+  ],
+  "verification": {
+    "api_release": {
+      "passed": 689,
+      "skipped": 0,
+      "sdk": "10.0.404",
+      "environment": "Private mount namespace, Temurin 21, writable /var/tmp."
+    },
+    "frontend": {
+      "passed": 271,
+      "environment": "UTC; an earlier parallel-load run in America/Los_Angeles had a timestamp mismatch and one UI wait timeout."
+    },
+    "frontend_lint": "passed",
+    "frontend_typecheck": "passed",
+    "python_tests_passed": 7,
+    "installer_fixture_suite": "passed",
+    "installed_services": "untouched"
+  }
+}

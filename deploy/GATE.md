@@ -72,24 +72,6 @@ Detected problems block startup and changes to a running Gate. Failed live
 checks retain the existing Gate configuration. Existing backend network backups
 from earlier panel versions are preserved; restore any values manually as needed.
 
-## Earlier verification on 2026-09-05
-
-These checks predate removal of automatic backend preparation.
-
-- All 349 API and 141 frontend tests passed, with type checking, lint, and the
-  installed production build.
-- A real Gate 0.73.0 process with Via and managed Bedrock failed startup under the
-  previous 256 MiB limit. The same configuration started under 1536 MiB.
-- A real Classic connection reproduced the online-backend rejection. After
-  preparation, isolated Classic and Lite proxies both delivered the Minecraft
-  26.2 world-join packet. The test proxies used offline authentication to avoid
-  requiring a player account; the installed Classic proxy retained online mode.
-- The installed Lite preparation path restored backend authentication and
-  forwarded its encryption challenge. The installation was returned to Classic.
-- Evidence is retained in `/var/tmp/mcpanel-gate-login-xvh4bkpb`,
-  `/var/tmp/mcpanel-gate-login-2r5lwm02`, and the `mcpanel-gate-classic-world-probe`
-  systemd journal. Suite logs use `/var/tmp/mcpanel-gate-full-{api,web}.log`.
-
 Upstream references: [Gate Lite](https://gate.minekube.com/guide/lite) and
 [Gate configuration](https://gate.minekube.com/guide/config/). Paper forwarding
 settings follow [PaperMC's forwarding guide](https://docs.papermc.io/velocity/player-information-forwarding/).

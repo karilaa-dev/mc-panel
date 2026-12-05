@@ -42,6 +42,9 @@ jobs:
       - name: Audit frontend dependencies
         run: npm audit --audit-level=high --prefix src/McPanel.Web
 
+      - name: Test deployment and release checks
+        run: python3 -B -m unittest discover -s tests
+
       - name: Check shell scripts
         run: |
           bash -n install mcpanel.sh start-local.sh reset-and-start-local.sh tests/mcpanel-installer-tests.sh tests/mcpanel-bootstrap-tests.sh tests/mcpanel-root-tests.sh
@@ -310,6 +313,7 @@ jobs:
           notes="releases/$GITHUB_REF_NAME.md"
           test -s "$notes"
           test -s "releases/$GITHUB_REF_NAME-acceptance.md"
+          python3 tests/verify_soak.py "releases/$GITHUB_REF_NAME-soak.json"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             printf 'Refusing to replace an existing stable release.\n' >&2
             exit 1

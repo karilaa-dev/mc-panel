@@ -1,0 +1,10 @@
+{
+  "backup": ["server.State is ServerState.BackingUp or ServerState.Updating", "server.State is ServerState.Updating"],
+  "update": ["server.State is ServerState.BackingUp or ServerState.Updating", "server.State is ServerState.BackingUp"],
+  "initial": ["when preserveOperation && server.State", "when server.State"],
+  "recovery": ["server.RecoveryRequired ? ServerState.Error", "false ? ServerState.Error"],
+  "running": ["RuntimeProcessState.Running => ServerState.Running", "RuntimeProcessState.Running => ServerState.Stopped"],
+  "starting": ["RuntimeProcessState.Starting => ServerState.Starting", "RuntimeProcessState.Starting => ServerState.Running"],
+  "stopping": ["RuntimeProcessState.Stopping => ServerState.Stopping", "RuntimeProcessState.Stopping => ServerState.Stopped"],
+  "crashed": ["RuntimeProcessState.Crashed => ServerState.Crashed", "RuntimeProcessState.Crashed => ServerState.Stopped"]
+}

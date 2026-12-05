@@ -32,9 +32,7 @@ looks in these locations:
 The systemd unit hides `/home`, so it cannot use Java installed inside a user
 home directory. Put extra runtimes under `/usr/lib/jvm` or `/opt`.
 
-MC Panel assigns the selected memory value to both Xms and Xmx. It also creates
-a larger cgroup limit for JVM native memory and charged file cache. Production
-startup fails if the host cannot enforce that limit.
+Set the Java heap in the panel and allow room for native memory when sizing the host. See [Minecraft memory](../README.md#minecraft-memory).
 
 ## Install and build
 
@@ -75,11 +73,27 @@ To build a self-contained directory without installing it:
 The output directory must not already exist. Run `./mcpanel.sh help` in the
 checkout for build options. Run `mcpanel help` for system-management options.
 
-To build the current checkout and apply it to the system installation, bypass
-GitHub explicitly:
+For the default system installation, print the local-source install or update
+command from your checkout. Run the printed command when ready. A fresh install
+uses an available port; another process can claim it before installation.
 
 ```bash
-./mcpanel.sh update --source local
+python3 tests/check_local_deployment.py plan
+```
+
+An update keeps a previously stopped panel stopped. For a local deployment,
+start the installed units with `sudo systemctl start mcpanel-runtime mcpanel`
+after a successful update if needed.
+
+After deployment, supply this host's IPv4 address on the administrator's LAN.
+Run with socket-owner visibility. The probe checks both services and prints
+the access URL after checking readiness and the authentication endpoint.
+For this host’s private HTTPS proxy, add `--https-origin https://mcpanel.home.arpa`
+and trust its CA on the host. The probe checks that name on the selected interface;
+administrator devices also need private DNS and CA trust.
+
+```bash
+sudo python3 -B tests/check_local_deployment.py verify 192.168.1.20
 ```
 
 ## Services and files
@@ -109,24 +123,11 @@ The default paths are:
 | `/etc/mcpanel` | root | Readable, non-secret environment configuration |
 | `/var/lib/mcpanel` | `mcpanel` | Private panel state and managed servers |
 
-Before administrator setup, the panel generates a new token in memory on every
-startup and logs `First-run setup token: ...`. The installer displays the token
-from the running service's journal invocation. A restart invalidates the previous
-token. Once an administrator exists, no token is generated or logged.
+For first-run administrator setup or a new token after a restart, follow the [installation instructions](../README.md#install).
 
-Setup does not depend on token files or `LoadCredential`, including on LXC hosts
-whose global service overrides disable systemd credentials. Old setup-token files
-and environment overrides are ignored; updates leave them in place for rollback.
-To retrieve the newest token before setup, run:
-
-```bash
-sudo journalctl -u mcpanel -b --no-pager --grep='First-run setup token:' -n 1
-```
-
-Edit `/etc/mcpanel/mcpanel.env` with `sudoedit`, then restart the panel. Keep
-the file owned by root with mode `0644`. Its installed values set the HTTP URL,
-data directory, configuration directory, and environment; it contains no
-secrets. `/etc/mcpanel` is root-owned mode `0755`.
+Edit `/etc/mcpanel/mcpanel.env` with `sudoedit`, preserve its installed
+permissions, then restart the panel. This file sets the HTTP URL, data
+directory, configuration directory and environment.
 
 Install and update add a regular invoking account to the `mcpanel` group.
 Root needs no group change. For regular users, sign out
@@ -145,34 +146,9 @@ untrusted owners on one installation.
 
 ## Import an existing Minecraft server
 
-Run imports as root or as a regular user with sudo access. The wrapper obtains
-root access before it copies the source into protected staging and pauses the
-web service during the final commit.
-
-```bash
-mcpanel import-server /srv/minecraft/old-server
-mcpanel import-server /srv/minecraft/old-server.zip --dry-run
-```
-
-The source may be an unpacked directory, `.zip`, `.tar`, `.tar.gz`, or `.tgz`.
-It must be the exact server root and contain `server.properties`. Archives with
-a containing directory are rejected. The importer also rejects links, special
-files, duplicate archive paths, absolute paths, and parent-directory paths.
-
-The wizard asks for the server kind, version, launch target, Java runtime,
-heap size, port, optional JVM arguments, and EULA acceptance. It does not read
-or execute old start scripts. For scripts and configuration management, pass
-the matching flags with `--non-interactive`; add `--json` for a single JSON
-result. Run `mcpanel help` for the complete option list.
-
-The source remains unchanged. MC Panel writes the selected port and EULA only
-to the managed copy, then registers it as stopped with start-on-boot disabled.
-It does not import an old panel database, schedules, backup records, console
-history, or Gate configuration.
-The wrapper stops and restarts `mcpanel.service` only if it was active. It
-never stops `mcpanel-runtime.service`, so existing managed servers remain
-online. Repeat custom installation path and service-name options on the import
-command.
+The [import walkthrough](../README.md#import-an-existing-server) covers interactive
+and unattended imports. Use `--dry-run` to check the source before the panel
+pauses for registration. Repeat any custom installation paths and service names.
 
 ## Backups and recovery
 

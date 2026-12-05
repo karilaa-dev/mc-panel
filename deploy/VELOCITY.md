@@ -74,67 +74,26 @@ arguments or startup options. Back up each backend server separately.
 - `player-info-forwarding-mode`, `online-mode` and the listener port.
 
 Edit the remaining settings, such as `motd` or `[advanced]`, from **Files**.
-Lines outside the managed parts are kept byte for byte, including their
-comments. Inside the managed parts, comments are kept only in these places:
-
-- the comment block directly under the `[servers]` and `[forced-hosts]`
-  headers, and a comment block directly above the next table header;
-- nowhere else in `[servers]` or `[forced-hosts]`: their entries are
-  regenerated, so comments between or after entries are dropped;
-- a changed root key line (`bind`, `online-mode`,
-  `player-info-forwarding-mode`) is replaced whole, which drops a comment at
-  the end of that line.
+The editor preserves unmanaged settings. Saving rewrites the managed entries,
+so keep any comments you need outside those entries.
 
 The editor keeps your draft if a refresh fails. If another operator saves
 changes, your draft stays visible and saving is disabled. **Reload saved
 configuration** discards the draft and opens the latest routes. Each save
-also checks the file revision to catch edits made between refreshes. Before anything is
-written, the panel parses the original and the edited file with a full TOML
-parser. The managed values must read back as requested, and every other
-value, including `[[array-of-tables]]` entries and multi-line strings that
-contain text like `[servers]`, must be identical. A layout it cannot edit
-safely, such as an inline `servers = { … }` table or a managed root key whose
-value spans lines, is rejected without changes. While the proxy runs, a save
-sets **Restart required**.
+also checks the file revision. For an unsupported TOML layout, edit the file
+directly. Restart a running proxy to apply the saved routes.
 
 `forwarding.secret`, and the file named by `forwarding-secret-file`, are hidden
 from **Files**. They cannot be read, replaced, or moved or deleted together with
 their directory there. Reveal, copy or regenerate the secret on **Backends**.
 Choosing Modern or BungeeGuard forwarding creates a secret if one is missing.
-Secret files stay mode 0600 after file edits, backup restores and panel
-updates; the installer never changes permissions inside instance directories.
+Only the service account can read the secret file.
 
-`forwarding-secret-file` must name a file inside the proxy directory. An
-absolute path, a path outside the directory, a path through a symbolic link,
-a directory, or `velocity.toml` itself makes **Backends** refuse to reveal or
-write the secret. Use a relative path from the proxy directory to manage it on
-**Backends**. An absolute path directly inside the instance still hides the
-secret from **Files** and plugin installers and keeps its permissions at 0600.
-If a configured path leads outside the instance, passes through a symbolic link
-or contains a parent traversal, **Files** limits access to `velocity.toml`
-and plugin installs wait until you correct the path.
-
-If `velocity.toml` is missing, larger than 1 MiB, a symbolic link, unreadable,
-not UTF-8 or not valid TOML, the panel cannot tell which file holds the
-secret. **Backends** shows an error, and **Files** shows only `velocity.toml`:
-you can open, save, upload or delete it to repair it (a linked `velocity.toml`
-must be replaced outside the panel), and every other path
-returns `VELOCITY_CONFIG_REPAIR_REQUIRED`. Until then, permission
-normalization after file edits, backup restores and panel updates removes
-group access from every file in the proxy directory. Once `velocity.toml`
-parses again, saving it re-applies normal permissions across the directory,
-and the secret files stay 0600. If you rename `forwarding-secret-file`, the
-previous secret file is no longer hidden; delete it from **Files** when it is
-no longer used. Player limits shown in the panel fall back to 500 while the
-file is invalid.
-
-A **Backends** save writes `velocity.toml`, any new secret and the panel's
-port and **Restart required** state together. If the permission update or the
-database commit fails, the previous `velocity.toml`, with its contents and
-mode, is restored and a newly created secret is removed. Once the new file is
-in place, a cancelled request still finishes the save. **Regenerate secret**
-also commits the replacement and restart warning together. A failed rotation
-restores the previous secret, and **Reveal** waits for an in-progress rotation.
+Use a relative `forwarding-secret-file` inside the proxy directory. If
+**Backends** reports a configuration error or **Files** shows only
+`velocity.toml`, repair the UTF-8 TOML and secret path before installing
+plugins. Replace a linked `velocity.toml` outside the panel. When you rename
+the secret file, remove the previous file after the backends use its replacement.
 
 MC Panel does not change backend servers. For Modern forwarding, configure
 each Paper backend by hand:
