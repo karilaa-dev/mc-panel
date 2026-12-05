@@ -148,12 +148,18 @@ retain the pre-migration snapshots for manual repair.
 
 ## Operational acceptance run
 
-Run `sudo python3 tests/production-soak.py --hours 24 --evidence /var/tmp/mcpanel-soak-UNIQUE`
-from a checkout matching the installed release. The harness requires an existing,
-stopped, EULA-accepted Vanilla server as a source. Include the resulting
-`result.json` as `releases/<tag>-soak.json` with the release notes and
-acceptance record. The protected release reviewer verifies the tested build
-and records a clean-host recovery from an off-host copy no more than an hour
-old, a disk-full drill, and a live-workload upgrade from the intended prior
-release. Keep Java installers and matching release assets with the backups
+Tag the candidate with its release notes and acceptance record. Configure a
+required reviewer on the `production-release` environment. When the tag
+workflow finishes packaging, download its release artifact for the soak host's
+architecture. From the tagged checkout, run
+`sudo python3 tests/production-soak.py --candidate /path/to/mcpanel-COMMIT-RID.tar.gz --hours 24 --evidence /var/tmp/mcpanel-soak-UNIQUE`.
+The host needs a stopped, EULA-accepted Vanilla server as a source.
+
+After the run, set the `production-release` environment variable
+`MCPANEL_STABLE_SOAK_RESULT` to the contents of `result.json` before approving
+publication. The job checks the duration, successful cycles and exact candidate
+archive digest and publishes the report with the release. Tag builds retain
+their candidates for seven days. The protected release reviewer also verifies a
+clean-host recovery from an off-host copy no more than an hour old, a disk-full
+drill, and a live-workload upgrade from the intended prior release. Keep Java installers and matching release assets with the backups
 for offline recovery.

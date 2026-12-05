@@ -6,7 +6,7 @@ README.md	9007	7833	17	6	14	operator guide
 SECURITY.md	2279	2279	2	2	7	operator guide
 STATE-MACHINES.md	27707	0	279	5	2	removed
 deploy/GATE.md	5358	4293	5	4	4	operator guide
-deploy/PRODUCTION.md	11551	9128	8	13	17	operator guide
+deploy/PRODUCTION.md	11551	9576	8	13	17	operator guide
 deploy/README.md	9480	8371	13	9	12	operator guide
 deploy/VELOCITY.md	9632	6912	6	13	6	operator guide
 src/McPanel.Api/CONTRACT.md	14790	0	141	2	2	removed

@@ -224,7 +224,8 @@
     "Exposure is based on provider streams and native session transcripts, not filesystem tracing or model attention.",
     "The 53 host-level skill descriptions were available equally in all conditions. No repository skill existed.",
     "Six completed B/C trials were excluded for original-root contamination. Three additional provisioned attempts were cancelled before scoring. Two failed to provision before execution.",
-    "Eight baseline documents were never opened. Operator guides were retained for human use."
+    "Eight baseline documents were never opened. Operator guides were retained for human use.",
+    "The registration fingerprints verify integrity. The order of registration, worker execution, blind grading and unblinding is attested by the experimenter. The raw private session logs and an independently timestamped pre-run registration are not published."
   ],
   "post_selection_regression": {
     "file": "tests/McPanel.Api.Tests/RuntimeObservationTests.cs",
@@ -266,8 +267,9 @@
     },
     "frontend_lint": "passed",
     "frontend_typecheck": "passed",
-    "python_tests_passed": 7,
+    "python_tests_passed": 8,
     "installer_fixture_suite": "passed",
     "installed_services": "untouched"
-  }
+  },
+  "replay": "Run audit/ablation/replay.sh from a clone to import the three original commits, verify their trees, rerun the archived candidates against the mutants, and recompute the decision with the recorded judge scores."
 }

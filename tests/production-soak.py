@@ -17,9 +17,12 @@ import socket
 import sqlite3
 import struct
 import subprocess
+import tarfile
 import time
 import urllib.request
 import uuid
+
+from verify_soak import sha256_file
 
 
 def run(*args):
@@ -40,11 +43,36 @@ def wait(check, seconds=180):
     raise RuntimeError(f"Timed out: {last}")
 
 
+def stage_candidate(archive, root):
+    captured = root / 'candidate.tar.gz'
+    shutil.copyfile(archive, captured)
+    release = root / 'installation'
+    release.mkdir()
+    with tarfile.open(captured, 'r:gz') as package:
+        for entry in package:
+            name = Path(entry.name)
+            if name.is_absolute() or '..' in name.parts:
+                raise ValueError(f'Invalid archive path: {name}')
+            target = release / name
+            if entry.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif entry.isreg():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with package.extractfile(entry) as source, target.open('xb') as destination:
+                    shutil.copyfileobj(source, destination)
+                target.chmod(0o755 if entry.mode & 0o111 else 0o644)
+            else:
+                raise ValueError(f'Unsupported archive entry: {name}')
+    return sha256_file(captured)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--hours', type=float, default=24)
     parser.add_argument('--interval', type=int, default=300)
-    parser.add_argument('--installation', default='/opt/mcpanel')
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--installation', default='/opt/mcpanel')
+    source.add_argument('--candidate', type=Path, help='Run the release archive downloaded from the tag workflow.')
     parser.add_argument('--source-data', default='/var/lib/mcpanel')
     parser.add_argument('--evidence', required=True)
     args = parser.parse_args()
@@ -57,13 +85,19 @@ def main():
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     account = pwd.getpwnam('mcpanel')
     data, config = root / 'data', root / 'config'
-    for directory in (root, data, config):
+    os.chown(root, 0, account.pw_gid)
+    root.chmod(0o750)
+    for directory in (data, config):
         directory.mkdir(exist_ok=True)
         os.chown(directory, account.pw_uid, account.pw_gid)
     # Panel restarts must keep testing the captured build if the main installation
     # is updated during the run.
     release = root / 'installation'
-    shutil.copytree(Path(args.installation).resolve(), release, symlinks=True)
+    archive_sha256 = None
+    if args.candidate:
+        archive_sha256 = stage_candidate(args.candidate, root)
+    else:
+        shutil.copytree(Path(args.installation).resolve(), release, symlinks=True)
     binary = str(release / 'McPanel.Api')
     prefix = 'mcpanel-soak-' + uuid.uuid4().hex[:10]
     runtime_unit, panel_unit = prefix + '-runtime', prefix + '-panel'
@@ -138,6 +172,8 @@ def main():
 
     result = dict(startedAt=dt.datetime.now(dt.timezone.utc).isoformat(), requestedHours=args.hours,
                   panelPort=panel_port, runtimeUnit=runtime_unit, panelUnit=panel_unit, cycles=0, status='running', binary=binary)
+    if archive_sha256:
+        result['archiveSha256'] = archive_sha256
     (root / 'result.json').write_text(json.dumps(result, indent=2))
     try:
         start_unit(runtime_unit, True)
