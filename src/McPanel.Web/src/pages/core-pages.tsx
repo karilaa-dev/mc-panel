@@ -8,10 +8,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useNavigate, useParams } from "react-router-dom"
 import { z } from "zod"
 import {
-  Badge, Banner, Button, Checkbox, ClipboardText, CommandPalette, Input, InputArea, InputGroup, Label,
+  Badge, Banner, Button, Checkbox, CommandPalette, Input, InputArea, InputGroup, Label,
   LinkButton, Select, Switch, Tabs, cn,
 } from "@cloudflare/kumo"
-import { AlertCircleFilledIcon, AlertTriangleFilledIcon, ArrowRightIcon, CheckIcon, CircleCheckFilledIcon, CpuIcon, CubeIcon, DatabaseIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, HistoryIcon, InfoCircleFilledIcon, MemoryIcon, PlayerPlayIcon, PlayerStopIcon, PlusIcon, RefreshIcon, SearchIcon, Terminal2Icon, ShareIcon, TrashIcon, UsersIcon } from "@/components/icons"
+import { AlertCircleFilledIcon, AlertTriangleFilledIcon, ArrowRightIcon, CheckIcon, CircleCheckFilledIcon, CpuIcon, CubeIcon, DatabaseIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, ChevronRightIcon, ServersIcon, InfoCircleFilledIcon, MemoryIcon, PlayerPlayIcon, PlayerStopIcon, PlusIcon, RefreshIcon, SearchIcon, Terminal2Icon, ShareIcon, TrashIcon } from "@/components/icons"
 import { ApiError, api } from "@/lib/api"
 import { createClientRequestId } from "@/lib/client-request-id"
 import { recommendedJavaMajor } from "@/lib/java-version"
@@ -32,7 +32,8 @@ import { EmptyState, ErrorBanner, QueryFeedback, SectionSkeleton, Skeleton } fro
 import { ImmediateStopButton } from "@/components/immediate-stop-button"
 import { ConfirmDialog } from "@/components/modal"
 import { ModpackPicker } from "@/components/modpack-picker"
-import { Page } from "@/components/page"
+import { ConsolePreview, OnlinePlayers, ServerMetrics, WorldBanner } from "@/components/overview-panels"
+import { contentFrame, Page } from "@/components/page"
 import { PublicHostEditor } from "@/components/public-host-editor"
 import { DetailList, Section, StatTile } from "@/components/section"
 import { ServerAvatar, ServerIconEditor } from "@/components/server-icon"
@@ -613,59 +614,63 @@ export function ServerOverviewPage() {
   const transitional = serverLifecycle[server.state]?.phase === "transition"
   const primaryLabel = pending ? pendingLifecycleLabels[pending] : serverLifecycle[server.state]?.label ?? server.state
 
-  return <Page
-    leading={<ServerAvatar server={server} className="size-10" />}
-    title={server.name}
-    description={<span className="flex flex-wrap items-center gap-x-4 gap-y-1.5"><span>{kindDescription(server)}</span><StatusBadge state={server.state} /></span>}
-    actions={<>
-      <HintButton
-        aria-label={primaryLabel}
-        variant="primary"
-        icon={pending || transitional ? undefined : running ? PlayerStopIcon : lifecycleAction === "start" ? PlayerPlayIcon : undefined}
-        loading={Boolean(pending) || transitional}
-        disabled={lifecycle.busy || !lifecycleAction}
-        hint={lifecycleAction || pending ? undefined : `No lifecycle action is available while the server is ${server.state.toLowerCase()}.`}
-        onClick={() => lifecycleAction && lifecycle.run(lifecycleAction)}
-      >
-        {primaryLabel}
-      </HintButton>
-      {server.kind === "Gate"
-        ? <LinkButton href={`/servers/${server.id}/gate`} variant="ghost">Gate settings</LinkButton>
-        : server.kind === "CustomJar"
-          ? <LinkButton href={`/servers/${server.id}/runtime`} variant="ghost">Change server core</LinkButton>
-          : <HintButton disabled={lifecycle.busy || !stopped} hint={stopped ? undefined : "Updates require a stopped server."} onClick={() => lifecycle.run("update")}>Update</HintButton>}
-      <HintButton icon={RefreshIcon} disabled={lifecycle.busy || !running} hint={running ? undefined : "Restart is available while the server is running."} onClick={() => lifecycle.run("restart")}>Restart</HintButton>
-      <ImmediateStopButton server={server} />
-    </>}
-  >
+  const runtime = <Section title="Runtime details" actions={isProxyKind(server.kind) &&
+    <LinkButton size="sm" variant="ghost" icon={ShareIcon} href={`/servers/${server.id}/${server.kind === "Gate" ? "backends" : "velocity"}`}>Backends</LinkButton>}>
+    <DetailList className="grid-cols-2" items={[
+      { label: isProxyKind(server.kind) ? "Listener port" : "Game port", value: String(server.port) },
+      { label: "Start on boot", value: server.startOnBoot ? "Enabled" : "Disabled" },
+    ]} />
+  </Section>
+
+  return <div className={cn(contentFrame, "@container flex flex-col gap-4 pt-4 pb-8 md:gap-5")}>
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <div className="hidden min-w-0 items-center gap-2.5 text-sm text-kumo-subtle @2xl:flex">
+        <Link to="/" className="flex items-center gap-2 hover:text-kumo-default"><ServersIcon size={18} />Servers</Link>
+        <ChevronRightIcon size={15} />
+        <span className="font-medium text-kumo-default">Overview</span>
+      </div>
+      <div className="flex max-w-full flex-wrap items-center gap-2">
+        <HintButton size="sm" icon={RefreshIcon} disabled={lifecycle.busy || !running} hint={running ? undefined : "Restart is available while the server is running."} onClick={() => lifecycle.run("restart")}>Restart</HintButton>
+        <HintButton
+          aria-label={primaryLabel}
+          size="sm"
+          variant={running ? "secondary-destructive" : "primary"}
+          icon={pending || transitional ? undefined : running ? PlayerStopIcon : lifecycleAction === "start" ? PlayerPlayIcon : undefined}
+          loading={Boolean(pending) || transitional}
+          disabled={lifecycle.busy || !lifecycleAction}
+          hint={lifecycleAction || pending ? undefined : `No lifecycle action is available while the server is ${server.state.toLowerCase()}.`}
+          onClick={() => lifecycleAction && lifecycle.run(lifecycleAction)}
+        >
+          {primaryLabel}
+        </HintButton>
+        {server.kind === "Gate"
+          ? <LinkButton href={`/servers/${server.id}/gate`} variant="ghost">Gate settings</LinkButton>
+          : server.kind === "CustomJar"
+            ? <LinkButton href={`/servers/${server.id}/runtime`} variant="ghost">Change server core</LinkButton>
+            : <HintButton size="sm" disabled={lifecycle.busy || !stopped} hint={stopped ? undefined : "Updates require a stopped server."} onClick={() => lifecycle.run("update")}>Update</HintButton>}
+        <ImmediateStopButton server={server} size="sm" compact />
+      </div>
+    </div>
     <QueryFeedback query={serverQuery} />
     {server.restartRequired && <Banner variant="alert" icon={<AlertTriangleFilledIcon />} title="Restart required" description="Saved settings take effect after the next graceful restart." />}
-    <section aria-label="Server metrics" className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-      <StatTile label="Uptime" value={running ? duration(server.uptimeSeconds) : "—"} icon={HistoryIcon} />
-      <StatTile label={server.kind === "Gate" ? "Connections" : "Players"} value={server.kind === "Gate" ? String(server.playerCount) : `${server.playerCount} / ${server.maxPlayers}`} icon={UsersIcon} />
-      <StatTile label="CPU" value={`${server.cpuPercent.toFixed(0)}%`} icon={CpuIcon} progress={server.cpuPercent} />
-      <StatTile label="Server RAM" value={serverRam(server)} icon={MemoryIcon} progress={server.kind === "Gate" ? server.memoryUsedMb / Math.max(server.memoryMb, 1) * 100 : undefined} />
-    </section>
-    <div className="grid gap-x-4 gap-y-6 lg:grid-cols-2">
+    <WorldBanner server={server} />
+    <ServerMetrics server={server} />
+    <div className="grid gap-4 @3xl:grid-cols-[minmax(0,1.76fr)_minmax(16rem,1fr)] @3xl:gap-5">
+      <ConsolePreview server={server} />
+      {isProxyKind(server.kind) ? runtime : <OnlinePlayers server={server} />}
+    </div>
+    <div id="connection" className={cn("grid scroll-mt-20 gap-5", !isProxyKind(server.kind) && "@3xl:grid-cols-2")}>
       <Section
         title="Connection"
-        description="The address players use to join."
+        description={server.connectionNote || (server.resolvedConnectionAddress ? undefined : "Set a global or custom address for players to join.")}
         actions={<Badge variant="outline">{server.connectionAddressSource ?? "Unavailable"}</Badge>}
       >
-        {server.resolvedConnectionAddress
-          ? <ClipboardText text={server.resolvedConnectionAddress} className="w-full" />
-          : <p className="text-sm text-kumo-subtle">No connection address is available until a global or custom address is set.</p>}
         <details className="min-w-0">
           <summary className="w-fit cursor-pointer rounded-xs text-sm font-medium text-kumo-default hover:underline focus-visible:outline-2 focus-visible:outline-kumo-brand">Edit advertised address</summary>
           <div className="mt-3"><PublicHostEditor serverId={server.id} value={server.advertisedAddressOverride} addressRevision={server.addressRevision ?? ""} inheritedPreview={server.connectionAddressSource === "Global" ? server.resolvedConnectionAddress : undefined} compact /></div>
         </details>
       </Section>
-      <Section title="Runtime details" actions={<LinkButton size="sm" variant="ghost" icon={Terminal2Icon} href={`/servers/${server.id}/console`}>Open console</LinkButton>}>
-        <DetailList className="grid-cols-2" items={[
-          { label: server.kind === "Velocity" ? "Listener port" : "Game port", value: String(server.port) },
-          { label: "Start on boot", value: server.startOnBoot ? "Enabled" : "Disabled" },
-        ]} />
-      </Section>
+      {!isProxyKind(server.kind) && runtime}
     </div>
     {canDelete && <Section title="Danger zone" description="Deletion permanently removes this managed workload, its files, backups, and instance-local secrets.">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -686,7 +691,7 @@ export function ServerOverviewPage() {
         </ConfirmDialog>
       </div>
     </Section>}
-  </Page>
+  </div>
 }
 
 export function ServerIconPage() {

@@ -12,6 +12,8 @@ import { api } from "@/lib/api"
 vi.mock("@/lib/api", () => ({
   api: {
     servers: vi.fn(),
+    players: vi.fn().mockResolvedValue([]),
+    recentConsole: vi.fn().mockResolvedValue([]),
     server: vi.fn(),
     logout: vi.fn(),
     lifecycle: vi.fn(),
@@ -34,6 +36,8 @@ function renderShell(initialEntry = "/", overview = <h1>Server destination</h1>)
               <Route index element={<Page title="Dashboard destination"><p>Dashboard content</p></Page>} />
               <Route path="create" element={<h1>Create destination</h1>} />
               <Route path="servers/:serverId" element={overview} />
+              <Route path="servers/:serverId/players" element={<h1>Player list</h1>} />
+              <Route path="servers/:serverId/backends" element={<h1>Backends</h1>} />
               <Route path="servers/:serverId/console" element={<><h1>Console destination</h1><Link to="/servers/server-2/console">Second console</Link></>} />
             </Route>
           </Routes>
@@ -238,7 +242,7 @@ describe("AppShell", () => {
     await waitFor(() => expect(mockedApi.kill).toHaveBeenCalledWith("server-1"))
   })
 
-  it("orders dashboard, the server roster, the selected server's pages, and system navigation", async () => {
+  it("shows server tabs above the page and groups the current server tools in the sidebar", async () => {
     mockedApi.servers.mockResolvedValue([{
       id: "server-1", name: "Test server", kind: "Paper", version: "1.21.8", state: "Stopped", port: 25565,
       memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0,
@@ -247,17 +251,15 @@ describe("AppShell", () => {
     renderShell("/servers/server-1")
 
     const sidebar = within(screen.getByRole("complementary", { name: "Application sidebar" }))
-    const dashboard = await sidebar.findByRole("link", { name: "Dashboard" })
-    const serverLink = await sidebar.findByRole("link", { name: "Test server" })
-    const create = sidebar.getByRole("link", { name: "Create server" })
-    const overview = sidebar.getByRole("link", { name: "Overview" })
-    const java = sidebar.getByRole("link", { name: "Java" })
-    const follows = (first: Element, second: Element) => Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING)
-    expect(follows(dashboard, serverLink)).toBe(true)
-    expect(follows(serverLink, create)).toBe(true)
-    expect(follows(create, overview)).toBe(true)
-    expect(follows(overview, java)).toBe(true)
-    expect(sidebar.queryByRole("button", { name: "Servers" })).not.toBeInTheDocument()
+    const tabs = within(screen.getByRole("navigation", { name: "Servers" }))
+    const serverLink = await tabs.findByRole("link", { name: "Test server" })
+    expect(serverLink).toHaveAttribute("aria-current", "true")
+    expect(serverLink).toHaveAccessibleDescription("Stopped")
+    expect(screen.getByRole("link", { name: "Create server" })).toHaveAttribute("href", "/create")
+    expect(sidebar.getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/")
+    expect(sidebar.getByRole("button", { name: "Switch server, Test server" })).toBeVisible()
+    expect(sidebar.getByRole("link", { name: "Overview" })).toHaveAttribute("href", "/servers/server-1")
+    expect(sidebar.getByRole("link", { name: "Java" })).toHaveAttribute("href", "/java")
     expect(screen.queryByRole("link", { name: "Gate Proxy" })).not.toBeInTheDocument()
     expect(screen.queryByRole("link", { name: /server links/i })).not.toBeInTheDocument()
     expect(screen.getByRole("link", { name: "Server properties" })).toBeVisible()
@@ -267,6 +269,32 @@ describe("AppShell", () => {
     expect(screen.queryByRole("link", { name: "Software" })).not.toBeInTheDocument()
     expect(screen.queryByRole("link", { name: "Mods" })).not.toBeInTheDocument()
     expect(screen.getByRole("link", { name: "Plugins" })).toHaveAttribute("href", "/servers/server-1/plugins")
+  })
+
+  it("preserves supported sections, maps proxy backends, and falls back to overview for unsupported tools", async () => {
+    const base = {
+      version: "1.21.8", state: "Stopped", port: 25565, memoryMb: 2048, playerCount: 0, maxPlayers: 20,
+      cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0, restartRequired: false, startOnBoot: false,
+    } as const
+    mockedApi.servers.mockResolvedValue([
+      { ...base, id: "one", name: "One", kind: "Paper" },
+      { ...base, id: "two", name: "Two", kind: "Fabric" },
+      { ...base, id: "gate", name: "Gate", kind: "Gate" },
+      { ...base, id: "velocity", name: "Velocity", kind: "Velocity" },
+    ])
+    const user = userEvent.setup()
+    renderShell("/servers/one/players")
+    const tabs = within(screen.getByRole("navigation", { name: "Servers" }))
+    const two = await tabs.findByRole("link", { name: "Two" })
+    expect(two).toHaveAttribute("href", "/servers/two/players")
+    await user.click(two)
+    expect(two).toHaveAttribute("aria-current", "true")
+    const gate = tabs.getByRole("link", { name: "Gate" })
+    expect(gate).toHaveAttribute("href", "/servers/gate")
+    await user.click(gate)
+    await user.click(screen.getByRole("link", { name: "Backends" }))
+    expect(tabs.getByRole("link", { name: "Velocity" })).toHaveAttribute("href", "/servers/velocity/velocity")
+    expect(two).toHaveAttribute("href", "/servers/two")
   })
 
   it("keeps shared server pages in the same rows on every server type", async () => {

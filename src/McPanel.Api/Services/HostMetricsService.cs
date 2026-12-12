@@ -12,6 +12,7 @@ namespace McPanel.Api.Services;
 public sealed class HostMetricsService(PanelPaths paths, IHubContext<PanelHub> hub, SessionAudience audience, IServiceProvider services, ILogger<HostMetricsService> logger) : BackgroundService
 {
     private readonly ConcurrentQueue<HostSampleDto> _samples = new();
+    private readonly Dictionary<Guid, Queue<ServerSampleDto>> _serverSamples = new();
     private readonly object _gate = new();
     private ulong _lastTotal;
     private ulong _lastIdle;
@@ -20,6 +21,27 @@ public sealed class HostMetricsService(PanelPaths paths, IHubContext<PanelHub> h
     public HostStatusDto GetStatus()
     {
         lock (_gate) return _last ?? Sample();
+    }
+
+    public ServerSampleDto[] ServerHistory(Guid id)
+    {
+        lock (_gate) return _serverSamples.TryGetValue(id, out var samples) ? samples.ToArray() : [];
+    }
+
+    // Reuse the five-second host poll. Keep three minutes per active server in memory.
+    private void SampleServers(IReadOnlyList<ServerSummaryDto> servers)
+    {
+        var running = servers.Where(s => s.State == ServerState.Running).ToDictionary(s => s.Id);
+        lock (_gate)
+        {
+            foreach (var id in _serverSamples.Keys.Except(running.Keys).ToArray()) _serverSamples.Remove(id);
+            foreach (var (id, server) in running)
+            {
+                if (!_serverSamples.TryGetValue(id, out var samples)) _serverSamples[id] = samples = new();
+                samples.Enqueue(new(server.CpuPercent, server.MemoryUsedMb, server.PlayerCount));
+                if (samples.Count > 36) samples.Dequeue();
+            }
+        }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -33,6 +55,7 @@ public sealed class HostMetricsService(PanelPaths paths, IHubContext<PanelHub> h
                 using var scope = services.CreateScope();
                 var query = scope.ServiceProvider.GetRequiredService<ServerQueryService>();
                 var servers = await query.ListAsync(stoppingToken);
+                SampleServers(servers);
                 await audience.PublishAsync(group => hub.Clients.Group(group).SendAsync("MetricsUpdated", new { host = status, servers }, stoppingToken), stoppingToken);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
@@ -115,13 +138,16 @@ public sealed class ServerQueryService(
     public async Task<ServerSummaryDto> GetAsync(Guid id, CancellationToken cancellationToken)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw Infrastructure.PanelProblems.NotFound("Server");
+        var detail = await db.Servers.AsNoTracking().Where(x => x.Id == id)
+            .Select(x => new { Server = x, JavaMajor = db.JavaRuntimes.Where(j => j.Id == x.JavaRuntimeId).Select(j => (int?)j.Major).FirstOrDefault() })
+            .SingleOrDefaultAsync(cancellationToken) ?? throw Infrastructure.PanelProblems.NotFound("Server");
+        var server = detail.Server;
         var settings = await db.PanelSettings.AsNoTracking().SingleOrDefaultAsync(x => x.Id == 1, cancellationToken) ?? new PanelSettingsEntity();
         var routed = await db.GateBackends.AsNoTracking().AnyAsync(x => x.BackendServerId == id, cancellationToken);
         var online = server.Kind == ServerKind.Gate
             ? await GateConnectionAsync(server, await db.GateSettings.AsNoTracking().Where(x => x.ServerId == id).Select(x => (int?)x.ApiPort).SingleOrDefaultAsync(cancellationToken), cancellationToken)
             : await db.Players.CountAsync(x => x.ServerId == id && x.Online, cancellationToken);
-        return Map(server, online, settings, routed);
+        return Map(server, online, settings, routed) with { JavaMajor = detail.JavaMajor };
     }
 
     private async Task<Dictionary<Guid, int>> GateConnectionsAsync(

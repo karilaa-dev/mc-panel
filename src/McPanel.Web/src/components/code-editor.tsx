@@ -8,7 +8,7 @@ import { useTheme } from "@/components/theme-provider"
 import { isLogFile, logExtensions } from "@/lib/log-language"
 
 const editorTheme = EditorView.theme({
-  "&": { height: "100%", minWidth: "0", color: "var(--text-color-kumo-default)", backgroundColor: "var(--color-kumo-base)", fontSize: "13px" },
+  "&": { height: "100%", minWidth: "0", color: "var(--text-color-kumo-default)", backgroundColor: "var(--color-kumo-base)", fontSize: "14px" },
   ".cm-scroller": { overflow: "auto", fontFamily: "var(--font-mono)", lineHeight: "1.65" },
   ".cm-content": { padding: "12px 0", caretColor: "var(--text-color-kumo-default)" },
   ".cm-line": { padding: "0 12px" },

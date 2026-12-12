@@ -214,3 +214,23 @@
     }
   }
 }
+
+/* Keep the server workspace on Kumo's semantic colors, with slightly cooler surfaces. */
+.panel-shell {
+  --color-kumo-canvas: light-dark(#f7f8fa, #0e0f11);
+  --color-kumo-base: light-dark(#fff, #17181b);
+  --color-kumo-recessed: light-dark(#f5f6f9, #131416);
+  --color-kumo-tint: light-dark(#f0f2f6, #212328);
+  --color-kumo-line: light-dark(#dfe3e9, #2d3036);
+  --color-kumo-hairline: light-dark(#e8ebf0, #272a30);
+}
+
+.server-nav-link[aria-current="page"] {
+  background: light-dark(#e9f0ff, #172a4b);
+  color: light-dark(#205ad0, #87afff);
+  & .tabler-icon { color: inherit; }
+}
+
+@media (min-height: 800px) {
+  .server-nav-link { min-height: 2.4rem; }
+}

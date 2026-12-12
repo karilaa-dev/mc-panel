@@ -4,6 +4,7 @@ import { chromium } from 'playwright';
 
 const base = process.env.MCPANEL_WEB_URL || 'http://127.0.0.1:5173';
 const server = { id:'survival', name:'Survival', kind:'Paper', state:'Running', version:'1.21.8', port:25565, memoryMb:4096, playerCount:2, maxPlayers:20, cpuPercent:1, memoryUsedMb:128, uptimeSeconds:180, restartRequired:false, startOnBoot:false };
+const creative = { ...server, id:'creative', name:'Creative', port:25566 };
 const properties = { revision:'1', minecraftVersion:server.version, available:[], entries:[
   { key:'max-players', value:'20', type:'integer', section:'General', catalogued:true, compatibility:'Supported', supportedRanges:[] },
 ] };
@@ -27,7 +28,8 @@ try {
     assert.equal(request.method(), 'GET', path);
     const data = {
       '/auth/status':{authenticated:true,setupRequired:false}, '/auth/antiforgery':{token:'fixture'},
-      '/servers':[server], '/servers/survival':server, '/servers/survival/properties':properties,
+      '/servers':[server, creative], '/servers/survival':server, '/servers/survival/properties':properties,
+      '/servers/creative':creative, '/servers/creative/properties':properties,
       '/jobs':job ? [job] : [], '/jobs/restart-1':job,
     };
     await route.fulfill({json:data[path] ?? []});
@@ -41,12 +43,24 @@ try {
   await page.getByRole('link', {name:'Server properties', exact:true}).click();
   const players = page.getByRole('textbox', {name:'Max players', exact:true});
   await players.fill('24');
-  await page.evaluate(() => history.back());
+  const tabs = page.getByRole('navigation', {name:'Servers',exact:true});
+  const creativeTab = tabs.getByRole('link', {name:'Creative',exact:true});
+  assert.equal(await creativeTab.getAttribute('href'), '/servers/creative/properties');
+  await creativeTab.click();
   const discard = page.getByRole('alertdialog', {name:'Discard unsaved changes?'});
   await discard.getByRole('button', {name:'Keep editing'}).click({timeout:4000});
+  assert.equal(new URL(page.url()).pathname, '/servers/survival/properties');
+  assert.equal(await players.inputValue(), '24');
+  await page.evaluate(() => history.back());
+  await discard.getByRole('button', {name:'Keep editing'}).click();
   assert.equal(await players.inputValue(), '24');
   await page.evaluate(() => history.back());
   await discard.getByRole('button', {name:'Discard changes'}).click();
+  await page.waitForURL(base + '/servers/survival/files');
+  await creativeTab.click();
+  await page.waitForURL(base + '/servers/creative/files');
+  await creativeTab.and(tabs.locator('[aria-current="true"]')).waitFor({timeout:4000});
+  await tabs.getByRole('link', {name:'Survival',exact:true}).click();
   await page.waitForURL(base + '/servers/survival/files');
   console.log('Skip link focuses main and browser Back preserves the draft until discard.');
 

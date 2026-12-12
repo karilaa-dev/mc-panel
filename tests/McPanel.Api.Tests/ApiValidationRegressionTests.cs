@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.ComponentModel.DataAnnotations;
 using System.Text;
 using System.Text.Json;
@@ -1002,6 +1003,22 @@ done
         });
         using var arbitraryResponse = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/properties", arbitrary);
         await AssertProblemAsync(arbitraryResponse, HttpStatusCode.BadRequest, "VALIDATION_FAILED");
+    }
+
+    [Fact]
+    public async Task Console_preview_returns_the_latest_lines_in_order_without_changing_backlog_paging()
+    {
+        var console = _factory!.Services.GetRequiredService<ConsoleService>();
+        var start = await console.AppendAsync(_serverId, "system", "before");
+        foreach (var line in new[] { "first", "second", "last" })
+            await console.AppendAsync(_serverId, "system", line);
+        await console.AppendAsync(Guid.NewGuid(), "system", "unrelated");
+
+        var url = $"/api/v1/servers/{_serverId}/console?after={start.Sequence}&limit=2";
+        var preview = await _client!.GetFromJsonAsync<ConsoleEventDto[]>(url + "&latest=true");
+        var backlog = await _client!.GetFromJsonAsync<ConsoleEventDto[]>(url);
+        Assert.Equal(new[] { "second", "last" }, preview!.Select(line => line.Text));
+        Assert.Equal(new[] { "first", "second" }, backlog!.Select(line => line.Text));
     }
 
     [Fact]

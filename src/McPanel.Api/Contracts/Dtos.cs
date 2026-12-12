@@ -14,6 +14,8 @@ public sealed record ChangePasswordRequest(string CurrentPassword, string NewPas
 public sealed record JavaRuntimeDto(string Id, string Path, string Version, int Major, string Vendor, string Architecture, bool IsCustom);
 public sealed record AddJavaRequest(string Path);
 
+public sealed record ServerSampleDto(double Cpu, double MemoryMb, int Players);
+
 public sealed record ServerSummaryDto(
     Guid Id, string Name, ServerKind Kind, string Version, ServerState State, int Port, int MemoryMb,
     int MaximumHeapMemoryMb, int PlayerCount, int MaxPlayers, double CpuPercent, double MemoryUsedMb,
@@ -22,7 +24,8 @@ public sealed record ServerSummaryDto(
     bool RestartRequired, bool StartOnBoot, string? IconRevision, ModpackSummaryDto? Modpack,
     string? AdvertisedAddressOverride = null, string? ResolvedConnectionAddress = null,
     string? ConnectionAddressSource = null, string ConnectionRouteKind = "Unavailable",
-    string? ConnectionNote = null, string AddressRevision = "");
+    string? ConnectionNote = null, string AddressRevision = "", int? JavaMajor = null,
+    IReadOnlyList<ServerSampleDto>? Samples = null);
 
 public sealed record CreateServerRequest(
     [property: Required, StringLength(48, MinimumLength = 2)] string Name,

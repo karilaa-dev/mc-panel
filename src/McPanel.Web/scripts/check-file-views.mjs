@@ -50,7 +50,8 @@ try {
 
     await page.goto(base + '/servers/one/files');
     await page.getByRole('button', {name:'latest.log',exact:true}).click();
-    const dialog = page.getByRole('dialog');
+    // Success notifications also have role="dialog". Target the file modal only.
+    const dialog = page.getByRole('dialog').filter({has:page.locator('[data-slot=dialog-header]')});
     await page.locator('.cm-content').waitFor();
     await page.locator('.log-error').first().waitFor();
     const dimensions = await page.evaluate(() => {
@@ -112,7 +113,7 @@ try {
       for (const icon of icons.filter(icon=>icon.width>0)) { assert.equal(icon.width,icon.height); assert.equal(icon.radius,'20%'); assert.equal(icon.childRadius,'20%'); }
     };
     await assertIcons();
-    if (width > 800) { await page.locator('[data-slot=sidebar-trigger]').click(); await page.waitForTimeout(250); await assertIcons(); }
+    if (width > 800) { await page.locator('[data-sidebar=trigger]').click(); await page.waitForTimeout(250); await assertIcons(); }
     assert.deepEqual(errors, []);
     console.log(`${theme} ${width}px: editor bounds, wrapping, highlights, save/discard, image preview, cleanup, and icons passed`);
     await page.close();

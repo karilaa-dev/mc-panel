@@ -43,6 +43,8 @@ export interface ServerSummaryDto {
   playerCount: number
   maxPlayers: number
   cpuPercent: number
+  javaMajor?: number | null
+  samples?: Array<{ cpu: number; memoryMb: number; players: number }> | null
   memoryUsedMb: number
   memoryPeakMb?: number
   swapUsedMb?: number

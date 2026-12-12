@@ -50,14 +50,18 @@ public sealed partial class ConsoleService(
         catch (Exception error) { logger.LogWarning(error, "Could not log a completed install for {ServerId}", serverId); }
     }
 
-    public async Task<IReadOnlyList<ConsoleEventDto>> ReadAsync(Guid serverId, long after, int limit, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<ConsoleEventDto>> ReadAsync(Guid serverId, long after, int limit, CancellationToken cancellationToken, bool latest = false)
     {
         limit = Math.Clamp(limit, 1, 2_000);
         await using var db = await consoleFactory.CreateDbContextAsync(cancellationToken);
-        return await db.Lines.Where(x => x.ServerId == serverId && x.Sequence > Math.Max(0, after))
-            .OrderBy(x => x.Sequence).Take(limit)
+        var lines = db.Lines.Where(x => x.ServerId == serverId && x.Sequence > Math.Max(0, after));
+        // The overview needs the tail even when the full console spans many pages.
+        var ordered = latest ? lines.OrderByDescending(x => x.Sequence) : lines.OrderBy(x => x.Sequence);
+        var events = await ordered.Take(limit)
             .Select(x => new ConsoleEventDto(x.ServerId, x.Sequence, x.Timestamp, x.Stream, x.Level, x.Text))
             .ToListAsync(cancellationToken);
+        if (latest) events.Reverse();
+        return events;
     }
 
     public async Task<long> LatestSequenceAsync(Guid serverId, CancellationToken cancellationToken)

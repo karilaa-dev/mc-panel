@@ -10,6 +10,9 @@ import { ServerOverviewPage } from "@/pages/core-pages"
 vi.mock("@/lib/api", () => ({
   api: {
     server: vi.fn(),
+    players: vi.fn(),
+    recentConsole: vi.fn(),
+    command: vi.fn(),
     lifecycle: vi.fn(),
     kill: vi.fn(),
     deleteServer: vi.fn(),
@@ -37,8 +40,8 @@ function server(state: ServerState): ServerSummaryDto {
   }
 }
 
-function renderPage(state: ServerState) {
-  mockedApi.server.mockResolvedValue(server(state))
+function renderPage(state: ServerState, changes: Partial<ServerSummaryDto> = {}) {
+  mockedApi.server.mockResolvedValue({ ...server(state), ...changes })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const view = render(
     <MemoryRouter initialEntries={["/servers/server-1"]}>
@@ -57,6 +60,9 @@ describe("ServerOverviewPage lifecycle controls", () => {
     mockedApi.lifecycle.mockResolvedValue({ id: "job-12345678", type: "Lifecycle", state: "Queued", progress: 0 })
     mockedApi.kill.mockResolvedValue({ id: "job-12345678", type: "Kill", state: "Queued", progress: 0 })
     mockedApi.deleteServer.mockResolvedValue(undefined)
+    mockedApi.recentConsole.mockResolvedValue([])
+    mockedApi.players.mockResolvedValue([])
+    mockedApi.command.mockResolvedValue(undefined)
   })
 
   it.each<{
@@ -116,6 +122,33 @@ describe("ServerOverviewPage lifecycle controls", () => {
     await user.click(immediateStop)
     await waitFor(() => expect(mockedApi.kill).toHaveBeenCalledWith("server-1"))
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+  })
+
+  it("shows real online players and sanitized console output, and targets the selected server", async () => {
+    const user = userEvent.setup()
+    mockedApi.players.mockResolvedValue(["Oakley", "Offline"].map((name, index) =>
+      ({ name, online: !index, operator: false, banned: false, whitelisted: false })))
+    mockedApi.recentConsole.mockResolvedValue([{
+      serverId: "server-1", sequence: 501, timestamp: "2026-12-01T13:00:00Z", stream: "stdout", level: "info",
+      text: "[13:00:00] [Server thread/INFO]: \u001b[31mSaved the game\u001b[0m",
+    }])
+    renderPage("Running", { playerCount: 1, javaMajor: 21, resolvedConnectionAddress: "play.example.test" })
+    expect(await screen.findByText("Oakley")).toBeVisible()
+    expect(screen.queryByText("Offline")).not.toBeInTheDocument()
+    expect(await screen.findByText("Saved the game")).toBeVisible()
+    expect(screen.getByText("play.example.test")).toBeVisible()
+    expect(screen.getByText(/Java 21/)).toBeVisible()
+    await user.type(screen.getByRole("textbox", { name: "Console command" }), "list{Enter}")
+    await waitFor(() => expect(mockedApi.command).toHaveBeenCalledWith("server-1", "list"))
+  })
+
+  it("keeps Gate read-only and uses its backend tools instead of player controls", async () => {
+    renderPage("Running", { kind: "Gate", playerCount: 3, memoryUsedMb: 1290 })
+    expect(await screen.findByRole("link", { name: "Backends" })).toHaveAttribute("href", "/servers/server-1/backends")
+    expect(screen.getByText("Connections")).toBeVisible()
+    expect(screen.getByText("1290")).toHaveTextContent("1290 / 2048 MiB")
+    expect(screen.queryByRole("textbox", { name: "Console command" })).not.toBeInTheDocument()
+    expect(mockedApi.players).not.toHaveBeenCalled()
   })
 
   it("reveals the advertised-address editor on request", async () => {

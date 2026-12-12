@@ -14,7 +14,7 @@ import { HubConnectionBuilder, LogLevel } from "@microsoft/signalr"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useParams } from "react-router-dom"
 import { Badge, Banner, Button, DropdownMenu, Input, InputGroup, LinkButton, Switch, Table, Tabs } from "@cloudflare/kumo"
-import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, InfoCircleIcon, PackageIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, SendIcon, ShieldCheckIcon, Terminal2Icon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon, XIcon } from "@/components/icons"
+import { ArchiveIcon, ArrowBackUpIcon, ArrowsLeftRightIcon, BanIcon, ChevronRightIcon, CopyIcon, DoorExitIcon, DotsIcon, DownloadIcon, FileExportIcon, FileIcon, FilePlusIcon, FileZipIcon, FolderFilledIcon, FolderIcon, FolderPlusIcon, HistoryIcon, HomeIcon, InfoCircleFilledIcon, InfoCircleIcon, PackageIcon, PencilIcon, PhotoIcon, PinIcon, PinnedOffIcon, PlusIcon, RefreshIcon, SearchIcon, ShieldCheckIcon, TrashIcon, UploadIcon, UserCheckIcon, UserMinusIcon, UsersIcon, XIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import {
   backupExclusionPathError,
@@ -46,6 +46,7 @@ import { BackupExclusionsModal } from "@/components/backup-exclusions-picker"
 import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
 import { FileImagePreview } from "@/components/file-image-preview"
 import { ConfirmDialog, Modal, ModalClose } from "@/components/modal"
+import { ConsoleCommand } from "@/components/console-command"
 import { Page } from "@/components/page"
 import { PlayerInventorySheet } from "@/components/player-inventory-sheet"
 import { DetailList, Section } from "@/components/section"
@@ -84,9 +85,6 @@ function ConsoleSession({ serverId }: { serverId: string }) {
   const terminalRef = useRef<TerminalHandle | undefined>(undefined)
   const pendingRef = useRef<ConsoleEventDto[]>([])
   const sequenceRef = useRef(0)
-  const commandHistoryRef = useRef<string[]>([])
-  const historyIndexRef = useRef(0)
-  const [command, setCommand] = useState("")
   const [search, setSearch] = useState("")
   const [connectionPhase, setConnectionPhase] = useState<ConsolePhase>("connecting")
   const [errorsOnly, setErrorsOnly] = useState(false)
@@ -192,7 +190,10 @@ function ConsoleSession({ serverId }: { serverId: string }) {
       queryClient.setQueryData(["host"], metrics.host)
       queryClient.setQueryData(["servers"], metrics.servers)
       const currentServer = metrics.servers.find((item) => item.id === serverId)
-      if (currentServer) queryClient.setQueryData(["server", serverId], currentServer)
+      // The roster omits detail-only fields. Keep the banner and charts stable between detail polls.
+      if (currentServer) queryClient.setQueryData<ServerSummaryDto>(["server", serverId], (detail) => ({
+        ...currentServer, javaMajor: detail?.javaMajor, samples: detail?.samples,
+      }))
     })
     connection.on("JobUpdated", (job: JobDto) => {
       if (closed() || !isTerminalJob(job.state)) return
@@ -240,36 +241,7 @@ function ConsoleSession({ serverId }: { serverId: string }) {
     pendingRef.current = []
   }, [])
 
-  const sendCommand = useMutation({
-    mutationFn: (value: string) => api.command(serverId, value),
-    onSuccess: (_, value) => {
-      commandHistoryRef.current = [...commandHistoryRef.current.filter((item) => item !== value), value].slice(-50)
-      historyIndexRef.current = commandHistoryRef.current.length
-      setCommand("")
-    },
-    onError: (error) => toast.error(error.message),
-  })
-
-  function submit(event: FormEvent) {
-    event.preventDefault()
-    const value = command.trim()
-    if (server.data?.kind === "Gate" || server.data?.state !== "Running" || !value || value.length > 4096 || /[\r\n]/.test(value)) return
-    sendCommand.mutate(value)
-  }
-
-  function moveHistory(direction: -1 | 1) {
-    const history = commandHistoryRef.current
-    historyIndexRef.current = Math.max(0, Math.min(history.length, historyIndexRef.current + direction))
-    setCommand(history[historyIndexRef.current] ?? "")
-  }
-
   const isGate = server.data?.kind === "Gate"
-  const canSendCommand = !isGate && server.data?.state === "Running"
-  const commandHint = server.isLoading
-    ? "Commands are unavailable while the server state loads."
-    : canSendCommand
-      ? undefined
-      : "Start the server before sending console commands."
 
   return (
     <Page
@@ -312,27 +284,7 @@ function ConsoleSession({ serverId }: { serverId: string }) {
         <div className="h-[clamp(10rem,calc(100dvh_-_31rem),42rem)] @xl/section:h-[clamp(12rem,calc(100dvh_-_28rem),42rem)] overflow-hidden rounded-lg bg-kumo-base p-3 ring ring-kumo-line">
           <Suspense fallback={<Skeleton className="h-full" />}><TerminalView onReady={onTerminalReady} label={isGate ? "Gate proxy console output" : server.data?.kind === "Velocity" ? "Velocity proxy console output" : "Minecraft server console output"} /></Suspense>
         </div>
-        {!isGate && <form onSubmit={submit}>
-          <InputGroup disabled={sendCommand.isPending || !canSendCommand}>
-            <InputGroup.Addon><Terminal2Icon className="text-kumo-subtle" /></InputGroup.Addon>
-            <InputGroup.Input
-              aria-label="Console command"
-              className="font-mono"
-              placeholder={canSendCommand ? (server.data?.kind === "Velocity" ? "Enter a Velocity command, such as glist" : "Enter a Minecraft command without /") : "Start the server to send commands"}
-              value={command}
-              maxLength={4096}
-              title={commandHint}
-              onChange={(event) => setCommand(event.target.value.replace(/[\r\n]/g, ""))}
-              onKeyDown={(event) => {
-                if (event.key === "ArrowUp") { event.preventDefault(); moveHistory(-1) }
-                if (event.key === "ArrowDown") { event.preventDefault(); moveHistory(1) }
-              }}
-            />
-            <InputGroup.Addon align="end">
-              <InputGroup.Button type="submit" shape="square" aria-label="Send command" disabled={!canSendCommand || !command.trim() || sendCommand.isPending} loading={sendCommand.isPending} icon={SendIcon} />
-            </InputGroup.Addon>
-          </InputGroup>
-        </form>}
+        <ConsoleCommand server={server.data} />
       </Section>
     </Page>
   )
@@ -1038,4 +990,3 @@ export function BackupsPage() {
     </Page>
   )
 }
-

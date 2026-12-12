@@ -4,7 +4,7 @@ import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, ty
 import { Link, Outlet, useLocation } from "react-router-dom"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Breadcrumbs, Button, DropdownMenu, LinkProvider, Sidebar, SkeletonLine, cn, useSidebar } from "@cloudflare/kumo"
-import { ActivityIcon, AdjustmentsHorizontalIcon, ArchiveIcon, CalendarCheckIcon, CoffeeIcon, CpuIcon, DeviceDesktopIcon, FolderIcon, GaugeIcon, LayoutDashboardIcon, LogoutIcon, MenuIcon, MoonIcon, PackageIcon, PhotoIcon, PlayerStopIcon, PlayerPlayIcon, PlugIcon, PlusIcon, RefreshIcon, SelectorIcon, SettingsIcon, ShareIcon, SignRightIcon, SunIcon, Terminal2Icon, UserCircleIcon, UsersIcon } from "@/components/icons"
+import { ActivityIcon, AdjustmentsHorizontalIcon, ArchiveIcon, CalendarCheckIcon, ChevronDownIcon, CoffeeIcon, CpuIcon, DeviceDesktopIcon, FolderIcon, GaugeIcon, LayoutDashboardIcon, LogoutIcon, MenuIcon, MoonIcon, PackageIcon, PhotoIcon, PlayerStopIcon, PlayerPlayIcon, PlugIcon, PlusIcon, RefreshIcon, SelectorIcon, SettingsIcon, ShareIcon, SignRightIcon, SunIcon, Terminal2Icon, UserCircleIcon, UsersIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import type { ServerSummaryDto } from "@/lib/contracts"
 import { toast } from "@/lib/toast"
@@ -14,6 +14,7 @@ import { ServerAvatar } from "@/components/server-icon"
 import { ImmediateStopButton } from "@/components/immediate-stop-button"
 import { RouterLink } from "@/components/router-link"
 import { pendingLifecycleLabels, useServerLifecycle } from "@/hooks/use-server-lifecycle"
+import { ServerMetrics, WorldBanner } from "@/components/overview-panels"
 import { PageFallback } from "@/components/page-fallback"
 import { contentFrame } from "@/components/page"
 
@@ -45,6 +46,8 @@ const serverItems: NavigationItem[] = [
   { label: "Players", path: "/players", icon: UsersIcon, kinds: isMinecraft },
   { label: "Backups", path: "/backups", icon: ArchiveIcon, kinds: isJavaServer },
   { label: "Schedules", path: "/schedules", icon: CalendarCheckIcon, kinds: isJavaServer },
+]
+const configurationItems: NavigationItem[] = [
   { label: "Server properties", path: "/properties", icon: AdjustmentsHorizontalIcon, kinds: isMinecraft },
   { label: "Server icon", path: "/icon", icon: PhotoIcon, kinds: isJavaServer },
   { label: "Runtime", path: "/runtime", icon: CpuIcon, kinds: isJavaServer },
@@ -52,6 +55,7 @@ const serverItems: NavigationItem[] = [
   { label: "Mods", path: "/mods", icon: PackageIcon, kinds: (server) => isMinecraft(server) && isModded(server) },
   { label: "Plugins", path: "/plugins", icon: PlugIcon, kinds: (server) => server.kind === "Paper" || server.kind === "Velocity" },
 ]
+const allServerItems = [...serverItems, ...configurationItems]
 const systemItems: NavigationItem[] = [
   { label: "Activity", path: "/activity", icon: ActivityIcon },
   { label: "Java", path: "/java", icon: CoffeeIcon },
@@ -64,15 +68,14 @@ function isModded(server?: ServerSummaryDto) {
 }
 
 /** The pages a server offers. Until its type is known, only the pages every server has. */
-function serverNavigation(server?: ServerSummaryDto) {
-  if (!server) return serverItems.filter((item) => !item.kinds)
-  return serverItems.filter((item) => !item.kinds || item.kinds(server))
+function serverNavigation(server?: ServerSummaryDto, items = allServerItems) {
+  return items.filter(item => !item.kinds || (server && item.kinds(server)))
 }
 
 function statusTone(state: ServerSummaryDto["state"]) {
   if (state === "Running") return "bg-kumo-success"
   if (state === "Crashed" || state === "Error") return "bg-kumo-danger"
-  if (state === "Stopped") return "bg-kumo-interact"
+  if (state === "Stopped") return "bg-slate-400 dark:bg-slate-500"
   return "bg-kumo-info"
 }
 
@@ -100,7 +103,7 @@ function NavigationLink({ item, href, unread }: { item: NavigationItem; href: st
     </span>
     : <item.icon className={navigationIcon} />
   return (
-    <Sidebar.MenuButton className="aria-[current=page]:font-semibold" icon={icon} href={href} itemId={href} active={active} tooltip={unread ? `${item.label} · ${unread}` : item.label} aria-current={active ? "page" : undefined} aria-description={unread}>
+    <Sidebar.MenuButton className="server-nav-link aria-[current=page]:font-semibold" icon={icon} href={href} itemId={href} active={active} tooltip={unread ? `${item.label} · ${unread}` : item.label} aria-current={active ? "page" : undefined} aria-description={unread}>
       {item.label}
     </Sidebar.MenuButton>
   )
@@ -125,16 +128,75 @@ function extensionFolder(server: ServerSummaryDto) {
   return undefined
 }
 
-/** A roster row. The status dot sits on the avatar so it stays put when the sidebar collapses to icons. */
-function ServerLink({ server, selected }: { server: ServerSummaryDto; selected: boolean }) {
+/** Stay on the same tool when switching servers. Proxy backend routes differ by implementation. */
+function serverDestination(pathname: string, server: ServerSummaryDto) {
+  const section = pathname.match(/^\/servers\/[^/]+(\/[^/]+)\/?$/)?.[1]
+  const destination = serverNavigation(server).find((item) =>
+    item.path === section || (item.label === "Backends" && (section === "/backends" || section === "/velocity")))
+  return `/servers/${server.id}${destination?.path ?? ""}`
+}
+
+function ServerTabs({ servers, serverId }: { servers: ServerSummaryDto[]; serverId: string }) {
   const { pathname } = useLocation()
-  const section = pathname.match(/^\/servers\/[^/]+(\/[^/]+)$/)?.[1]
-  const destination = serverNavigation(server).find((item) => item.path === section)
-  const href = `/servers/${server.id}${destination?.path ?? ""}`
+  const active = useRef<HTMLAnchorElement>(null)
+  const { isMobile, setOpenMobile } = useSidebar()
+  useLayoutEffect(() => {
+    const tab = active.current
+    if (!tab?.parentElement) return
+    const reveal = () => tab.scrollIntoView({ block: "nearest", inline: "nearest" })
+    reveal()
+    const observer = new ResizeObserver(reveal)
+    observer.observe(tab.parentElement)
+    return () => observer.disconnect()
+  }, [serverId, servers.length])
+
+  return <div className="flex h-13 min-w-0 items-center border-b border-kumo-line bg-kumo-base">
+    {isMobile && <Button variant="ghost" shape="square" className="mx-1" icon={<MenuIcon size={20} />} aria-label="Open navigation" onClick={() => setOpenMobile(true)} />}
+    <nav aria-label="Servers" className="flex h-full min-w-0 overflow-x-auto overscroll-x-contain">
+      {servers.map((server) => {
+        const selected = server.id === serverId
+        const state = server.state === "BackingUp" ? "Backing up" : server.state
+        return <Link key={server.id} ref={selected ? active : undefined} to={serverDestination(pathname, server)}
+          aria-label={server.name} aria-current={selected ? "true" : undefined} aria-description={state} title={`${server.name} · ${state}`}
+          className={cn("relative flex max-w-48 shrink-0 items-center gap-2.5 border-r border-kumo-line px-3 text-sm font-medium no-underline outline-offset-[-3px] sm:max-w-60 sm:px-5",
+            selected ? "bg-kumo-canvas text-kumo-strong before:absolute before:inset-x-0 before:top-0 before:h-[3px] before:bg-kumo-brand" : "text-kumo-subtle hover:bg-kumo-tint hover:text-kumo-default")}>
+          <ServerAvatar server={server} className="size-6" />
+          <span className="truncate">{server.name}</span>
+          <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", statusTone(server.state),
+            (server.state === "Error" || server.state === "Crashed") && "rotate-45 rounded-[1px]")} />
+        </Link>
+      })}
+    </nav>
+    <Link to="/create" aria-label="Create server" title="Create server" className="mx-1.5 flex size-9 shrink-0 items-center justify-center rounded-lg text-kumo-subtle hover:bg-kumo-tint hover:text-kumo-default"><PlusIcon size={20} /></Link>
+  </div>
+}
+
+function ServerPicker({ servers, current }: { servers: ServerSummaryDto[]; current: ServerSummaryDto }) {
+  const { pathname } = useLocation()
+  return <DropdownMenu>
+    <DropdownMenu.Trigger render={<button type="button" aria-label={`Switch server, ${current.name}`}
+      className="flex min-w-0 cursor-pointer items-center gap-3 rounded-xl bg-kumo-recessed px-3 py-2.5 text-sm font-medium text-kumo-strong ring ring-kumo-line hover:bg-kumo-tint group-data-[state=collapsed]/sidebar:justify-center group-data-[state=collapsed]/sidebar:p-1" />}>
+      <ServerAvatar server={current} className="size-8 group-data-[state=collapsed]/sidebar:size-6" />
+      <span className="truncate group-data-[state=collapsed]/sidebar:hidden">{current.name}</span>
+      <SelectorIcon className="ml-auto shrink-0 text-kumo-subtle group-data-[state=collapsed]/sidebar:hidden" size={18} />
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Content align="start" className="max-h-80 w-56 overflow-y-auto">
+      <DropdownMenu.LinkItem href="/" icon={LayoutDashboardIcon}>Dashboard</DropdownMenu.LinkItem>
+      <DropdownMenu.Separator />
+      {servers.map(server => <DropdownMenu.LinkItem key={server.id} href={serverDestination(pathname, server)}>
+        <ServerAvatar server={server} className="size-5" /><span className="truncate">{server.name}</span>
+      </DropdownMenu.LinkItem>)}
+      <DropdownMenu.Separator />
+      <DropdownMenu.LinkItem href="/create" icon={PlusIcon}>Create server</DropdownMenu.LinkItem>
+    </DropdownMenu.Content>
+  </DropdownMenu>
+}
+
+function ServerLink({ server }: { server: ServerSummaryDto }) {
   const stateLabel = server.state === "BackingUp" ? "Backing up" : server.state
   const avatar = (
     <span className="relative flex size-4.5 shrink-0">
-      <ServerAvatar server={server} className="size-full rounded-[5px]" />
+      <ServerAvatar server={server} className="size-full" />
       <span
         aria-hidden="true"
         className={cn(
@@ -147,7 +209,7 @@ function ServerLink({ server, selected }: { server: ServerSummaryDto; selected: 
     </span>
   )
   return (
-    <Sidebar.MenuButton icon={avatar} href={href} aria-description={stateLabel} active={selected} tooltip={`${server.name} · ${stateLabel}`} aria-current={selected ? "true" : undefined}>
+    <Sidebar.MenuButton icon={avatar} href={`/servers/${server.id}`} aria-description={stateLabel} tooltip={`${server.name} · ${stateLabel}`}>
       {server.name}
     </Sidebar.MenuButton>
   )
@@ -213,11 +275,6 @@ function AccountMenu() {
   )
 }
 
-/**
- * Three fixed zones: the roster under Dashboard, the selected server's pages below it, and the
- * system links pinned above the footer. Opening a server fills space below the roster, so nothing
- * the pointer is on moves.
- */
 function AppSidebar({ servers, serversLoading, currentServer, serverId }: { servers: ServerSummaryDto[]; serversLoading: boolean; currentServer?: ServerSummaryDto; serverId?: string }) {
   const { pathname } = useLocation()
   const { isMobile, setOpenMobile, scrollItemIntoView } = useSidebar()
@@ -226,6 +283,7 @@ function AppSidebar({ servers, serversLoading, currentServer, serverId }: { serv
   const serverKind = currentServer?.kind
   useEffect(() => { scrollItemIntoView(pathname) }, [pathname, serverKind, scrollItemIntoView])
   const updateNotice = useExtensionUpdateNotice(currentServer)
+  const groups = [serverItems, configurationItems].map(items => serverNavigation(currentServer, items))
 
   return (
     <Sidebar
@@ -234,33 +292,36 @@ function AppSidebar({ servers, serversLoading, currentServer, serverId }: { serv
       // Any link closes the mobile sheet, including one to the current page.
       onClick={(event) => { if (isMobile && (event.target as Element).closest("a[href]")) setOpenMobile(false) }}
     >
-      <Sidebar.Header className="gap-2.5 px-3.5">
-        <Link to="/" className="flex min-w-0 items-center gap-2.5 rounded-lg text-kumo-strong no-underline focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">
-          <img src="/mcpanel.svg" alt="" className="size-7 shrink-0" />
-          <span className="truncate text-base font-semibold">MC Panel</span>
+      <Sidebar.Header className="h-13 gap-2.5 px-3.5">
+        <Link to="/" aria-label={serverId ? "Dashboard" : "MC Panel"} className="flex min-w-0 items-center gap-2.5 rounded-lg text-kumo-strong no-underline focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">
+          <img src="/mcpanel.svg" alt="" className="size-8 shrink-0" />
+          <span className="truncate text-lg font-semibold">MC Panel</span>
         </Link>
       </Sidebar.Header>
       <Sidebar.Content>
-        <Sidebar.Group>
-          <Sidebar.Menu><NavigationLink item={dashboardItem} href="/" /></Sidebar.Menu>
-        </Sidebar.Group>
-        <Sidebar.Group>
-          <Sidebar.GroupLabel>Servers</Sidebar.GroupLabel>
-          <Sidebar.Menu>
-            {serversLoading ? <ServerRowsPlaceholder /> : servers.map((server) => <ServerLink key={server.id} server={server} selected={server.id === serverId} />)}
-            <NavigationLink item={createItem} href={createItem.path} />
-          </Sidebar.Menu>
-        </Sidebar.Group>
-        {serverId && (
+        {serverId ? <>
+          <Sidebar.Group className="pb-3">
+            {currentServer ? <ServerPicker servers={servers} current={currentServer} /> : <NavigationLink item={dashboardItem} href="/" />}
+          </Sidebar.Group>
+          {groups.map((group, index) =>
+            group.length > 0 && <Sidebar.Group key={index}>
+              {index === 1 && <Sidebar.GroupLabel>Configuration</Sidebar.GroupLabel>}
+              <Sidebar.Menu>
+                {group.map((item) => <NavigationLink key={item.path} item={item} href={`/servers/${serverId}${item.path}`} unread={updateNotice?.path === item.path ? updateNotice.label : undefined} />)}
+              </Sidebar.Menu>
+            </Sidebar.Group>)}
+        </> : <>
           <Sidebar.Group>
-            <Sidebar.GroupLabel>
-              {currentServer?.name ?? (serversLoading ? <SkeletonLine className="my-[5px] h-2.5 w-24 rounded-full" /> : "Server")}
-            </Sidebar.GroupLabel>
+            <Sidebar.Menu><NavigationLink item={dashboardItem} href="/" /></Sidebar.Menu>
+          </Sidebar.Group>
+          <Sidebar.Group>
+            <Sidebar.GroupLabel>Servers</Sidebar.GroupLabel>
             <Sidebar.Menu>
-              {serverNavigation(currentServer).map((item) => <NavigationLink key={item.path} item={item} href={`/servers/${serverId}${item.path}`} unread={updateNotice?.path === item.path ? updateNotice.label : undefined} />)}
+              {serversLoading ? <ServerRowsPlaceholder /> : servers.map((server) => <ServerLink key={server.id} server={server} />)}
+              <NavigationLink item={createItem} href={createItem.path} />
             </Sidebar.Menu>
           </Sidebar.Group>
-        )}
+        </>}
       </Sidebar.Content>
       <div className="shrink-0 border-t border-kumo-line px-[11px] py-2 transition-[padding] duration-(--sidebar-animation-duration) group-not-data-[state=collapsed]/sidebar:px-3.5">
         <Sidebar.Menu>{systemItems.map((item) => <NavigationLink key={item.path} item={item} href={item.path} />)}</Sidebar.Menu>
@@ -274,12 +335,7 @@ function AppSidebar({ servers, serversLoading, currentServer, serverId }: { serv
 }
 
 /** Keep the normal stop and restart paths visible on server work pages. */
-function ServerHeaderActions({ server: summary, compact }: { server: ServerSummaryDto; compact: boolean }) {
-  // Overview and the header must observe the same state before releasing a pending action.
-  const { data: server } = useQuery({
-    queryKey: ["server", summary.id], queryFn: () => api.server(summary.id),
-    initialData: summary, initialDataUpdatedAt: 0, refetchInterval: 3_000,
-  })
+function ServerHeaderActions({ server, compact }: { server: ServerSummaryDto; compact: boolean }) {
   const lifecycle = useServerLifecycle(server)
   const pending = lifecycle.pendingAction
   const action = serverLifecycle[server.state]?.action
@@ -298,7 +354,7 @@ function ServerHeaderActions({ server: summary, compact }: { server: ServerSumma
   )
 }
 
-function AppHeader({ currentServer, serverId }: { currentServer?: ServerSummaryDto; serverId?: string }) {
+function AppHeader({ servers, currentServer, serverId }: { servers: ServerSummaryDto[]; currentServer?: ServerSummaryDto; serverId?: string }) {
   const headerRef = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
     const header = headerRef.current
@@ -311,35 +367,58 @@ function AppHeader({ currentServer, serverId }: { currentServer?: ServerSummaryD
   }, [])
   const { pathname } = useLocation()
   const { isMobile, setOpenMobile } = useSidebar()
-  const serverSection = serverId ? serverItems.find((item) => pathname === `/servers/${serverId}${item.path}`) : undefined
+  const serverSection = serverId ? allServerItems.find((item) => pathname === `/servers/${serverId}${item.path}`) : undefined
   const pageName = /^\/servers\/[^/]+\/creating\/[^/]+$/.test(pathname) ? "Creating server"
     : serverSection?.label
       ?? [dashboardItem, createItem, ...systemItems].find((item) => item.path === pathname)?.label
       ?? "MC Panel"
-  const onOverview = Boolean(serverId && pathname === `/servers/${serverId}`)
+  const onOverview = Boolean(serverId && pathname.replace(/\/$/, "") === `/servers/${serverId}`)
+  const [showSummary, setShowSummary] = useState(true)
+  const { data: server } = useQuery({
+    queryKey: ["server", serverId], queryFn: () => api.server(serverId!),
+    enabled: Boolean(currentServer && !onOverview), placeholderData: currentServer, refetchInterval: 3_000,
+  })
+  const showTools = !onOverview && currentServer && server
+  const summary = showTools && serverSection
 
-  return (
-    <header ref={headerRef} className="@container sticky top-0 z-10 shrink-0 border-b border-kumo-line bg-kumo-canvas/85 backdrop-blur-md">
-      <div className={cn(contentFrame, "flex min-h-14 items-center gap-3", currentServer && !onOverview && "@max-3xl:grid @max-3xl:gap-y-1 @max-3xl:py-2", isMobile && "@max-3xl:grid-cols-[auto_minmax(0,1fr)]")}>
-        {isMobile && <Button variant="ghost" shape="square" size="sm" className="-ml-1" icon={<MenuIcon size={20} />} aria-label="Open navigation" onClick={() => setOpenMobile(true)} />}
+  return <>
+    <header ref={headerRef} className="@container sticky top-0 z-10 shrink-0 bg-kumo-canvas/95 backdrop-blur-md">
+      {serverId && <ServerTabs serverId={serverId} servers={servers} />}
+      {!onOverview && <div className={cn(contentFrame, "flex min-h-14 items-center gap-3 border-b border-kumo-line", currentServer && "@max-3xl:grid @max-3xl:grid-cols-[minmax(0,1fr)_auto] @max-3xl:gap-y-1 @max-3xl:py-2")}>
+        {isMobile && !serverId && <Button variant="ghost" shape="square" size="sm" className="-ml-1" icon={<MenuIcon size={20} />} aria-label="Open navigation" onClick={() => setOpenMobile(true)} />}
         <Breadcrumbs className="min-w-0 flex-1">
-          {currentServer && pathname !== `/servers/${currentServer.id}` ? <>
-            <Breadcrumbs.Link href={`/servers/${currentServer.id}`} icon={<ServerAvatar server={currentServer} className="size-4 rounded-[4px] ring-0" />}>
-              <span className="max-w-28 truncate sm:max-w-48">{currentServer.name}</span>
-            </Breadcrumbs.Link>
+          {currentServer && <>
+            <Breadcrumbs.Link aria-label={`${currentServer.name} overview`} href={`/servers/${currentServer.id}`}><span className="max-w-28 truncate sm:max-w-48">{currentServer.name}</span></Breadcrumbs.Link>
             <Breadcrumbs.Separator />
-          </> : currentServer ? <>
-            <Breadcrumbs.Link href="/">Dashboard</Breadcrumbs.Link>
-            <Breadcrumbs.Separator />
-          </> : null}
-          <Breadcrumbs.Current icon={currentServer && onOverview ? <ServerAvatar server={currentServer} className="size-4 rounded-[4px] ring-0" /> : undefined}>
-            {onOverview && currentServer ? currentServer.name : pageName}
-          </Breadcrumbs.Current>
+          </>}
+          <Breadcrumbs.Current>{pageName}</Breadcrumbs.Current>
         </Breadcrumbs>
-        {currentServer && !onOverview && <ServerHeaderActions server={currentServer} compact={isMobile} />}
-      </div>
+        {summary && <Button size="sm" variant="ghost" shape="square" icon={<ChevronDownIcon size={18} className={showSummary ? "rotate-180" : undefined} />}
+          aria-expanded={showSummary} aria-label={showSummary ? "Hide server summary" : "Show server summary"}
+          title={showSummary ? "Hide server summary" : "Show server summary"} onClick={() => setShowSummary(!showSummary)} />}
+        {showTools && <ServerHeaderActions server={server} compact={isMobile} />}
+      </div>}
     </header>
-  )
+    {summary && showSummary && <div className={cn(contentFrame, "@container flex flex-col gap-4 pt-4 md:gap-5")}>
+      <WorldBanner server={server} secondary />
+      <ServerMetrics server={server} />
+    </div>}
+  </>
+}
+
+function MobileShortcuts({ server }: { server: ServerSummaryDto }) {
+  const { isMobile } = useSidebar()
+  const { pathname } = useLocation()
+  if (!isMobile) return null
+  return <nav aria-label="Server shortcuts" className="sticky bottom-0 z-10 flex justify-around border-t border-kumo-line bg-kumo-base pb-[env(safe-area-inset-bottom)] md:hidden">
+    {serverNavigation(server).slice(0, 5).map((item) => {
+      const href = `/servers/${server.id}${item.path}`
+      return <Link key={href} to={href} aria-current={pathname === href ? "page" : undefined}
+        className="flex min-w-0 flex-1 flex-col items-center gap-1 py-2.5 text-sm font-medium text-kumo-subtle no-underline aria-[current=page]:text-kumo-link">
+        <item.icon className="size-5" /><span className="max-w-full truncate">{item.label}</span>
+      </Link>
+    })}
+  </nav>
 }
 
 export function AppShell() {
@@ -353,7 +432,7 @@ export function AppShell() {
 
   return (
     <LinkProvider component={RouterLink}>
-      <Sidebar.Provider defaultOpen={defaultOpen} collapsible="icon" onOpenChange={persistSidebar}>
+      <Sidebar.Provider className="panel-shell" defaultOpen={defaultOpen} collapsible="icon" onOpenChange={persistSidebar}>
         <a href="#main-content" className="sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:not-sr-only focus:rounded-lg focus:bg-kumo-base focus:px-4 focus:py-2 focus:text-kumo-strong"
           onClick={(event) => {
             if (!mainRef.current) return
@@ -365,10 +444,11 @@ export function AppShell() {
         <MobileSidebarCloser />
         <AppSidebar servers={servers} serversLoading={serversLoading} currentServer={currentServer} serverId={serverId} />
         <div className="flex min-h-svh min-w-0 flex-1 flex-col bg-kumo-canvas">
-          <AppHeader currentServer={currentServer} serverId={serverId} />
+          <AppHeader servers={servers} currentServer={currentServer} serverId={serverId} />
           <main ref={mainRef} id="main-content" tabIndex={-1} className="flex scroll-mt-[var(--panel-header-height)] min-w-0 flex-1 flex-col">
             <Suspense fallback={<PageFallback />}><Outlet key={serverId} /></Suspense>
           </main>
+          {serverId && currentServer && <MobileShortcuts server={currentServer} />}
         </div>
       </Sidebar.Provider>
     </LinkProvider>

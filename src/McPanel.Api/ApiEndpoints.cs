@@ -18,7 +18,11 @@ public static partial class ApiEndpoints
         var api = root.MapGroup("").RequireAuthorization();
 
         api.MapGet("/servers", (ServerQueryService query, CancellationToken token) => query.ListAsync(token));
-        api.MapGet("/servers/{id:guid}", (Guid id, ServerQueryService query, CancellationToken token) => query.GetAsync(id, token));
+        api.MapGet("/servers/{id:guid}", async (Guid id, ServerQueryService query, HostMetricsService metrics, CancellationToken token) =>
+        {
+            var server = await query.GetAsync(id, token);
+            return server with { Samples = metrics.ServerHistory(id) };
+        });
         api.MapPut("/servers/{id:guid}/public-address", async (Guid id, UpdateServerPublicAddressRequest request, GateProxyService gate, ServerQueryService query, CancellationToken token) =>
         {
             await gate.SetAdvertisedAddressAsync(id, request, token);
@@ -73,9 +77,10 @@ public static partial class ApiEndpoints
         api.MapDelete("/icons/{revision}", async (string revision, ServerIconService icons, CancellationToken token) =>
         { await icons.DeleteLibraryAsync(revision, token); return Results.NoContent(); });
 
-        api.MapGet("/servers/{id:guid}/console", async (Guid id, long? after, int? limit, IDbContextFactory<StateDbContext> factory, ConsoleService service, CancellationToken token) =>
+        api.MapGet("/servers/{id:guid}/console", async (Guid id, long? after, int? limit, bool? latest, IDbContextFactory<StateDbContext> factory, ConsoleService service, CancellationToken token) =>
         {
-            await EnsureServerAsync(factory, id, token); return await service.ReadAsync(id, after.GetValueOrDefault(), limit ?? 1_000, token);
+            await EnsureServerAsync(factory, id, token);
+            return await service.ReadAsync(id, after.GetValueOrDefault(), limit ?? 1_000, token, latest == true);
         });
         api.MapPost("/servers/{id:guid}/console", async (Guid id, CommandRequest request, ProcessSupervisor supervisor, HttpContext context, CancellationToken token) =>
         {

@@ -506,6 +506,8 @@ export const api = {
       method: "DELETE",
     }),
 
+  recentConsole: (id: string) =>
+    request<ConsoleEventDto[]>(`${serverPath(id)}/console?latest=true&limit=6`),
   consoleBacklog: (id: string, after = 0, limit = 2_000) =>
     request<ConsoleEventDto[]>(
       `${serverPath(id)}/console?after=${after}&limit=${limit}`,
