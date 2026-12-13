@@ -306,12 +306,17 @@ test_runtime_generation_wait() {
   (
     local pid_reads="$test_root/runtime-pid-reads"
     : > "$pid_reads"
+    # wait_until_stable invokes runtime_generation_check and these stubs indirectly.
+    # shellcheck disable=SC2317,SC2329
     runtime_service_pid() {
-      if [[ ! -s "$pid_reads" ]]; then printf 'read\n' >> "$pid_reads"; printf '101\n';
-      else printf 'read\n' >> "$pid_reads"; printf '202\n'; fi
+      if [[ -s "$pid_reads" ]]; then printf '202\n'; else printf '101\n'; fi
+      printf 'read\n' >> "$pid_reads"
     }
+    # shellcheck disable=SC2317,SC2329
     systemctl() { [[ "$1" == "is-active" && "$2" == "--quiet" && "$3" == "mcpanel-runtime.service" ]]; }
+    # shellcheck disable=SC2317,SC2329
     runtime_socket_ready() { [[ "$1" == "/var/lib/mcpanel/runtime/control.sock" ]]; }
+    # shellcheck disable=SC2317,SC2329
     sleep() { :; }
 
     wait_for_runtime_generation mcpanel-runtime.service /var/lib/mcpanel/runtime/control.sock 101 || \
