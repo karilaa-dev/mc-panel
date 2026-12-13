@@ -203,18 +203,8 @@ internal sealed partial class RuntimeEngine
         catch (Exception exception) { _storageErrors["incidents"] = message; logger.LogError(exception, "Could not persist runtime incident {Code}", code); }
     }
 
-    private static async Task AtomicJsonAsync<T>(string destination, T value, CancellationToken token)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        var temporary = destination + $".{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous))
-            { await JsonSerializer.SerializeAsync(file, value, cancellationToken: token); await file.FlushAsync(token); file.Flush(true); }
-            File.Move(temporary, destination, true);
-        }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
-    }
+    private static Task AtomicJsonAsync<T>(string destination, T value, CancellationToken token) =>
+        Infrastructure.DurableFile.WriteAtomicJsonAsync(destination, value, null, token, flush: true);
 
     public void SetRecoveryPolicy(RuntimeRecoveryPolicy policy)
     {

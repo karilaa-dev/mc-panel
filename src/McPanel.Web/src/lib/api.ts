@@ -32,7 +32,6 @@ import type {
   RuntimeConfigurationDto,
   ScheduleDto,
   ScheduleWriteDto,
-  ServerConfigurationDto,
   ServerPropertiesDto,
   ServerSummaryDto,
   SystemInfoDto,
@@ -145,150 +144,106 @@ async function request<T>(path: string, options: RequestInit = {}, responseType:
 }
 
 const serverPath = (id: string) => `/servers/${encodeURIComponent(id)}`
+const enc = encodeURIComponent
+const send = <T>(method: string, path: string, body?: unknown) =>
+  request<T>(path, body === undefined ? { method } : { method, body: JSON.stringify(body) })
+const post = <T>(path: string, body?: unknown) => send<T>("POST", path, body)
+const put = <T>(path: string, body: unknown) => send<T>("PUT", path, body)
+const patch = <T>(path: string, body: unknown) => send<T>("PATCH", path, body)
+const del = <T = void>(path: string) => request<T>(path, { method: "DELETE" })
+const upload = <T>(path: string, file: File, method: "POST" | "PUT" = "POST", fields?: Record<string, string | undefined>) => {
+  const body = new FormData()
+  body.set("file", file)
+  if (fields) for (const [key, value] of Object.entries(fields)) if (value !== undefined) body.set(key, value)
+  return request<T>(path, { method, body })
+}
+const extPath = (id: string, kind: "mod" | "plugin") => `${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}`
+const invPath = (id: string, uuid: string) => `${serverPath(id)}/players/${enc(uuid)}/inventory`
+const withQuery = (path: string, params: Record<string, string | number | undefined>) => {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== "") query.set(key, String(value))
+  return query.size ? `${path}?${query}` : path
+}
+const installModrinth = (folder: "mods" | "plugins") => (
+  id: string,
+  projectId: string,
+  versionId: string,
+  selectedDependencyProjectIds: string[] = [],
+  reinstall = false,
+  replace?: ConfirmedExtensionReplacementDto[],
+  projectCopies?: ConfirmedExtensionReplacementDto[],
+) => post<JobDto>(`${serverPath(id)}/${folder}/modrinth`, { projectId, versionId, selectedDependencyProjectIds, reinstall, replace, projectCopies })
+
+async function authSession<T>(path: string, body?: unknown) {
+  const result = await post<T>(path, body)
+  antiforgeryToken = undefined
+  return result
+}
 
 export const api = {
   authStatus: () => request<AuthStatusDto>("/auth/status"),
-  setup: async (body: { token: string; username: string; password: string }) => {
-    const admin = await request<AdminDto>("/auth/setup", {
-      method: "POST",
-      body: JSON.stringify(body),
-    })
-    antiforgeryToken = undefined
-    return admin
-  },
-  login: async (body: { username: string; password: string }) => {
-    const admin = await request<AdminDto>("/auth/login", {
-      method: "POST",
-      body: JSON.stringify(body),
-    })
-    antiforgeryToken = undefined
-    return admin
-  },
-  logout: async () => {
-    await request<void>("/auth/logout", { method: "POST" })
-    antiforgeryToken = undefined
-  },
-  changePassword: (body: { currentPassword: string; newPassword: string }) =>
-    request<void>("/auth/password", { method: "PUT", body: JSON.stringify(body) }),
+  setup: (body: { token: string; username: string; password: string }) => authSession<AdminDto>("/auth/setup", body),
+  login: (body: { username: string; password: string }) => authSession<AdminDto>("/auth/login", body),
+  logout: () => authSession<void>("/auth/logout"),
+  changePassword: (body: { currentPassword: string; newPassword: string }) => put<void>("/auth/password", body),
 
   servers: () => request<ServerSummaryDto[]>("/servers"),
   server: (id: string) => request<ServerSummaryDto>(serverPath(id)),
-  createServer: (body: CreateServerRequest) =>
-    request<JobDto>("/servers", { method: "POST", body: JSON.stringify(body) }),
-  createModpackServer: (body: CreateModpackServerRequest) =>
-    request<JobDto>("/servers/modpack", { method: "POST", body: JSON.stringify(body) }),
-  createGateServer: (body: CreateGateServerRequest) =>
-    request<JobDto>("/servers/gate", { method: "POST", body: JSON.stringify(body) }),
-  uploadCustomJar: (file: File) => {
-    const body = new FormData()
-    body.set("file", file)
-    return request<CustomJarImportDto>("/server-jars/imports", { method: "POST", body })
-  },
+  createServer: (body: CreateServerRequest) => post<JobDto>("/servers", body),
+  createModpackServer: (body: CreateModpackServerRequest) => post<JobDto>("/servers/modpack", body),
+  createGateServer: (body: CreateGateServerRequest) => post<JobDto>("/servers/gate", body),
+  uploadCustomJar: (file: File) => upload<CustomJarImportDto>("/server-jars/imports", file),
   software: (id: string) => request<ServerSoftwareDto>(`${serverPath(id)}/software`),
-  changeSoftware: (id: string, body: ChangeServerSoftwareRequest) =>
-    request<JobDto>(`${serverPath(id)}/software/change`, { method: "POST", body: JSON.stringify(body) }),
-  lifecycle: (id: string, action: "start" | "stop" | "restart" | "update") =>
-    request<JobDto>(`${serverPath(id)}/actions/${action}`, { method: "POST" }),
-  kill: (id: string) => request<JobDto>(`${serverPath(id)}/actions/kill`, {
-    method: "POST",
-    body: JSON.stringify({ confirm: true }),
-  }),
-  deleteServer: (id: string) => request<void>(serverPath(id), { method: "DELETE" }),
-  configuration: (id: string) =>
-    request<ServerConfigurationDto>(`${serverPath(id)}/configuration`),
-  saveConfiguration: (id: string, body: ServerConfigurationDto) =>
-    request<ServerConfigurationDto>(`${serverPath(id)}/configuration`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-  properties: (id: string) =>
-    request<ServerPropertiesDto>(`${serverPath(id)}/properties`),
+  changeSoftware: (id: string, body: ChangeServerSoftwareRequest) => post<JobDto>(`${serverPath(id)}/software/change`, body),
+  lifecycle: (id: string, action: "start" | "stop" | "restart" | "update") => post<JobDto>(`${serverPath(id)}/actions/${action}`),
+  kill: (id: string) => post<JobDto>(`${serverPath(id)}/actions/kill`, { confirm: true }),
+  deleteServer: (id: string) => del(serverPath(id)),
+  properties: (id: string) => request<ServerPropertiesDto>(`${serverPath(id)}/properties`),
   saveProperties: (id: string, body: { revision: string; values: Record<string, string>; acknowledgedIncompatibleKeys?: string[] }) =>
-    request<ServerPropertiesDto>(`${serverPath(id)}/properties`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-  runtime: (id: string) =>
-    request<RuntimeConfigurationDto>(`${serverPath(id)}/runtime`),
-  saveRuntime: (id: string, body: RuntimeConfigurationDto) =>
-    request<RuntimeConfigurationDto>(`${serverPath(id)}/runtime`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-  serverIconUrl: (id: string, revision: string) =>
-    `${API_BASE}${serverPath(id)}/icon?v=${encodeURIComponent(revision)}`,
-  uploadServerIcon: (id: string, file: File) => {
-    const body = new FormData()
-    body.set("file", file)
-    return request<{ revision: string }>(`${serverPath(id)}/icon`, { method: "PUT", body })
-  },
+    put<ServerPropertiesDto>(`${serverPath(id)}/properties`, body),
+  runtime: (id: string) => request<RuntimeConfigurationDto>(`${serverPath(id)}/runtime`),
+  saveRuntime: (id: string, body: RuntimeConfigurationDto) => put<RuntimeConfigurationDto>(`${serverPath(id)}/runtime`, body),
+  serverIconUrl: (id: string, revision: string) => `${API_BASE}${serverPath(id)}/icon?v=${enc(revision)}`,
+  uploadServerIcon: (id: string, file: File) => upload<{ revision: string }>(`${serverPath(id)}/icon`, file, "PUT"),
   iconLibrary: () => request<IconLibraryItemDto[]>("/icons"),
-  uploadPanelIcon: (file: File) => {
-    const body = new FormData()
-    body.set("file", file)
-    return request<{ revision: string }>("/icons", { method: "POST", body })
-  },
-  panelIconUrl: (revision: string) =>
-    `${API_BASE}/icons/${encodeURIComponent(revision)}?v=${encodeURIComponent(revision)}`,
-  deletePanelIcon: (revision: string) =>
-    request<void>(`/icons/${encodeURIComponent(revision)}`, { method: "DELETE" }),
-  selectServerIcon: (id: string, revision: string) =>
-    request<{ revision: string }>(`${serverPath(id)}/icon/library`, {
-      method: "PUT",
-      body: JSON.stringify({ revision }),
-    }),
-  deleteServerIcon: (id: string) => request<void>(`${serverPath(id)}/icon`, { method: "DELETE" }),
+  uploadPanelIcon: (file: File) => upload<{ revision: string }>("/icons", file),
+  panelIconUrl: (revision: string) => `${API_BASE}/icons/${enc(revision)}?v=${enc(revision)}`,
+  deletePanelIcon: (revision: string) => del(`/icons/${enc(revision)}`),
+  selectServerIcon: (id: string, revision: string) => put<{ revision: string }>(`${serverPath(id)}/icon/library`, { revision }),
+  deleteServerIcon: (id: string) => del(`${serverPath(id)}/icon`),
 
   host: () => request<HostStatusDto>("/system/status"),
   systemInfo: () => request<SystemInfoDto>("/system/info"),
   panelSettings: () => request<PanelSettingsDto>("/system/settings"),
-  savePanelSettings: (body: PanelSettingsDto) => request<PanelSettingsDto>("/system/settings", {
-    method: "PUT",
-    body: JSON.stringify(body),
-  }),
+  savePanelSettings: (body: PanelSettingsDto) => put<PanelSettingsDto>("/system/settings", body),
   gateVersions: () => request<string[]>("/catalog/gate"),
   gate: (id: string) => request<GateStatusDto>(`${serverPath(id)}/gate`),
   velocity: (id: string) => request<VelocityConfigurationDto>(`${serverPath(id)}/velocity`),
-  saveVelocity: (id: string, body: UpdateVelocityConfigurationRequest) => request<VelocityConfigurationDto>(`${serverPath(id)}/velocity`, {
-    method: "PUT", body: JSON.stringify(body),
-  }),
-  revealVelocitySecret: (id: string) => request<VelocitySecretDto>(`${serverPath(id)}/velocity/secret/reveal`, { method: "POST" }),
-  generateVelocitySecret: (id: string) => request<VelocitySecretDto>(`${serverPath(id)}/velocity/secret/generate`, { method: "POST" }),
-  checkGateBackends: (id: string, body: Pick<GateConfigurationWriteDto, "expectedRevision" | "mode" | "classicForwardingMode" | "backendServerIds" | "classic" | "externalBackends">) => request<GateBackendCheckDto[]>(`${serverPath(id)}/gate/check-backends`, {
-    method: "POST", body: JSON.stringify(body),
-  }),
-  saveGate: (id: string, body: GateConfigurationWriteDto) => request<GateStatusDto>(`${serverPath(id)}/gate/config`, {
-    method: "PUT", body: JSON.stringify(body),
-  }),
-  updateGate: (id: string, confirmDisconnectPlayers = false, version?: string) => request<JobDto>(`${serverPath(id)}/gate/update`, {
-    method: "POST", body: JSON.stringify({ confirmDisconnectPlayers, version }),
-  }),
-  revealGateSecret: (id: string, kind: "velocity" | "bungeeguard") => request<{ secret: string; generatedAt: string }>(`${serverPath(id)}/gate/secrets/${kind}/reveal`, { method: "POST" }),
-  rotateGateSecret: (id: string, kind: "velocity" | "bungeeguard") => request<{ secret: string; generatedAt: string }>(`${serverPath(id)}/gate/secrets/${kind}/rotate`, { method: "POST" }),
-  generateGateSecret: (id: string, kind: "velocity" | "bungeeguard", confirmReplace: boolean) => request<{ secret: string; generatedAt: string }>(`${serverPath(id)}/gate/secrets/${kind}/generate`, { method: "POST", body: JSON.stringify({ confirmReplace }) }),
+  saveVelocity: (id: string, body: UpdateVelocityConfigurationRequest) => put<VelocityConfigurationDto>(`${serverPath(id)}/velocity`, body),
+  revealVelocitySecret: (id: string) => post<VelocitySecretDto>(`${serverPath(id)}/velocity/secret/reveal`),
+  generateVelocitySecret: (id: string) => post<VelocitySecretDto>(`${serverPath(id)}/velocity/secret/generate`),
+  checkGateBackends: (id: string, body: Pick<GateConfigurationWriteDto, "expectedRevision" | "mode" | "classicForwardingMode" | "backendServerIds" | "classic" | "externalBackends">) =>
+    post<GateBackendCheckDto[]>(`${serverPath(id)}/gate/check-backends`, body),
+  saveGate: (id: string, body: GateConfigurationWriteDto) => put<GateStatusDto>(`${serverPath(id)}/gate/config`, body),
+  updateGate: (id: string, confirmDisconnectPlayers = false, version?: string) =>
+    post<JobDto>(`${serverPath(id)}/gate/update`, { confirmDisconnectPlayers, version }),
+  revealGateSecret: (id: string, kind: "velocity" | "bungeeguard") =>
+    post<{ secret: string; generatedAt: string }>(`${serverPath(id)}/gate/secrets/${kind}/reveal`),
+  generateGateSecret: (id: string, kind: "velocity" | "bungeeguard", confirmReplace: boolean) =>
+    post<{ secret: string; generatedAt: string }>(`${serverPath(id)}/gate/secrets/${kind}/generate`, { confirmReplace }),
   setServerPublicAddress: (id: string, address: string | null, expectedRevision: string) =>
-    request<ServerSummaryDto>(`${serverPath(id)}/public-address`, {
-      method: "PUT", body: JSON.stringify({ address, expectedRevision }),
-    }),
+    put<ServerSummaryDto>(`${serverPath(id)}/public-address`, { address, expectedRevision }),
   java: () => request<JavaRuntimeDto[]>("/java"),
-  rescanJava: () => request<JavaRuntimeDto[]>("/java/rescan", { method: "POST" }),
-  addJava: (path: string) => request<JavaRuntimeDto>("/java/custom", {
-    method: "POST",
-    body: JSON.stringify({ path }),
-  }),
-  catalog: (experimental = false) =>
-    request<CatalogDto>(`/catalog?experimental=${experimental}`),
+  rescanJava: () => post<JavaRuntimeDto[]>("/java/rescan"),
+  addJava: (path: string) => post<JavaRuntimeDto>("/java/custom", { path }),
+  catalog: (experimental = false) => request<CatalogDto>(`/catalog?experimental=${experimental}`),
   modrinthSearch: (
     projectType: "mod" | "modpack" | "plugin",
     query: string,
     offset = 0,
     options?: { serverId?: string; gameVersion?: string; loader?: string; limit?: number },
   ) => {
-    const parameters = new URLSearchParams({
-      projectType,
-      query,
-      offset: String(offset),
-    })
+    const parameters = new URLSearchParams({ projectType, query, offset: String(offset) })
     if (options?.serverId) parameters.set("serverId", options.serverId)
     if (options?.gameVersion) parameters.set("gameVersion", options.gameVersion)
     if (options?.loader) parameters.set("loader", options.loader)
@@ -298,236 +253,102 @@ export const api = {
   modrinthVersions: (
     projectId: string,
     options?: { serverId?: string; projectType?: "mod" | "plugin"; gameVersion?: string; loader?: string },
-  ) => {
-    const parameters = new URLSearchParams()
-    if (options?.serverId) parameters.set("serverId", options.serverId)
-    if (options?.projectType) parameters.set("projectType", options.projectType)
-    if (options?.gameVersion) parameters.set("gameVersion", options.gameVersion)
-    if (options?.loader) parameters.set("loader", options.loader)
-    const query = parameters.size ? `?${parameters}` : ""
-    return request<ModrinthVersionDto[]>(
-      `/modrinth/projects/${encodeURIComponent(projectId)}/versions${query}`,
-    )
-  },
-  prepareModrinthPack: (versionId: string) =>
-    request<ModpackInspectionDto>("/modrinth/modpacks/imports/modrinth", {
-      method: "POST",
-      body: JSON.stringify({ versionId }),
-    }),
-  uploadModpack: (file: File) => {
-    const body = new FormData()
-    body.set("file", file)
-    return request<ModpackInspectionDto>("/modrinth/modpacks/imports/upload", {
-      method: "POST",
-      body,
-    })
-  },
+  ) => request<ModrinthVersionDto[]>(withQuery(`/modrinth/projects/${enc(projectId)}/versions`, options ?? {})),
+  prepareModrinthPack: (versionId: string) => post<ModpackInspectionDto>("/modrinth/modpacks/imports/modrinth", { versionId }),
+  uploadModpack: (file: File) => upload<ModpackInspectionDto>("/modrinth/modpacks/imports/upload", file),
 
-  files: (id: string, path = "") =>
-    request<FileEntryDto[]>(`${serverPath(id)}/files?path=${encodeURIComponent(path)}`),
-  readFile: (id: string, path: string) =>
-    request<{ content: string; revision: string }>(`${serverPath(id)}/files/content?path=${encodeURIComponent(path)}`),
+  files: (id: string, path = "") => request<FileEntryDto[]>(`${serverPath(id)}/files?path=${enc(path)}`),
+  readFile: (id: string, path: string) => request<{ content: string; revision: string }>(`${serverPath(id)}/files/content?path=${enc(path)}`),
   downloadFile: (id: string, path: string, signal?: AbortSignal) =>
-    request<Blob>(`${serverPath(id)}/files/download?path=${encodeURIComponent(path)}`, { signal }, "blob"),
+    request<Blob>(`${serverPath(id)}/files/download?path=${enc(path)}`, { signal }, "blob"),
   saveFile: (id: string, path: string, content: string, revision?: string) =>
-    request<void>(`${serverPath(id)}/files/content?path=${encodeURIComponent(path)}`, {
-      method: "PUT",
-      body: JSON.stringify({ content, revision }),
-    }),
-  createFile: (id: string, path: string, directory: boolean) =>
-    request<void>(`${serverPath(id)}/files`, {
-      method: "POST",
-      body: JSON.stringify({ path, directory }),
-    }),
-  uploadFile: async (id: string, path: string, file: File, overwrite = false) => {
-    const body = new FormData()
-    body.set("file", file)
-    return request<void>(`${serverPath(id)}/files/upload?path=${encodeURIComponent(path)}&overwrite=${overwrite}`, {
-      method: "POST",
-      body,
-    })
-  },
-  moveFile: (id: string, source: string, destination: string) =>
-    request<void>(`${serverPath(id)}/files/move`, {
-      method: "POST",
-      body: JSON.stringify({ source, destination }),
-    }),
-  extractFile: (id: string, path: string, destination: string) =>
-    request<void>(`${serverPath(id)}/files/extract`, {
-      method: "POST",
-      body: JSON.stringify({ path, destination }),
-    }),
-  deleteFile: (id: string, path: string) =>
-    request<void>(`${serverPath(id)}/files?path=${encodeURIComponent(path)}`, { method: "DELETE" }),
-  fileDownloadUrl: (id: string, path: string) =>
-    `${API_BASE}${serverPath(id)}/files/download?path=${encodeURIComponent(path)}`,
+    put<void>(`${serverPath(id)}/files/content?path=${enc(path)}`, { content, revision }),
+  createFile: (id: string, path: string, directory: boolean) => post<void>(`${serverPath(id)}/files`, { path, directory }),
+  uploadFile: (id: string, path: string, file: File, overwrite = false) =>
+    upload<void>(`${serverPath(id)}/files/upload?path=${enc(path)}&overwrite=${overwrite}`, file),
+  moveFile: (id: string, source: string, destination: string) => post<void>(`${serverPath(id)}/files/move`, { source, destination }),
+  extractFile: (id: string, path: string, destination: string) => post<void>(`${serverPath(id)}/files/extract`, { path, destination }),
+  deleteFile: (id: string, path: string) => del(`${serverPath(id)}/files?path=${enc(path)}`),
+  fileDownloadUrl: (id: string, path: string) => `${API_BASE}${serverPath(id)}/files/download?path=${enc(path)}`,
 
   players: (id: string) => request<PlayerDto[]>(`${serverPath(id)}/players`),
-  playerInventory: (id: string, uuid: string) => request<PlayerInventoryDto>(`${serverPath(id)}/players/${encodeURIComponent(uuid)}/inventory`),
-  playerInventoryBackups: (id: string, uuid: string) => request<PlayerInventoryBackupDto[]>(`${serverPath(id)}/players/${encodeURIComponent(uuid)}/inventory/backups`),
+  playerInventory: (id: string, uuid: string) => request<PlayerInventoryDto>(invPath(id, uuid)),
+  playerInventoryBackups: (id: string, uuid: string) => request<PlayerInventoryBackupDto[]>(`${invPath(id, uuid)}/backups`),
   playerInventoryBackup: (id: string, uuid: string, backupId: string) =>
-    request<PlayerInventoryBackupPreviewDto>(`${serverPath(id)}/players/${encodeURIComponent(uuid)}/inventory/backups/${encodeURIComponent(backupId)}`),
+    request<PlayerInventoryBackupPreviewDto>(`${invPath(id, uuid)}/backups/${enc(backupId)}`),
   createPlayerInventoryBackup: (id: string, uuid: string, expectedRevision: string) =>
-    request<PlayerInventoryBackupDto>(`${serverPath(id)}/players/${encodeURIComponent(uuid)}/inventory/backups`, {
-      method: "POST", body: JSON.stringify({ expectedRevision }),
-    }),
+    post<PlayerInventoryBackupDto>(`${invPath(id, uuid)}/backups`, { expectedRevision }),
   restorePlayerInventory: (id: string, uuid: string, backupId: string, expectedRevision: string) =>
-    request<PlayerInventoryDto>(`${serverPath(id)}/players/${encodeURIComponent(uuid)}/inventory/backups/${encodeURIComponent(backupId)}/restore`, {
-      method: "POST", body: JSON.stringify({ expectedRevision }),
-    }),
+    post<PlayerInventoryDto>(`${invPath(id, uuid)}/backups/${enc(backupId)}/restore`, { expectedRevision }),
   mods: (id: string) => request<ModFileDto[]>(`${serverPath(id)}/mods`),
   plugins: (id: string) => request<ModFileDto[]>(`${serverPath(id)}/plugins`),
-  uploadPlugin: (id: string, file: File, replace?: ConfirmedExtensionReplacementDto[]) => {
-    const body = new FormData()
-    body.set("file", file)
-    if (replace?.length) body.set("replace", JSON.stringify(replace))
-    return request<PluginInstallResultDto>(`${serverPath(id)}/plugins/upload`, { method: "POST", body })
-  },
+  uploadPlugin: (id: string, file: File, replace?: ConfirmedExtensionReplacementDto[]) =>
+    upload<PluginInstallResultDto>(`${serverPath(id)}/plugins/upload`, file, "POST", { replace: replace?.length ? JSON.stringify(replace) : undefined }),
   installPluginFromFiles: (id: string, path: string, replace?: ConfirmedExtensionReplacementDto[]) =>
-    request<PluginInstallResultDto>(`${serverPath(id)}/plugins/files`, {
-      method: "POST",
-      body: JSON.stringify({ path, replace }),
-    }),
-  installModrinthMod: (
-    id: string,
-    projectId: string,
-    versionId: string,
-    selectedDependencyProjectIds: string[] = [],
-    reinstall = false,
-    replace?: ConfirmedExtensionReplacementDto[],
-    projectCopies?: ConfirmedExtensionReplacementDto[],
-  ) =>
-    request<JobDto>(`${serverPath(id)}/mods/modrinth`, {
-      method: "POST",
-      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall, replace, projectCopies }),
-    }),
-  installModrinthPlugin: (
-    id: string,
-    projectId: string,
-    versionId: string,
-    selectedDependencyProjectIds: string[] = [],
-    reinstall = false,
-    replace?: ConfirmedExtensionReplacementDto[],
-    projectCopies?: ConfirmedExtensionReplacementDto[],
-  ) =>
-    request<JobDto>(`${serverPath(id)}/plugins/modrinth`, {
-      method: "POST",
-      body: JSON.stringify({ projectId, versionId, selectedDependencyProjectIds, reinstall, replace, projectCopies }),
-    }),
+    post<PluginInstallResultDto>(`${serverPath(id)}/plugins/files`, { path, replace }),
+  installModrinthMod: installModrinth("mods"),
+  installModrinthPlugin: installModrinth("plugins"),
   /** What a catalog install would replace beyond the project's own copies; changes nothing. */
   previewModrinthInstall: (
     id: string,
     kind: "mod" | "plugin",
     body: { projectId: string; versionId: string; selectedDependencyProjectIds: string[]; reinstall: boolean },
-  ) =>
-    request<ExtensionReplacementPreviewDto>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/modrinth/preview`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+  ) => post<ExtensionReplacementPreviewDto>(`${extPath(id, kind)}/modrinth/preview`, body),
   /** What applying one offered update would replace besides its own file; changes nothing. */
   previewExtensionUpdate: (id: string, kind: "mod" | "plugin", update: ApplyExtensionUpdateDto) =>
-    request<ExtensionReplacementPreviewDto>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/updates/preview`, {
-      method: "POST",
-      body: JSON.stringify(update),
-    }),
+    post<ExtensionReplacementPreviewDto>(`${extPath(id, kind)}/updates/preview`, update),
   /** The logo a mod JAR embeds; only meaningful when the inventory reports `hasIcon`. */
   modIconUrl: (id: string, fileName: string, revision: string) =>
-    `${API_BASE}${serverPath(id)}/mods/icon?file=${encodeURIComponent(fileName)}&v=${encodeURIComponent(revision)}`,
-  extensionUpdates: (id: string) =>
-    request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates`),
+    `${API_BASE}${serverPath(id)}/mods/icon?file=${enc(fileName)}&v=${enc(revision)}`,
+  extensionUpdates: (id: string) => request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates`),
   /** Records the updates that were shown, by file and offered version; anything found since stays unread. */
   markExtensionUpdatesSeen: (id: string, updates: ExtensionUpdateSeenDto[]) =>
-    request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates/seen`, {
-      method: "POST",
-      body: JSON.stringify({ updates }),
-    }),
-  checkExtensionUpdates: (id: string) =>
-    request<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates/check`, { method: "POST" }),
+    post<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates/seen`, { updates }),
+  checkExtensionUpdates: (id: string) => post<ExtensionUpdatesDto>(`${serverPath(id)}/extension-updates/check`),
   applyExtensionUpdate: (id: string, kind: "mod" | "plugin", update: ApplyExtensionUpdateDto) =>
-    request<JobDto>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/updates`, {
-      method: "POST",
-      body: JSON.stringify(update),
-    }),
+    post<JobDto>(`${extPath(id, kind)}/updates`, update),
   /** Admits a confirmed snapshot in one request; each file gets its own job or error, in order. */
   applyExtensionUpdates: (id: string, kind: "mod" | "plugin", updates: ApplyExtensionUpdateDto[]) =>
-    request<{ results: ExtensionUpdateAdmissionDto[] }>(`${serverPath(id)}/${kind === "plugin" ? "plugins" : "mods"}/updates/batch`, {
-      method: "POST",
-      body: JSON.stringify({ updates }),
-    }),
-  modpackChanges: (id: string) =>
-    request<ModpackChangesDto>(`${serverPath(id)}/modpack/changes`),
+    post<{ results: ExtensionUpdateAdmissionDto[] }>(`${extPath(id, kind)}/updates/batch`, { updates }),
+  modpackChanges: (id: string) => request<ModpackChangesDto>(`${serverPath(id)}/modpack/changes`),
   playerAction: (
     id: string,
     name: string,
     action: "whitelist" | "unwhitelist" | "op" | "deop" | "ban" | "pardon" | "kick",
-  ) => request<PlayerDto>(
-    `${serverPath(id)}/players/${encodeURIComponent(name)}/${action}`,
-    { method: "POST" },
-  ),
+  ) => post<PlayerDto>(`${serverPath(id)}/players/${enc(name)}/${action}`),
 
   backups: (id: string) => request<BackupDto[]>(`${serverPath(id)}/backups`),
   backupSettings: (id: string) => request<BackupSettingsDto>(`${serverPath(id)}/backups/settings`),
-  saveBackupSettings: (id: string, excludedPaths: string[]) =>
-    request<BackupSettingsDto>(`${serverPath(id)}/backups/settings`, { method: "PUT", body: JSON.stringify({ excludedPaths }) }),
-  createBackup: (id: string) =>
-    request<JobDto>(`${serverPath(id)}/backups`, { method: "POST" }),
-  restoreBackup: (id: string, backupId: string) =>
-    request<JobDto>(`${serverPath(id)}/backups/${encodeURIComponent(backupId)}/restore`, {
-      method: "POST",
-    }),
-  pinBackup: (id: string, backupId: string, pinned: boolean) => request<void>(`${serverPath(id)}/backups/${encodeURIComponent(backupId)}/pin`, { method: "PUT", body: JSON.stringify({ pinned }) }),
-  deleteBackup: (id: string, backupId: string) =>
-    request<void>(`${serverPath(id)}/backups/${encodeURIComponent(backupId)}`, {
-      method: "DELETE",
-    }),
-  backupDownloadUrl: (id: string, backupId: string) =>
-    `${API_BASE}${serverPath(id)}/backups/${encodeURIComponent(backupId)}`,
+  saveBackupSettings: (id: string, excludedPaths: string[]) => put<BackupSettingsDto>(`${serverPath(id)}/backups/settings`, { excludedPaths }),
+  createBackup: (id: string) => post<JobDto>(`${serverPath(id)}/backups`),
+  restoreBackup: (id: string, backupId: string) => post<JobDto>(`${serverPath(id)}/backups/${enc(backupId)}/restore`),
+  pinBackup: (id: string, backupId: string, pinned: boolean) => put<void>(`${serverPath(id)}/backups/${enc(backupId)}/pin`, { pinned }),
+  deleteBackup: (id: string, backupId: string) => del(`${serverPath(id)}/backups/${enc(backupId)}`),
+  backupDownloadUrl: (id: string, backupId: string) => `${API_BASE}${serverPath(id)}/backups/${enc(backupId)}`,
 
-  runSchedule: (id: string, scheduleId: string) => request<void>(`${serverPath(id)}/schedules/${encodeURIComponent(scheduleId)}/run`, { method: "POST" }),
-  scheduleRuns: (id: string, scheduleId: string) => request<Array<{ id: string; startedAt: string; finishedAt?: string; result: string }>>(`${serverPath(id)}/schedules/${encodeURIComponent(scheduleId)}/runs`),
+  runSchedule: (id: string, scheduleId: string) => post<void>(`${serverPath(id)}/schedules/${enc(scheduleId)}/run`),
+  scheduleRuns: (id: string, scheduleId: string) =>
+    request<Array<{ id: string; startedAt: string; finishedAt?: string; result: string }>>(`${serverPath(id)}/schedules/${enc(scheduleId)}/runs`),
   schedules: (id: string) => request<ScheduleDto[]>(`${serverPath(id)}/schedules`),
-  createSchedule: (id: string, body: ScheduleWriteDto) =>
-    request<ScheduleDto>(`${serverPath(id)}/schedules`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  updateSchedule: (id: string, scheduleId: string, body: ScheduleWriteDto) =>
-    request<ScheduleDto>(`${serverPath(id)}/schedules/${encodeURIComponent(scheduleId)}`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-  toggleSchedule: (id: string, scheduleId: string, enabled: boolean) =>
-    request<void>(`${serverPath(id)}/schedules/${encodeURIComponent(scheduleId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ enabled }),
-    }),
-  deleteSchedule: (id: string, scheduleId: string) =>
-    request<void>(`${serverPath(id)}/schedules/${encodeURIComponent(scheduleId)}`, {
-      method: "DELETE",
-    }),
+  createSchedule: (id: string, body: ScheduleWriteDto) => post<ScheduleDto>(`${serverPath(id)}/schedules`, body),
+  updateSchedule: (id: string, scheduleId: string, body: ScheduleWriteDto) => put<ScheduleDto>(`${serverPath(id)}/schedules/${enc(scheduleId)}`, body),
+  toggleSchedule: (id: string, scheduleId: string, enabled: boolean) => patch<void>(`${serverPath(id)}/schedules/${enc(scheduleId)}`, { enabled }),
+  deleteSchedule: (id: string, scheduleId: string) => del(`${serverPath(id)}/schedules/${enc(scheduleId)}`),
 
-  recentConsole: (id: string) =>
-    request<ConsoleEventDto[]>(`${serverPath(id)}/console?latest=true&limit=6`),
-  consoleBacklog: (id: string, after = 0, limit = 2_000) =>
-    request<ConsoleEventDto[]>(
-      `${serverPath(id)}/console?after=${after}&limit=${limit}`,
-    ),
-  command: (id: string, command: string) =>
-    request<void>(`${serverPath(id)}/console`, {
-      method: "POST",
-      body: JSON.stringify({ command }),
-    }),
+  recentConsole: (id: string) => request<ConsoleEventDto[]>(`${serverPath(id)}/console?latest=true&limit=6`),
+  consoleBacklog: (id: string, after = 0, limit = 2_000) => request<ConsoleEventDto[]>(`${serverPath(id)}/console?after=${after}&limit=${limit}`),
+  command: (id: string, command: string) => post<void>(`${serverPath(id)}/console`, { command }),
   recovery: () => request<{ configured: boolean; intervalMinutes: number; points: Array<{ id: string; createdAt: string; size: number; verifiedAt?: string; replicatedAt?: string; error?: string; includesInstances?: boolean }> }>("/recovery"),
-  createRecovery: () => request<JobDto>("/recovery", { method: "POST" }),
-  recoveryDownloadUrl: (id: string) => `${API_BASE}/recovery/${encodeURIComponent(id)}/download`,
-  exportInstances: (selection: { all: boolean; serverIds?: string[] }) => request<JobDto>("/exports/instances", { method: "POST", body: JSON.stringify(selection) }),
-  exportServer: (id: string) => request<JobDto>(`${serverPath(id)}/export`, { method: "POST" }),
-  exportDownloadUrl: (id: string) => `${API_BASE}/exports/${encodeURIComponent(id)}/download`,
+  createRecovery: () => post<JobDto>("/recovery"),
+  recoveryDownloadUrl: (id: string) => `${API_BASE}/recovery/${enc(id)}/download`,
+  exportInstances: (selection: { all: boolean; serverIds?: string[] }) => post<JobDto>("/exports/instances", selection),
+  exportServer: (id: string) => post<JobDto>(`${serverPath(id)}/export`),
+  exportDownloadUrl: (id: string) => `${API_BASE}/exports/${enc(id)}/download`,
   jobs: () => request<JobDto[]>("/jobs"),
   incidents: () => request<IncidentDto[]>("/incidents"),
   audit: () => request<AuditEventDto[]>("/audit"),
-  cancelJob: (id: string) => request<JobDto>(`/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
-  retryJob: (id: string) => request<JobDto>(`/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" }),
-  recoverServer: (id: string) => request<{ recovered: boolean }>(`${serverPath(id)}/recover`, { method: "POST" }),
-  job: (id: string) => request<JobDto>(`/jobs/${encodeURIComponent(id)}`),
+  cancelJob: (id: string) => post<JobDto>(`/jobs/${enc(id)}/cancel`),
+  retryJob: (id: string) => post<JobDto>(`/jobs/${enc(id)}/retry`),
+  recoverServer: (id: string) => post<{ recovered: boolean }>(`${serverPath(id)}/recover`),
+  job: (id: string) => request<JobDto>(`/jobs/${enc(id)}`),
 }

@@ -21,27 +21,18 @@ public sealed class ModpackServiceTests : IDisposable
     [Fact]
     public async Task Installed_pack_starts_clean_and_reports_modified_removed_and_added_mods_only()
     {
-        var options = new PanelOptions
+        var (options, paths) = TestSupport.CreatePaths(_root, o =>
         {
-            DataDirectory = Path.Combine(_root, "data"),
-            ConfigDirectory = Path.Combine(_root, "config"),
-            MaxUploadBytes = 10 * 1024 * 1024,
-            MaxExtractedBytes = 10 * 1024 * 1024
-        };
-        var paths = new PanelPaths(options);
-        paths.EnsureCreated();
-        var dbOptions = new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(_root, "state.db")}").Options;
-        IDbContextFactory<StateDbContext> factory = new TestStateDbContextFactory(dbOptions);
+            o.MaxUploadBytes = 10 * 1024 * 1024;
+            o.MaxExtractedBytes = 10 * 1024 * 1024;
+        });
+        IDbContextFactory<StateDbContext> factory = TestDbFactory<StateDbContext>.State(Path.Combine(_root, "state.db"));
         await using (var db = await factory.CreateDbContextAsync())
             await db.Database.EnsureCreatedAsync();
 
         var mod = "mod-content"u8.ToArray();
         var client = new ValidatedDownloadClient(new StubHttpClientFactory(
-            new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new ByteArrayContent(mod)
-            })));
+            new DelegateHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(mod) })));
         var modrinth = new ModrinthService(client, paths, factory);
         var service = new ModpackService(paths, new SafePathResolver(), Options.Create(options),
             client, modrinth, factory);
@@ -165,25 +156,16 @@ public sealed class ModpackServiceTests : IDisposable
 
     private async Task<(ModpackService Service, IDbContextFactory<StateDbContext> Factory)> CreateServiceAsync()
     {
-        var options = new PanelOptions
+        var (options, paths) = TestSupport.CreatePaths(Path.Combine(_root, Guid.NewGuid().ToString("N")), o =>
         {
-            DataDirectory = Path.Combine(_root, Guid.NewGuid().ToString("N"), "data"),
-            ConfigDirectory = Path.Combine(_root, Guid.NewGuid().ToString("N"), "config"),
-            MaxUploadBytes = 10 * 1024 * 1024,
-            MaxExtractedBytes = 10 * 1024 * 1024
-        };
-        var paths = new PanelPaths(options);
-        paths.EnsureCreated();
-        var dbOptions = new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(paths.Data, "state.db")}").Options;
-        IDbContextFactory<StateDbContext> factory = new TestStateDbContextFactory(dbOptions);
+            o.MaxUploadBytes = 10 * 1024 * 1024;
+            o.MaxExtractedBytes = 10 * 1024 * 1024;
+        });
+        IDbContextFactory<StateDbContext> factory = TestDbFactory<StateDbContext>.State(paths.StateDatabase);
         await using (var db = await factory.CreateDbContextAsync())
             await db.Database.EnsureCreatedAsync();
         var client = new ValidatedDownloadClient(new StubHttpClientFactory(
-            new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new ByteArrayContent("mod"u8.ToArray())
-            })));
+            new DelegateHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent("mod"u8.ToArray()) })));
         return (new(paths, new SafePathResolver(), Options.Create(options), client,
             new ModrinthService(client, paths, factory), factory), factory);
     }
@@ -227,44 +209,8 @@ public sealed class ModpackServiceTests : IDisposable
         })!.AsObject();
     }
 
-    private static byte[] CreatePack(string manifest)
-    {
-        using var output = new MemoryStream();
-        using (var archive = new ZipArchive(output, ZipArchiveMode.Create, true))
-        {
-            Write(archive, "modrinth.index.json", manifest);
-            Write(archive, "overrides/config/example.cfg", "enabled=true");
-        }
-        return output.ToArray();
-    }
+    private static byte[] CreatePack(string manifest) =>
+        TestArchives.CreateTextZipBytes(("modrinth.index.json", manifest), ("overrides/config/example.cfg", "enabled=true"));
 
-    private static void Write(ZipArchive archive, string path, string value)
-    {
-        var entry = archive.CreateEntry(path);
-        using var writer = new StreamWriter(entry.Open());
-        writer.Write(value);
-    }
-
-    public void Dispose()
-    {
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
-    }
-
-    private sealed class TestStateDbContextFactory(DbContextOptions<StateDbContext> options)
-        : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-    }
-
-    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(handler, false);
-    }
-
-    private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> response) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(response(request));
-    }
+    public void Dispose() => TestSupport.CleanupDirectory(_root);
 }

@@ -92,42 +92,22 @@ public sealed class ServerIconService(
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Server");
         EnsureStableState(server, processStatus.IsRunning(id));
         var destination = IconPath(id);
-        var existed = File.Exists(destination);
         var directory = Path.GetDirectoryName(destination)!;
-        Directory.CreateDirectory(directory);
         var nonce = Guid.NewGuid().ToString("N");
         var temporary = Path.Combine(directory, $".server-icon.{nonce}.tmp");
         var rollback = Path.Combine(directory, $".server-icon.{nonce}.rollback");
-        var activated = false;
-        var committed = false;
-        try
-        {
-            await File.WriteAllBytesAsync(temporary, bytes, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (existed) File.Replace(temporary, destination, rollback);
-            else File.Move(temporary, destination);
-            activated = true;
-            server.IconRevision = revision;
-            server.RestartRequired |= server.State == ServerState.Running;
-            server.UpdatedAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(CancellationToken.None);
-            committed = true;
-        }
-        finally
-        {
-            if (activated && !committed)
+        await DurableFile.ReplaceWithCommitAsync(
+            destination, temporary, rollback, File.Exists(destination),
+            "The prior server icon rollback file is missing.",
+            token => File.WriteAllBytesAsync(temporary, bytes, token),
+            async () =>
             {
-                if (existed)
-                {
-                    if (!File.Exists(rollback)) throw new IOException("The prior server icon rollback file is missing.");
-                    if (File.Exists(destination)) File.Replace(rollback, destination, null);
-                    else File.Move(rollback, destination);
-                }
-                else if (File.Exists(destination)) File.Delete(destination);
-            }
-            if (File.Exists(temporary)) File.Delete(temporary);
-            if (File.Exists(rollback)) File.Delete(rollback);
-        }
+                server.IconRevision = revision;
+                server.RestartRequired |= server.State == ServerState.Running;
+                server.UpdatedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync(CancellationToken.None);
+            },
+            cancellationToken);
         return new(revision);
     }
 

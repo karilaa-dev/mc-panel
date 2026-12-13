@@ -74,7 +74,7 @@ public sealed partial class ApiValidationRegressionTests
         using (var stale = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/velocity", JsonSerializer.Serialize(request, JsonSerializerOptions.Web)))
             await AssertProblemAsync(stale, HttpStatusCode.Conflict, "CONFIGURATION_CHANGED");
 
-        var current = await _client.GetFromJsonAsync<VelocityConfigurationDto>($"/api/v1/servers/{_serverId}/velocity");
+        var current = await _client!.GetFromJsonAsync<VelocityConfigurationDto>($"/api/v1/servers/{_serverId}/velocity");
         using (var taken = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/velocity",
                    JsonSerializer.Serialize(request with { ExpectedRevision = current!.Revision, Port = 32_200 }, JsonSerializerOptions.Web)))
             await AssertProblemAsync(taken, HttpStatusCode.Conflict, "PORT_IN_USE");

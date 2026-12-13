@@ -1,22 +1,18 @@
 // All API requests use fixtures. Run against Vite or the installed panel.
 // MCPANEL_WEB_URL=http://127.0.0.1:6050 node scripts/check-gate-settings.mjs
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
 import { defaultGateClassicConfiguration } from '../src/lib/contracts.ts';
+import { assertFitsViewport, baseUrl, createEvidenceDir, defaultAuthPayload, openFixturePage, serverFixture, withBrowser } from './browser-harness.mjs';
 
-const base = process.env.MCPANEL_WEB_URL || 'http://127.0.0.1:5173';
-const evidence = await mkdtemp(join(tmpdir(), 'mcpanel-gate-settings-'));
-const server = { id:'gate',name:'Edge Gate',kind:'Gate',version:'0.71.1',state:'Stopped',port:25565,memoryMb:2048,playerCount:0,maxPlayers:20,cpuPercent:0,memoryUsedMb:0,uptimeSeconds:0,restartRequired:false,startOnBoot:false };
+const base = baseUrl();
+const evidence = await createEvidenceDir('mcpanel-gate-settings-');
+const server = serverFixture({ id:'gate',name:'Edge Gate',kind:'Gate',version:'0.71.1',memoryMb:2048 });
 const lobby = {...server,id:'lobby',name:'Lobby',kind:'Paper',port:25566};
 const survival = {...lobby,id:'survival',name:'Survival',port:25567};
-const browser = await chromium.launch({ executablePath: process.env.MCPANEL_CHROMIUM_PATH || undefined });
-try {
+await withBrowser(async (browser) => {
   for (const [theme,width,height] of [['light',1440,1000],['dark',1440,1000],['dark',390,844]]) {
-    const page = await browser.newPage({viewport:{width,height}});
-    const errors = [];
+    const { page, errors } = await openFixturePage(browser, { theme, width, height, captureBaseUiErrors: true });
     const saves = [];
     let gate = {
       serverId:'gate',installation:{installed:true,version:'0.71.1',latestVersion:'0.73.0',updateAvailable:true},
@@ -24,9 +20,6 @@ try {
       configuration:{mode:'Classic',defaultServerId:'lobby',backendServerIds:['lobby'],externalBackends:[],backendHostnames:{lobby:'lobby.example.com'},classicForwardingMode:'Velocity',hasVelocitySecret:true,hasBungeeGuardSecret:false,revision:'1',configurationDirty:false,listenerPort:25565,startOnBoot:false,crashRecovery:true,memoryMb:2048,classic:{...defaultGateClassicConfiguration}},
       routes:[{serverId:'lobby',serverName:'Lobby',backendAddress:'127.0.0.1:25566',publicHost:'lobby.example.com',routeKind:'Direct',backendKind:'Managed'}],warnings:[],
     };
-    page.on('pageerror',error=>errors.push(error.message));
-    page.on('console',message=>{ if(message.type()==='error' && message.text().startsWith('Base UI:')) errors.push(message.text()); });
-    await page.addInitScript(theme=>localStorage.setItem('theme',theme),theme);
     await page.route('**/api/v1/**',async route=>{
       const req=route.request(), path=new URL(req.url()).pathname.replace('/api/v1','');
       if(req.method()==='POST' && path.endsWith('/check-backends')) return route.fulfill({json:[]});
@@ -36,19 +29,14 @@ try {
         return route.fulfill({json:gate});
       }
       assert.equal(req.method(),'GET',`Unexpected mutation: ${path}`);
-      let body=[];
-      if(path==='/auth/status') body={authenticated:true,setupRequired:false};
-      else if(path==='/auth/antiforgery') body={token:'fixture-token'};
-      else if(path==='/servers') body=[server,lobby,survival];
+      let body = defaultAuthPayload(path) ?? [];
+      if(path==='/servers') body=[server,lobby,survival];
       else if(path==='/servers/gate') body=server;
       else if(path==='/servers/gate/gate') body=gate;
       else if(path==='/catalog/gate') body=['0.73.0','0.71.1'];
-      else if(path==='/system/status') body={cpuPercent:5,memoryUsedBytes:1e9,memoryTotalBytes:8e9,diskUsedBytes:2e9,diskTotalBytes:1e11,samples:[]};
-      else if(path==='/system/settings') body={keepServersRunningOnPanelStop:true,globalServerHost:'localhost',revision:'1'};
       await route.fulfill({json:body});
     });
-    const fits=async label=>assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`${label} overflows at ${width}px`);
-    const shot=async name=>{await fits(name);await page.screenshot({path:join(evidence,`${name}-${theme}-${width}.png`),fullPage:true});};
+    const shot=async name=>{await assertFitsViewport(page,`${name} overflows at ${width}px`);await page.screenshot({path:join(evidence,`${name}-${theme}-${width}.png`),fullPage:true});};
     await page.goto(base+'/servers/gate/backends');
     await page.getByRole('radio',{name:'Default backend for Lobby',exact:true}).waitFor();
     assert.ok(await page.getByRole('radio',{name:'Default backend for Lobby',exact:true}).isChecked());
@@ -113,4 +101,4 @@ try {
     await page.close();
   }
   console.log(`Screenshots: ${evidence}`);
-} finally {await browser.close();}
+});

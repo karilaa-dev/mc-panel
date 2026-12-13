@@ -5,7 +5,6 @@ import {
   Suspense,
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -20,10 +19,10 @@ import {
   backupExclusionPathError,
   exclusionState,
   MAX_BACKUP_EXCLUSIONS,
-  normalizeExcludedPaths,
   removeExcludedPath,
   toggleExcludedPath,
 } from "@/lib/backup-exclusions"
+import { formatBytes, formatDate } from "@/lib/format"
 import { imageFileType } from "@/lib/image-file"
 import { isConsoleError } from "@/lib/terminal-format"
 import { toast } from "@/lib/toast"
@@ -40,7 +39,7 @@ import { useRetained } from "@/hooks/use-retained"
 import { HintButton, SwitchField } from "@/components/controls"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePluginFileInstall } from "@/hooks/use-plugin-file-install"
-import { useSaveBackupSettings } from "@/hooks/use-save-backup-settings"
+import { useBackupSettings, useSaveBackupSettings } from "@/hooks/use-save-backup-settings"
 import { ExtensionReplaceDialog } from "@/components/extension-replace-dialog"
 import { BackupExclusionsModal } from "@/components/backup-exclusions-picker"
 import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
@@ -60,17 +59,6 @@ type ConsolePhase = keyof typeof consolePhaseLabels
 
 const TerminalView = lazy(() => import("@/components/terminal-view").then((module) => ({ default: module.TerminalView })))
 const CodeEditor = lazy(() => import("@/components/code-editor").then((module) => ({ default: module.CodeEditor })))
-
-const formatBytes = (value: number) => {
-  if (value < 1024) return `${value} B`
-  if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KiB`
-  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MiB`
-  return `${(value / 1024 ** 3).toFixed(1)} GiB`
-}
-
-const formatDate = (value?: string) => value
-  ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value))
-  : "Never"
 
 const initialConnectionRetryDelays = [0, 2_000, 5_000, 10_000] as const
 
@@ -341,15 +329,7 @@ function ServerFiles({ serverId }: { serverId: string }) {
   const files = useQuery({ queryKey, queryFn: () => api.files(serverId, path) })
   const isGate = server.data?.kind === "Gate"
   const supportsBackups = Boolean(server.data && server.data.kind !== "Gate")
-  const backupSettings = useQuery({
-    queryKey: ["backup-settings", serverId],
-    queryFn: () => api.backupSettings(serverId),
-    enabled: supportsBackups,
-  })
-  const excludedPaths = useMemo(
-    () => normalizeExcludedPaths(backupSettings.data?.excludedPaths ?? []),
-    [backupSettings.data?.excludedPaths],
-  )
+  const { query: backupSettings, excludedPaths } = useBackupSettings(serverId, supportsBackups)
   const { mutation: saveExclusions, saving: savingExclusions } = useSaveBackupSettings(serverId, {
     onError: (error) => toast.error(error.message),
   })
@@ -823,11 +803,7 @@ function PlayerListTab({ title, description, players, addLabel, removeLabel, add
 
 function BackupExclusionsSection({ serverId }: { serverId: string }) {
   const [pickerOpen, setPickerOpen] = useState(false)
-  const settings = useQuery({ queryKey: ["backup-settings", serverId], queryFn: () => api.backupSettings(serverId) })
-  const excludedPaths = useMemo(
-    () => normalizeExcludedPaths(settings.data?.excludedPaths ?? []),
-    [settings.data?.excludedPaths],
-  )
+  const { query: settings, excludedPaths } = useBackupSettings(serverId)
   const { mutation: remove, saving } = useSaveBackupSettings(serverId, {
     onError: (error) => toast.error(error.message),
   })

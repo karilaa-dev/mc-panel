@@ -480,26 +480,24 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
             LoaderVersion: loader.Version, InstallerVersion: installer.Version, Experimental: !game.Stable || !loader.Stable || !installer.Stable);
     }
 
-    private async Task<InstallPlan> ResolveForgeAsync(string version, string? requestedLoader, bool includeExperimental, CancellationToken cancellationToken)
-    {
-        var builds = await GetForgeBuildsAsync(cancellationToken);
-        var build = SelectLoaderBuild(builds, version, requestedLoader, includeExperimental, "Forge");
-        var uri = ForgeInstallerUri(version, build.Version);
-        var sha1 = await ReadSha1Async(uri.ToString(), cancellationToken);
-        var mojang = await GetMojangVersionAsync(version, cancellationToken);
-        return new InstallPlan(ServerKind.Forge, version, mojang.RequiredJava,
-            new DownloadArtifact(uri, "sha1", sha1, null, Path.GetFileName(uri.LocalPath)),
-            LoaderVersion: build.Version, Experimental: build.Experimental);
-    }
+    private Task<InstallPlan> ResolveForgeAsync(string version, string? requestedLoader, bool includeExperimental, CancellationToken cancellationToken) =>
+        ResolveModLoaderAsync(ServerKind.Forge, "Forge", version, requestedLoader, includeExperimental,
+            GetForgeBuildsAsync, b => ForgeInstallerUri(version, b.Version), cancellationToken);
 
-    private async Task<InstallPlan> ResolveNeoForgeAsync(string version, string? requestedLoader, bool includeExperimental, CancellationToken cancellationToken)
+    private Task<InstallPlan> ResolveNeoForgeAsync(string version, string? requestedLoader, bool includeExperimental, CancellationToken cancellationToken) =>
+        ResolveModLoaderAsync(ServerKind.NeoForge, "NeoForge", version, requestedLoader, includeExperimental,
+            GetNeoForgeBuildsAsync, b => NeoForgeInstallerUri(b.Version), cancellationToken);
+
+    private async Task<InstallPlan> ResolveModLoaderAsync(
+        ServerKind kind, string label, string version, string? requestedLoader, bool includeExperimental,
+        Func<CancellationToken, Task<IReadOnlyDictionary<string, IReadOnlyList<LoaderBuildDto>>>> fetchBuilds, Func<LoaderBuildDto, Uri> installerUri, CancellationToken cancellationToken)
     {
-        var builds = await GetNeoForgeBuildsAsync(cancellationToken);
-        var build = SelectLoaderBuild(builds, version, requestedLoader, includeExperimental, "NeoForge");
-        var uri = NeoForgeInstallerUri(build.Version);
+        var builds = await fetchBuilds(cancellationToken);
+        var build = SelectLoaderBuild(builds, version, requestedLoader, includeExperimental, label);
+        var uri = installerUri(build);
         var sha1 = await ReadSha1Async(uri.ToString(), cancellationToken);
         var mojang = await GetMojangVersionAsync(version, cancellationToken);
-        return new InstallPlan(ServerKind.NeoForge, version, mojang.RequiredJava,
+        return new InstallPlan(kind, version, mojang.RequiredJava,
             new DownloadArtifact(uri, "sha1", sha1, null, Path.GetFileName(uri.LocalPath)),
             LoaderVersion: build.Version, Experimental: build.Experimental);
     }

@@ -228,7 +228,7 @@ public sealed class ValidatedDownloadClientTests : IDisposable
 
     private string Destination() => Path.Combine(_root, "artifact-" + Guid.NewGuid().ToString("N") + ".jar");
 
-    private static ValidatedDownloadClient Client(HttpMessageHandler handler) => new(new StubFactory(handler));
+    private static ValidatedDownloadClient Client(HttpMessageHandler handler) => new(new StubHttpClientFactory(handler));
 
     private static DownloadArtifact Artifact(string algorithm, string hash, long? size = null) =>
         new(new Uri("https://piston-data.mojang.com/server.jar"), algorithm, hash, size, "server.jar");
@@ -238,11 +238,6 @@ public sealed class ValidatedDownloadClientTests : IDisposable
     private static HttpResponseMessage Response(byte[] content) => Response(new ByteArrayContent(content));
 
     private static HttpResponseMessage Response(HttpContent content) => new(HttpStatusCode.OK) { Content = content };
-
-    private sealed class StubFactory(HttpMessageHandler handler) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
-    }
 
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> response) : HttpMessageHandler
     {

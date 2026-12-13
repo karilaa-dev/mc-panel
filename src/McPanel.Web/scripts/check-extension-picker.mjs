@@ -1,17 +1,14 @@
 // Run against a local Vite server or installed panel. All API traffic uses fixtures.
 // MCPANEL_WEB_URL=http://127.0.0.1:5173 node scripts/check-extension-picker.mjs
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
+import { assertFitsViewport, baseUrl, createEvidenceDir, defaultAuthPayload, openFixturePage, rectSvg, serverFixture, withBrowser } from './browser-harness.mjs';
 
-const base = process.env.MCPANEL_WEB_URL || 'http://127.0.0.1:5173';
-const evidence = process.env.MCPANEL_EVIDENCE_DIR || await mkdtemp(join(tmpdir(), 'mcpanel-extension-picker-'));
-const browser = await chromium.launch({ executablePath: process.env.MCPANEL_CHROMIUM_PATH || undefined });
+const base = baseUrl();
+const evidence = await createEvidenceDir('mcpanel-extension-picker-');
 const servers = {
-  fabric: { id: 'fabric', name: 'Fabric survival', iconRevision: null, kind: 'Fabric', version: '26.3', state: 'Stopped', port: 25565, memoryMb: 4096, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0, restartRequired: false, startOnBoot: false },
-  proxy: { id: 'proxy', name: 'Proxy', iconRevision: null, kind: 'Velocity', version: '3.4.0', state: 'Stopped', port: 25577, memoryMb: 1024, playerCount: 0, maxPlayers: 0, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0, restartRequired: false, startOnBoot: false },
+  fabric: serverFixture({ id: 'fabric', name: 'Fabric survival', kind: 'Fabric', version: '26.3' }),
+  proxy: serverFixture({ id: 'proxy', name: 'Proxy', kind: 'Velocity', version: '3.4.0', port: 25577, memoryMb: 1024, maxPlayers: 0 }),
 };
 const catalog = { vanilla: ['26.3'], paper: ['26.3'], fabric: ['26.3'], forge: [], neoForge: [], paperBuilds: {}, fabricLoaders: [], fabricInstallers: [], forgeBuilds: {}, neoForgeBuilds: {}, fetchedAt: '2026-11-29T00:00:00Z' };
 const project = (id, title, author, type, categories) => ({ id, slug: id, title, description: `${title} fixture.`, projectType: type, author, iconUrl: `https://cdn.modrinth.com/data/${id}/icon.png`, downloads: 79_400_000, versions: ['26.3'], categories, featuredGalleryUrl: null, followers: 3500, modifiedAt: '2026-11-27T00:00:00Z' });
@@ -27,7 +24,6 @@ const versions = {
 };
 // Rectangular icons with marked corners: a wide one for the mod and a tall one for the plugin, so a
 // cover crop would cut the marks off. Contain-fit must show each whole.
-const rectSvg = (width, height) => `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="${width}" height="${height}" fill="#0b7285"/><rect width="12" height="12" fill="#fff"/><rect x="${width - 12}" y="${height - 12}" width="12" height="12" fill="#ffd43b"/></svg>`;
 const icons = { geckolib: rectSvg(160, 64), voicechat: rectSvg(48, 120) };
 
 async function open(page, serverId, kind, title) {
@@ -68,23 +64,18 @@ async function assertIconFits(dialog) {
   assert.ok(Math.max(...fit.drawn) >= 39.5, 'The long side fills the box');
 }
 
-try {
+await withBrowser(async (browser) => {
   for (const [theme, width, height] of [['dark', 1440, 900], ['light', 1440, 900], ['dark', 390, 844]]) {
-    const page = await browser.newPage({ viewport: { width, height } });
-    const errors = [];
+    const { page, errors } = await openFixturePage(browser, { theme, width, height });
     const installs = [];
     const previews = [];
-    page.on('pageerror', error => errors.push(error.message));
-    await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
     await page.route('https://cdn.modrinth.com/**', route => route.fulfill({ contentType: 'image/svg+xml', body: icons[new URL(route.request().url()).pathname.split('/')[2]] ?? rectSvg(64, 64) }));
     await page.route('**/api/v1/**', async route => {
       const req = route.request();
       const url = new URL(req.url());
       const p = url.pathname.replace('/api/v1', '');
-      let body = [];
-      if (p === '/auth/status') body = { authenticated: true, setupRequired: false };
-      else if (p === '/auth/antiforgery') body = { token: 'test-token' };
-      else if (p === '/servers') body = Object.values(servers);
+      let body = defaultAuthPayload(p) ?? [];
+      if (p === '/servers') body = Object.values(servers);
       else if (p === '/servers/fabric') body = servers.fabric;
       else if (p === '/servers/proxy') body = servers.proxy;
       else if (p.endsWith('/extension-updates')) body = { folder: p.includes('proxy') ? 'plugins' : 'mods', available: 0, unseen: 0, pending: 0, checkedAt: null };
@@ -147,11 +138,9 @@ try {
     await dialog.waitFor({ state: 'hidden' });
     assert.deepEqual(installs.at(-1), { projectId: 'geckolib', versionId: 'gecko-557h', selectedDependencyProjectIds: [], reinstall: false,
       projectCopies: [{ fileName: 'geckolib-fabric-5.5.7.jar', sha512: 'sha-installed-gecko', incomingSha512: 'sha-gecko-557h' }] });
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'No horizontal page scroll');
+    await assertFitsViewport(page, 'No horizontal page scroll', 1);
     assert.deepEqual(errors, []);
     await page.close();
   }
   console.log(`Extension picker views passed. Screenshots: ${evidence}`);
-} finally {
-  await browser.close();
-}
+});

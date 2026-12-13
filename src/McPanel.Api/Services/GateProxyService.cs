@@ -52,13 +52,19 @@ public sealed class GateReleaseService(ValidatedDownloadClient downloads, PanelP
     public async Task<GateRelease> LatestAsync(CancellationToken cancellationToken) =>
         (await ListAsync(cancellationToken))[0];
 
+    private static string? NormalizeStableVersion(string? version)
+    {
+        var normalized = version?.Trim().TrimStart('v');
+        return !string.IsNullOrWhiteSpace(normalized) && Regex.IsMatch(normalized, @"^[0-9]+\.[0-9]+\.[0-9]+$", RegexOptions.CultureInvariant)
+            ? normalized : null;
+    }
+
     public async Task<GateRelease> ResolveAsync(string? version, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(version) || version == "Latest") return await LatestAsync(cancellationToken);
-        version = version.Trim().TrimStart('v');
-        if (!Regex.IsMatch(version, @"^[0-9]+\.[0-9]+\.[0-9]+$", RegexOptions.CultureInvariant))
-            throw PanelProblems.Validation("Choose a stable Gate version from the release list.");
-        return (await ListAsync(cancellationToken)).FirstOrDefault(x => x.Version == version)
+        var normalized = NormalizeStableVersion(version)
+            ?? throw PanelProblems.Validation("Choose a stable Gate version from the release list.");
+        return (await ListAsync(cancellationToken)).FirstOrDefault(x => x.Version == normalized)
             ?? throw new PanelException(400, "GATE_VERSION_UNAVAILABLE", "The selected Gate version has no complete stable release for this host. Refresh the release list.");
     }
 
@@ -82,8 +88,7 @@ public sealed class GateReleaseService(ValidatedDownloadClient downloads, PanelP
             foreach (var release in document.RootElement.EnumerateArray())
             {
                 if (release.GetProperty("draft").GetBoolean() || release.GetProperty("prerelease").GetBoolean()) continue;
-                var version = release.GetProperty("tag_name").GetString()?.TrimStart('v');
-                if (string.IsNullOrWhiteSpace(version) || !Regex.IsMatch(version, @"^[0-9]+\.[0-9]+\.[0-9]+$", RegexOptions.CultureInvariant)) continue;
+                if (NormalizeStableVersion(release.GetProperty("tag_name").GetString()) is not { } version) continue;
                 var expectedName = $"gate_{version}_linux_{architecture}";
                 var assets = release.GetProperty("assets").EnumerateArray().ToList();
                 var binary = assets.SingleOrDefault(x => x.GetProperty("name").GetString() == expectedName);
@@ -210,18 +215,8 @@ public sealed class GateReleaseService(ValidatedDownloadClient downloads, PanelP
     }
 
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
-    internal static async Task AtomicJsonAsync<T>(string destination, T value, CancellationToken cancellationToken)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(value, JsonOptions), cancellationToken);
-            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temporary, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            File.Move(temporary, destination, true);
-        }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
-    }
+    internal static Task AtomicJsonAsync<T>(string destination, T value, CancellationToken cancellationToken) =>
+        DurableFile.WriteAtomicJsonAsync(destination, value, JsonOptions, cancellationToken, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 }
 
 public sealed class GateConfigurationService(PanelPaths paths)
@@ -338,18 +333,13 @@ public sealed class GateConfigurationService(PanelPaths paths)
         if (value.ProxyProtocolTrustedProxies.Count > 64)
             throw InvalidConfig("At most 64 trusted PROXY protocol networks can be configured.");
         foreach (var network in value.ProxyProtocolTrustedProxies) ValidateNetwork(network);
-        if (value.SessionServerUrl is { } session &&
-            (!Uri.TryCreate(session, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || session.Length > 2048))
-            throw InvalidConfig("The custom session server must be an absolute HTTP or HTTPS URL.");
+        ValidateOptionalHttpUrl(value.SessionServerUrl, "The custom session server must be an absolute HTTP or HTTPS URL.");
         if (value.ViaMode is not ("subprocess" or "embedded"))
             throw InvalidConfig("Via mode must be subprocess or embedded.");
         if (value.ViaBind is { } bind) ValidateHostPort(bind, allowZeroPort: true, "Via bind");
-        foreach (var (text, name) in new[]
-        {
+        ValidateBoundedStrings(
             (value.ViaLibraryPath, "Via library path"), (value.ViaBinaryPath, "Via binary path"),
-            (value.ViaVersion, "Via version"), (value.ViaMirror, "Via mirror")
-        })
-            if (text?.Length > 2048) throw InvalidConfig($"{name} is too long.");
+            (value.ViaVersion, "Via version"), (value.ViaMirror, "Via mirror"));
         ValidateHostPort(value.BedrockGeyserListenAddress, allowZeroPort: false, "Bedrock Geyser listen address");
         if (!value.BedrockUsernameFormat.Contains("%s", StringComparison.Ordinal) || value.BedrockUsernameFormat.Length > 64)
             throw InvalidConfig("The Bedrock username format must contain %s and use at most 64 characters.");
@@ -359,22 +349,17 @@ public sealed class GateConfigurationService(PanelPaths paths)
             throw InvalidConfig("The managed Bedrock engine must be geyserlite or java.");
         if (value.BedrockManagedMode is not ("subprocess" or "embedded"))
             throw InvalidConfig("The managed Geyserlite mode must be subprocess or embedded.");
-        if (value.BedrockManagedJarUrl is { } jarUrl &&
-            (!Uri.TryCreate(jarUrl, UriKind.Absolute, out var jarUri) || jarUri.Scheme is not ("http" or "https") || jarUrl.Length > 2048))
-            throw InvalidConfig("The managed Geyser JAR URL must be an absolute HTTP or HTTPS URL.");
+        ValidateOptionalHttpUrl(value.BedrockManagedJarUrl, "The managed Geyser JAR URL must be an absolute HTTP or HTTPS URL.");
         if (string.IsNullOrWhiteSpace(value.BedrockManagedDataDirectory) ||
             string.IsNullOrWhiteSpace(value.BedrockManagedJavaPath))
             throw InvalidConfig("The managed Geyser data directory and Java path are required.");
-        foreach (var (text, name) in new[]
-        {
+        ValidateBoundedStrings(
             (value.BedrockManagedDataDirectory, "Managed Geyser data directory"),
             (value.BedrockManagedJavaPath, "Managed Geyser Java path"),
             (value.BedrockManagedLibraryPath, "Managed Geyserlite library path"),
             (value.BedrockManagedBinaryPath, "Managed Geyserlite binary path"),
             (value.BedrockManagedMirror, "Managed Geyserlite mirror"),
-            (value.BedrockManagedVersion, "Managed Geyserlite version")
-        })
-            if (text?.Length > 2048) throw InvalidConfig($"{name} is too long.");
+            (value.BedrockManagedVersion, "Managed Geyserlite version"));
         if (value.BedrockManagedExtraArguments.Count > 64 || value.BedrockManagedExtraArguments.Any(x => x.Length > 1024 || x.Contains('\0')))
             throw InvalidConfig("Managed Geyser accepts at most 64 extra arguments of 1024 characters each.");
         try
@@ -444,8 +429,6 @@ public sealed class GateConfigurationService(PanelPaths paths)
         }
         catch (ArgumentException) { throw InvalidAddress(); }
     }
-
-    public static string? NormalizePublicHost(string? input) => NormalizeHost(input);
 
     // Missing entries preserve existing advertised-address routes. An explicit null removes a route.
     public static Dictionary<Guid, string?> BackendHostnames(GateSettingsEntity settings) =>
@@ -662,16 +645,8 @@ public sealed class GateConfigurationService(PanelPaths paths)
         proxy["readTimeout"] = value.ReadTimeout;
         proxy["quota"] = new JsonObject
         {
-            ["connections"] = new JsonObject
-            {
-                ["enabled"] = value.ConnectionsQuotaEnabled, ["ops"] = value.ConnectionsQuotaOps,
-                ["burst"] = value.ConnectionsQuotaBurst, ["maxEntries"] = value.ConnectionsQuotaMaxEntries
-            },
-            ["logins"] = new JsonObject
-            {
-                ["enabled"] = value.LoginsQuotaEnabled, ["ops"] = value.LoginsQuotaOps,
-                ["burst"] = value.LoginsQuotaBurst, ["maxEntries"] = value.LoginsQuotaMaxEntries
-            }
+            ["connections"] = QuotaJson(value.ConnectionsQuotaEnabled, value.ConnectionsQuotaOps, value.ConnectionsQuotaBurst, value.ConnectionsQuotaMaxEntries),
+            ["logins"] = QuotaJson(value.LoginsQuotaEnabled, value.LoginsQuotaOps, value.LoginsQuotaBurst, value.LoginsQuotaMaxEntries)
         };
         proxy["packetLimiter"] = new JsonObject
         {
@@ -819,6 +794,24 @@ public sealed class GateConfigurationService(PanelPaths paths)
 
     private static PanelException InvalidAddress() =>
         new(400, "CONNECTION_ADDRESS_INVALID", "Enter a hostname, IP address, or Minecraft join address without a scheme or path.");
+    private static JsonObject QuotaJson(bool enabled, double ops, int burst, int maxEntries) => new()
+    {
+        ["enabled"] = enabled, ["ops"] = ops, ["burst"] = burst, ["maxEntries"] = maxEntries
+    };
+
+    private static void ValidateOptionalHttpUrl(string? value, string message)
+    {
+        if (value is not null &&
+            (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || value.Length > 2048))
+            throw InvalidConfig(message);
+    }
+
+    private static void ValidateBoundedStrings(params (string? Text, string Name)[] fields)
+    {
+        foreach (var (text, name) in fields)
+            if (text?.Length > 2048) throw InvalidConfig($"{name} is too long.");
+    }
+
     private static PanelException InvalidConfig(string message) => new(400, "GATE_CONFIG_INVALID", message);
 }
 
@@ -861,12 +854,8 @@ public sealed class GateProxyService(
         var gate = await RequireGateAsync(db, serverId, cancellationToken);
         var settings = await SettingsAsync(db, serverId, cancellationToken);
         if (db.ChangeTracker.HasChanges()) await db.SaveChangesAsync(cancellationToken);
-        var backendIds = await db.GateBackends.Where(x => x.GateServerId == serverId).Select(x => x.BackendServerId).ToListAsync(cancellationToken);
-        var backends = await db.Servers.AsNoTracking().Where(x => backendIds.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
-        var externalBackends = await db.GateExternalBackends.AsNoTracking().Where(x => x.GateServerId == serverId)
-            .OrderBy(x => x.Name).ToListAsync(cancellationToken);
-        var panel = await db.PanelSettings.AsNoTracking().SingleAsync(x => x.Id == 1, cancellationToken);
-        var generated = await configuration.GenerateAsync(gate, settings, backends, panel.GlobalServerHost, cancellationToken, externalBackends);
+        var (backendIds, backends, externalBackends, globalHost) = await LoadGateInputsAsync(db, serverId, orderExternal: true, asNoTracking: true, cancellationToken);
+        var generated = await configuration.GenerateAsync(gate, settings, backends, globalHost, cancellationToken, externalBackends);
         var installed = releases.Installed(serverId);
         string? latest = null;
         try { latest = (await releases.LatestAsync(cancellationToken)).Version; } catch { }
@@ -874,7 +863,7 @@ public sealed class GateProxyService(
         var running = snapshot?.State == RuntimeProcessState.Running;
         var stats = running ? await SafeStatusAsync(settings.ApiPort, cancellationToken) : new GateApiStatus(0, 0);
         var warnings = generated.Warnings.ToList();
-        try { ValidateStart(gate, settings, backends, externalBackends, panel.GlobalServerHost, paths); }
+        try { ValidateStart(gate, settings, backends, externalBackends, globalHost, paths); }
         catch (PanelException exception) { warnings.Insert(0, exception.Message); }
         if (settings.ConfigurationDirty) warnings.Add("Gate configuration is waiting to be applied.");
         if (settings.LastApplyError is not null) warnings.Add(settings.LastApplyError);
@@ -1067,24 +1056,12 @@ public sealed class GateProxyService(
     public async Task EnsureCanDeleteAsync(Guid serverId, CancellationToken cancellationToken)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var defaults = await (from setting in db.GateSettings
-                              join gate in db.Servers on setting.ServerId equals gate.Id
-                              where setting.DefaultBackendServerId == serverId
-                              select gate.Name).ToListAsync(cancellationToken);
-        if (defaults.Count > 0)
-            throw new PanelException(409, "GATE_DEFAULT_SERVER",
-                $"Select another default backend before deleting this server. Used by: {string.Join(", ", defaults)}.");
+        await EnsureNotDefaultBackendAsync(db, serverId, cancellationToken);
     }
 
     public async Task RemoveMembershipsForDeleteAsync(StateDbContext db, Guid serverId, CancellationToken cancellationToken)
     {
-        var defaults = await (from setting in db.GateSettings
-                              join gate in db.Servers on setting.ServerId equals gate.Id
-                              where setting.DefaultBackendServerId == serverId
-                              select gate.Name).ToListAsync(cancellationToken);
-        if (defaults.Count > 0)
-            throw new PanelException(409, "GATE_DEFAULT_SERVER",
-                $"Select another default backend before deleting this server. Used by: {string.Join(", ", defaults)}.");
+        await EnsureNotDefaultBackendAsync(db, serverId, cancellationToken);
         var memberships = await db.GateBackends.Where(x => x.BackendServerId == serverId || x.GateServerId == serverId).ToListAsync(cancellationToken);
         var affectedIds = memberships.Where(x => x.GateServerId != serverId).Select(x => x.GateServerId).Distinct().ToList();
         db.GateBackends.RemoveRange(memberships);
@@ -1099,20 +1076,21 @@ public sealed class GateProxyService(
         if (own is not null) db.GateSettings.Remove(own);
     }
 
+    private static async Task EnsureNotDefaultBackendAsync(StateDbContext db, Guid serverId, CancellationToken cancellationToken)
+    {
+        var defaults = await (from setting in db.GateSettings
+                              join gate in db.Servers on setting.ServerId equals gate.Id
+                              where setting.DefaultBackendServerId == serverId
+                              select gate.Name).ToListAsync(cancellationToken);
+        if (defaults.Count > 0)
+            throw new PanelException(409, "GATE_DEFAULT_SERVER",
+                $"Select another default backend before deleting this server. Used by: {string.Join(", ", defaults)}.");
+    }
+
     public async Task<RuntimeLaunchRequest> PrepareLaunchAsync(Guid serverId, CancellationToken cancellationToken)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var gate = await RequireGateAsync(db, serverId, cancellationToken);
-        var settings = await SettingsAsync(db, serverId, cancellationToken);
-        var ids = await db.GateBackends.Where(x => x.GateServerId == serverId).Select(x => x.BackendServerId).ToListAsync(cancellationToken);
-        var backends = await db.Servers.AsNoTracking().Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
-        var externalBackends = await db.GateExternalBackends.AsNoTracking().Where(x => x.GateServerId == serverId).ToListAsync(cancellationToken);
-        var panel = await db.PanelSettings.AsNoTracking().SingleAsync(x => x.Id == 1, cancellationToken);
-        var generated = await configuration.GenerateAsync(gate, settings, backends, panel.GlobalServerHost, cancellationToken, externalBackends);
-        ValidateStart(gate, settings, backends, externalBackends, panel.GlobalServerHost, paths);
-        await configuration.ValidateBackendAuthenticationAsync(settings, backends, cancellationToken);
-        var manifest = releases.Installed(serverId);
-        if (manifest is null || !File.Exists(manifest.Executable)) throw new PanelException(409, "GATE_NOT_INSTALLED", "Install Gate before starting it.");
+        var (gate, settings, generated, manifest) = await BuildValidatedLaunchAsync(db, serverId, cancellationToken);
         await AtomicConfigAsync(serverId, generated.PersistedJson, cancellationToken);
         settings.Applied();
         await db.SaveChangesAsync(cancellationToken);
@@ -1122,24 +1100,36 @@ public sealed class GateProxyService(
     public async Task ValidateStartConfigurationAsync(Guid serverId, CancellationToken cancellationToken)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        _ = await BuildValidatedLaunchAsync(db, serverId, cancellationToken);
+    }
+
+    private async Task<(ServerEntity Gate, GateSettingsEntity Settings, GateGeneratedConfiguration Generated, GateInstallManifest Manifest)>
+        BuildValidatedLaunchAsync(StateDbContext db, Guid serverId, CancellationToken cancellationToken)
+    {
         var gate = await RequireGateAsync(db, serverId, cancellationToken);
         var settings = await SettingsAsync(db, serverId, cancellationToken);
-        var ids = await db.GateBackends.Where(x => x.GateServerId == serverId)
-            .Select(x => x.BackendServerId).ToListAsync(cancellationToken);
-        var backends = await db.Servers.AsNoTracking()
-            .Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
-        var externalBackends = await db.GateExternalBackends.AsNoTracking().Where(x => x.GateServerId == serverId).ToListAsync(cancellationToken);
-        var panel = await db.PanelSettings.AsNoTracking().SingleAsync(x => x.Id == 1, cancellationToken);
-        _ = await configuration.GenerateAsync(gate, settings, backends, panel.GlobalServerHost, cancellationToken, externalBackends);
-        ValidateStart(gate, settings, backends, externalBackends, panel.GlobalServerHost, paths);
+        var (_, backends, externalBackends, globalHost) = await LoadGateInputsAsync(db, serverId, orderExternal: false, asNoTracking: true, cancellationToken);
+        var generated = await configuration.GenerateAsync(gate, settings, backends, globalHost, cancellationToken, externalBackends);
+        ValidateStart(gate, settings, backends, externalBackends, globalHost, paths);
         await configuration.ValidateBackendAuthenticationAsync(settings, backends, cancellationToken);
         var manifest = releases.Installed(serverId);
         if (manifest is null || !File.Exists(manifest.Executable))
             throw new PanelException(409, "GATE_NOT_INSTALLED", "Install Gate before starting it.");
+        return (gate, settings, generated, manifest);
     }
 
-    public Task<GateInstallManifest> InstallLatestAsync(Guid serverId, CancellationToken cancellationToken) =>
-        releases.InstallLatestAsync(serverId, cancellationToken);
+    private static async Task<(List<Guid> BackendIds, List<ServerEntity> Backends, List<GateExternalBackendEntity> ExternalBackends, string? GlobalHost)>
+        LoadGateInputsAsync(StateDbContext db, Guid serverId, bool orderExternal, bool asNoTracking, CancellationToken cancellationToken, string? knownGlobalHost = null, bool hasKnownGlobalHost = false)
+    {
+        var backendIds = await db.GateBackends.Where(x => x.GateServerId == serverId).Select(x => x.BackendServerId).ToListAsync(cancellationToken);
+        var serversQuery = asNoTracking ? db.Servers.AsNoTracking() : db.Servers;
+        var backends = await serversQuery.Where(x => backendIds.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
+        var externalQuery = (asNoTracking ? db.GateExternalBackends.AsNoTracking() : db.GateExternalBackends).Where(x => x.GateServerId == serverId);
+        if (orderExternal) externalQuery = externalQuery.OrderBy(x => x.Name);
+        var externalBackends = await externalQuery.ToListAsync(cancellationToken);
+        var globalHost = hasKnownGlobalHost ? knownGlobalHost : (await db.PanelSettings.AsNoTracking().SingleAsync(x => x.Id == 1, cancellationToken)).GlobalServerHost;
+        return (backendIds, backends, externalBackends, globalHost);
+    }
 
     public Task<GateRelease> ResolveReleaseAsync(string? version, CancellationToken cancellationToken) => releases.ResolveAsync(version, cancellationToken);
 
@@ -1156,12 +1146,6 @@ public sealed class GateProxyService(
             using var serverLock = await keyedLock.AcquireAsync(serverId, token);
             await UpdateBinaryLockedAsync(serverId, token, selected.Version);
         }, cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(new { confirm, version = selected.Version }));
-    }
-
-    public async Task UpdateBinaryAsync(Guid serverId, CancellationToken cancellationToken)
-    {
-        using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
-        await UpdateBinaryLockedAsync(serverId, cancellationToken);
     }
 
     private async Task UpdateBinaryLockedAsync(Guid serverId, CancellationToken cancellationToken, string? version = null)
@@ -1229,12 +1213,8 @@ public sealed class GateProxyService(
         var path = SecretPath(serverId, kind);
         if (File.Exists(path) && !confirmReplace)
             throw new PanelException(409, "GATE_SECRET_EXISTS", "Confirm replacement before generating a new Gate secret.");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        await File.WriteAllTextAsync(temporary, secret, cancellationToken);
-        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temporary, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        File.Move(temporary, path, true);
+        await DurableFile.WriteAtomicTextAsync(path, secret, cancellationToken, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         _ = await RequireGateAsync(db, serverId, cancellationToken);
         var settings = await SettingsAsync(db, serverId, cancellationToken);
@@ -1252,16 +1232,13 @@ public sealed class GateProxyService(
         if (gate is null || settings is null || !settings.ConfigurationDirty) return;
         try
         {
-            var ids = await db.GateBackends.Where(x => x.GateServerId == serverId).Select(x => x.BackendServerId).ToListAsync(cancellationToken);
-            var backends = await db.Servers.AsNoTracking().Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
-            var externalBackends = await db.GateExternalBackends.AsNoTracking().Where(x => x.GateServerId == serverId).ToListAsync(cancellationToken);
-            var panel = await db.PanelSettings.AsNoTracking().SingleAsync(x => x.Id == 1, cancellationToken);
-            var generated = await configuration.GenerateAsync(gate, settings, backends, panel.GlobalServerHost, cancellationToken, externalBackends);
+            var (_, backends, externalBackends, globalHost) = await LoadGateInputsAsync(db, serverId, orderExternal: false, asNoTracking: true, cancellationToken);
+            var generated = await configuration.GenerateAsync(gate, settings, backends, globalHost, cancellationToken, externalBackends);
             if (runtime.IsRunning(serverId))
                 await configuration.ValidateBackendAuthenticationAsync(settings, backends, cancellationToken);
             if (runtime.IsRunning(serverId))
             {
-                try { ValidateStart(gate, settings, backends, externalBackends, panel.GlobalServerHost, paths); }
+                try { ValidateStart(gate, settings, backends, externalBackends, globalHost, paths); }
                 catch
                 {
                     await runtime.StopAsync(serverId, CancellationToken.None);
@@ -1294,9 +1271,7 @@ public sealed class GateProxyService(
         {
             var gate = await RequireGateAsync(db, gateId, cancellationToken);
             var settings = await SettingsAsync(db, gateId, cancellationToken);
-            var ids = await db.GateBackends.Where(x => x.GateServerId == gateId).Select(x => x.BackendServerId).ToListAsync(cancellationToken);
-            var backends = await db.Servers.Where(x => ids.Contains(x.Id) && x.Kind != ServerKind.Gate && x.Kind != ServerKind.Velocity).ToListAsync(cancellationToken);
-            var externalBackends = await db.GateExternalBackends.Where(x => x.GateServerId == gateId).ToListAsync(cancellationToken);
+            var (_, backends, externalBackends, _) = await LoadGateInputsAsync(db, gateId, orderExternal: false, asNoTracking: false, cancellationToken, panel.GlobalServerHost, hasKnownGlobalHost: true);
             await configuration.GenerateAsync(gate, settings, backends, panel.GlobalServerHost, cancellationToken, externalBackends);
         }
     }
@@ -1310,19 +1285,8 @@ public sealed class GateProxyService(
         settings.Mode == GateMode.Classic && settings.ClassicForwardingMode == GateForwardingMode.Velocity ? paths.GateVelocitySecret(gate.Id) : null,
         settings.Mode == GateMode.Classic && settings.ClassicForwardingMode == GateForwardingMode.BungeeGuard ? paths.GateBungeeGuardSecret(gate.Id) : null, GamePort: gate.Port);
 
-    private async Task AtomicConfigAsync(Guid serverId, string json, CancellationToken cancellationToken)
-    {
-        var destination = paths.GateConfig(serverId);
-        Directory.CreateDirectory(paths.Instance(serverId));
-        var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            await File.WriteAllTextAsync(temporary, json, cancellationToken);
-            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temporary, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            File.Move(temporary, destination, true);
-        }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
-    }
+    private Task AtomicConfigAsync(Guid serverId, string json, CancellationToken cancellationToken) =>
+        DurableFile.WriteAtomicTextAsync(paths.GateConfig(serverId), json, cancellationToken, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
     private string SecretPath(Guid serverId, string kind) => kind.ToLowerInvariant() switch
     {

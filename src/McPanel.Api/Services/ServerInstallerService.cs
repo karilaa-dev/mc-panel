@@ -35,12 +35,8 @@ public sealed partial class ServerInstallerService(
         if (request.Kind == ServerKind.CustomJar)
             await (customJars ?? throw new InvalidOperationException("Custom JAR service is unavailable."))
                 .InspectAsync(request.CustomJarImportToken!, cancellationToken);
-        var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == request.JavaRuntimeId, cancellationToken)
-            ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
-        if (await db.Servers.AnyAsync(x => x.Port == request.Port, cancellationToken))
-            throw PanelProblems.Conflict("PORT_IN_USE", "The selected port is already assigned to another server.");
-        if (await db.Servers.AnyAsync(x => x.Name.ToLower() == request.Name.Trim().ToLower(), cancellationToken))
-            throw PanelProblems.Conflict("VALIDATION_FAILED", "A server with that name already exists.");
+        var runtime = await RequireJavaRuntimeAsync(db, request.JavaRuntimeId, cancellationToken);
+        await EnsurePortAndNameAvailableAsync(db, request.Port, request.Name, "The selected port is already assigned to another server.", cancellationToken);
         var totalLimitMb = request.MemoryMb;
 
         CustomJarService.ClaimedCustomJar? customJarClaim = null;
@@ -105,13 +101,8 @@ public sealed partial class ServerInstallerService(
         var inspection = await modpacks.InspectAsync(request.ImportToken, cancellationToken);
         ValidateCommon(request.Name, inspection.MinecraftVersion, request.JavaRuntimeId,
             request.MemoryMb, request.Port, request.EulaAccepted);
-        var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(
-            x => x.Id == request.JavaRuntimeId, cancellationToken)
-            ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
-        if (await db.Servers.AnyAsync(x => x.Port == request.Port, cancellationToken))
-            throw PanelProblems.Conflict("PORT_IN_USE", "The selected port is already assigned to another server.");
-        if (await db.Servers.AnyAsync(x => x.Name.ToLower() == request.Name.Trim().ToLower(), cancellationToken))
-            throw PanelProblems.Conflict("VALIDATION_FAILED", "A server with that name already exists.");
+        var runtime = await RequireJavaRuntimeAsync(db, request.JavaRuntimeId, cancellationToken);
+        await EnsurePortAndNameAvailableAsync(db, request.Port, request.Name, "The selected port is already assigned to another server.", cancellationToken);
         var totalLimitMb = request.MemoryMb;
 
         var claim = await modpacks.ClaimAsync(request.ImportToken, cancellationToken);
@@ -225,15 +216,118 @@ public sealed partial class ServerInstallerService(
         }
         catch
         {
-            try
-            {
-                await using var db = await stateFactory.CreateDbContextAsync(CancellationToken.None);
-                var server = await db.Servers.FindAsync([id], CancellationToken.None);
-                if (server is not null) { server.State = ServerState.Error; server.UpdatedAt = DateTimeOffset.UtcNow; await db.SaveChangesAsync(); }
-            }
-            catch (Exception exception) { logger.LogWarning(exception, "Could not record Gate installation failure"); }
+            await MarkInstallFailedAsync(id, null, "Gate");
             throw;
         }
+    }
+
+    internal static string? NormalizeClientRequestId(string? value, string label = "create request")
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        if (!Guid.TryParse(value, out var id)) throw PanelProblems.Validation($"The {label} identifier must be a UUID.");
+        return id.ToString("N");
+    }
+
+    private static async Task<JavaRuntimeEntity> RequireJavaRuntimeAsync(StateDbContext db, string runtimeId, CancellationToken cancellationToken) =>
+        await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runtimeId, cancellationToken)
+            ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+
+    private static async Task EnsurePortAndNameAvailableAsync(StateDbContext db, int port, string name, string portMessage, CancellationToken cancellationToken)
+    {
+        if (await db.Servers.AnyAsync(x => x.Port == port, cancellationToken))
+            throw PanelProblems.Conflict("PORT_IN_USE", portMessage);
+        if (await db.Servers.AnyAsync(x => x.Name.ToLower() == name.Trim().ToLower(), cancellationToken))
+            throw PanelProblems.Conflict("VALIDATION_FAILED", "A server with that name already exists.");
+    }
+
+    private static void EnsureJavaCompatible(ServerEntity server, int actualMajor, int requiredMajor)
+    {
+        if (actualMajor < requiredMajor)
+            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{SoftwareName(server)} requires Java {requiredMajor} or newer.");
+        if (server.Kind == ServerKind.Forge && requiredMajor == 8 && actualMajor != 8)
+            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
+    }
+
+    internal sealed record StagedOfficialDistribution(
+        LaunchMode LaunchMode, string LaunchTarget, string? Build, string? LoaderVersion,
+        string? InstallerVersion, int RequiredJavaMajor, bool IsExperimental);
+
+    internal async Task<StagedOfficialDistribution> StageOfficialDistributionAsync(
+        ServerEntity server, JavaRuntimeEntity runtime, InstallPlan plan, string stage,
+        Func<int, string, Task> progress, int downloadProgress, int loaderProgress, CancellationToken cancellationToken)
+    {
+        await progress(downloadProgress, "Downloading and verifying server files");
+        var artifactPath = Path.Combine(stage, plan.Artifact.FileName);
+        await downloads.DownloadAsync(plan.Artifact, artifactPath, cancellationToken);
+        if (IsModLoader(server.Kind))
+        {
+            await progress(loaderProgress, $"Running the verified {server.Kind} installer");
+            var launch = await RunLoaderInstallerAsync(server, runtime.Path, plan, artifactPath, stage, cancellationToken);
+            File.Delete(artifactPath);
+            Directory.CreateDirectory(Path.Combine(stage, "mods"));
+            return new(launch.Mode, launch.Target, null, plan.LoaderVersion, plan.InstallerVersion, plan.RequiredJavaMajor, plan.Experimental);
+        }
+        File.Move(artifactPath, Path.Combine(stage, "server.jar"));
+        return new(LaunchMode.Jar, "server.jar", plan.Build, null, null, plan.RequiredJavaMajor, plan.Experimental);
+    }
+
+    private static void ApplyStagedDistribution(ServerEntity server, StagedOfficialDistribution staged)
+    {
+        server.LaunchMode = staged.LaunchMode;
+        server.LaunchTarget = staged.LaunchTarget;
+        if (IsModLoader(server.Kind))
+        {
+            server.LoaderVersion = staged.LoaderVersion;
+            server.InstallerVersion = staged.InstallerVersion;
+        }
+        else
+        {
+            server.DistributionBuild = staged.Build;
+        }
+        server.RequiredJavaMajor = staged.RequiredJavaMajor;
+        server.IsExperimental = staged.IsExperimental;
+    }
+
+    private static async Task WriteEulaAndPropertiesAsync(string stage, ServerEntity server, bool mergeExisting, CancellationToken cancellationToken)
+    {
+        var propertiesPath = Path.Combine(stage, "server.properties");
+        var properties = mergeExisting && File.Exists(propertiesPath)
+            ? PropertiesDocument.Parse(await File.ReadAllTextAsync(propertiesPath, cancellationToken))
+            : PropertiesDocument.Empty();
+        properties.Set("server-port", server.Port.ToString());
+        if (!mergeExisting || properties.Get("motd") is null) properties.Set("motd", server.Name);
+        if (!mergeExisting || properties.Get("max-players") is null) properties.Set("max-players", "20");
+        if (!mergeExisting || properties.Get("online-mode") is null) properties.Set("online-mode", "true");
+        await File.WriteAllTextAsync(propertiesPath, properties.ToString(), new UTF8Encoding(false), cancellationToken);
+        await File.WriteAllTextAsync(Path.Combine(stage, "eula.txt"),
+            $"# Accepted through MC Panel at {server.EulaAcceptedAt:O}{Environment.NewLine}eula=true{Environment.NewLine}",
+            new UTF8Encoding(false), cancellationToken);
+    }
+
+    private async Task MarkInstallFailedAsync(Guid id, string? consoleMessage, string kindLabel)
+    {
+        try
+        {
+            await using var failureDb = await stateFactory.CreateDbContextAsync(CancellationToken.None);
+            var server = await failureDb.Servers.FindAsync([id], CancellationToken.None);
+            if (server is not null) { server.State = ServerState.Error; server.UpdatedAt = DateTimeOffset.UtcNow; await failureDb.SaveChangesAsync(); }
+            if (consoleMessage is not null) await console.AppendAsync(id, "system", consoleMessage);
+        }
+        catch (Exception exception) { logger.LogWarning(exception, "Could not record {Kind} installation failure", kindLabel); }
+    }
+
+    private static string PrepareStageDirectory(string path)
+    {
+        if (Directory.Exists(path)) Directory.Delete(path, true);
+        Directory.CreateDirectory(path);
+        return path;
+    }
+
+    private void MoveStageToInstance(Guid id, string stage)
+    {
+        var destination = paths.Instance(id);
+        if (Directory.Exists(destination)) throw PanelProblems.Conflict("SERVER_BUSY", "The managed server directory already exists.");
+        Directory.Move(stage, destination);
     }
 
     private async Task<(ServerEntity Server, JobDto Job)?> ExistingCreateAsync(
@@ -247,51 +341,22 @@ public sealed partial class ServerInstallerService(
         return server is not null && dto is not null ? (server, dto) : null;
     }
 
-    private static string? NormalizeClientRequestId(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        if (!Guid.TryParse(value, out _)) throw PanelProblems.Validation("The create request identifier must be a UUID.");
-        return Guid.Parse(value).ToString("N");
-    }
-
     internal async Task InstallAsync(Guid id, Guid jobId, bool includeExperimental, CancellationToken cancellationToken)
     {
         using var serverLock = await keyedLock.AcquireAsync(id, cancellationToken);
         var stage = Path.Combine(paths.Staging, $"install-{id:N}-{jobId:N}");
         try
         {
-            if (Directory.Exists(stage)) Directory.Delete(stage, true);
-            Directory.CreateDirectory(stage);
+            PrepareStageDirectory(stage);
             await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
             var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
-            var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == server.JavaRuntimeId, cancellationToken)
-                ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+            var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
             await operations.ProgressAsync(jobId, 10, "Resolving official distribution metadata", cancellationToken);
             var plan = await catalog.ResolveAsync(server.Kind, server.Version, server.DistributionBuild, server.LoaderVersion, server.InstallerVersion, includeExperimental, cancellationToken);
-            if (runtime.Major < plan.RequiredJavaMajor)
-                throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{SoftwareName(server)} requires Java {plan.RequiredJavaMajor} or newer.");
-            if (server.Kind == ServerKind.Forge && plan.RequiredJavaMajor == 8 && runtime.Major != 8)
-                throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
-            await operations.ProgressAsync(jobId, 25, "Downloading and verifying server files", cancellationToken);
-            var artifactPath = Path.Combine(stage, plan.Artifact.FileName);
-            await downloads.DownloadAsync(plan.Artifact, artifactPath, cancellationToken);
-            if (IsModLoader(server.Kind))
-            {
-                await operations.ProgressAsync(jobId, 55, $"Running the verified {server.Kind} installer", cancellationToken);
-                var launch = await RunLoaderInstallerAsync(server, runtime.Path, plan, artifactPath, stage, cancellationToken);
-                server.LaunchMode = launch.Mode; server.LaunchTarget = launch.Target;
-                server.LoaderVersion = plan.LoaderVersion; server.InstallerVersion = plan.InstallerVersion;
-                File.Delete(artifactPath);
-                Directory.CreateDirectory(Path.Combine(stage, "mods"));
-            }
-            else
-            {
-                File.Move(artifactPath, Path.Combine(stage, "server.jar"));
-                server.LaunchMode = LaunchMode.Jar; server.LaunchTarget = "server.jar";
-                server.DistributionBuild = plan.Build;
-            }
-            server.RequiredJavaMajor = plan.RequiredJavaMajor;
-            server.IsExperimental = plan.Experimental;
+            EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
+            var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage,
+                (p, m) => operations.ProgressAsync(jobId, p, m, cancellationToken), 25, 55, cancellationToken);
+            ApplyStagedDistribution(server, staged);
             await operations.ProgressAsync(jobId, 80, "Writing initial configuration", cancellationToken);
             if (server.Kind == ServerKind.Velocity)
             {
@@ -301,17 +366,8 @@ public sealed partial class ServerInstallerService(
                 await VelocityProxyService.WriteSecretAsync(stage, Path.Combine(stage, VelocityToml.DefaultSecretFile), cancellationToken);
                 Directory.CreateDirectory(Path.Combine(stage, "plugins"));
             }
-            else
-            {
-                await File.WriteAllTextAsync(Path.Combine(stage, "eula.txt"), $"# Accepted through MC Panel at {server.EulaAcceptedAt:O}{Environment.NewLine}eula=true{Environment.NewLine}", new UTF8Encoding(false), cancellationToken);
-                var properties = PropertiesDocument.Empty();
-                properties.Set("server-port", server.Port.ToString()); properties.Set("motd", server.Name);
-                properties.Set("max-players", "20"); properties.Set("online-mode", "true");
-                await File.WriteAllTextAsync(Path.Combine(stage, "server.properties"), properties.ToString(), new UTF8Encoding(false), cancellationToken);
-            }
-            var destination = paths.Instance(id);
-            if (Directory.Exists(destination)) throw PanelProblems.Conflict("SERVER_BUSY", "The managed server directory already exists.");
-            Directory.Move(stage, destination);
+            else await WriteEulaAndPropertiesAsync(stage, server, mergeExisting: false, cancellationToken);
+            MoveStageToInstance(id, stage);
             if (permissions is not null) await permissions.NormalizeInstanceAsync(id, cancellationToken);
             server.State = ServerState.Stopped; server.UpdatedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(cancellationToken);
@@ -320,14 +376,7 @@ public sealed partial class ServerInstallerService(
         }
         catch
         {
-            try
-            {
-                await using var failureDb = await stateFactory.CreateDbContextAsync(CancellationToken.None);
-                var server = await failureDb.Servers.FindAsync([id], CancellationToken.None);
-                if (server is not null) { server.State = ServerState.Error; server.UpdatedAt = DateTimeOffset.UtcNow; await failureDb.SaveChangesAsync(); }
-                await console.AppendAsync(id, "system", "Installation failed. No partial server directory was activated.");
-            }
-            catch (Exception exception) { logger.LogWarning(exception, "Could not record installation failure"); }
+            await MarkInstallFailedAsync(id, "Installation failed. No partial server directory was activated.", "standard");
             throw;
         }
         finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
@@ -342,30 +391,18 @@ public sealed partial class ServerInstallerService(
             var stage = Path.Combine(paths.Staging, $"install-{id:N}-{jobId:N}");
             try
             {
-                if (Directory.Exists(stage)) Directory.Delete(stage, true);
-                Directory.CreateDirectory(stage);
+                PrepareStageDirectory(stage);
                 await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
                 var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
-                var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(
-                    x => x.Id == server.JavaRuntimeId, cancellationToken)
-                    ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+                var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
                 var requiredJava = MinecraftJavaVersion.Required(server.Version);
-                if (runtime.Major < requiredJava)
-                    throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Minecraft {server.Version} requires Java {requiredJava} or newer.");
+                EnsureJavaCompatible(server, runtime.Major, requiredJava);
                 await operations.ProgressAsync(jobId, 30, "Validating the uploaded executable JAR", cancellationToken);
                 CustomJarService.ValidateExecutableJar(claim.JarPath);
                 File.Copy(claim.JarPath, Path.Combine(stage, "custom-server.jar"), false);
                 await operations.ProgressAsync(jobId, 70, "Writing initial configuration", cancellationToken);
-                await File.WriteAllTextAsync(Path.Combine(stage, "eula.txt"),
-                    $"# Accepted through MC Panel at {server.EulaAcceptedAt:O}{Environment.NewLine}eula=true{Environment.NewLine}",
-                    new UTF8Encoding(false), cancellationToken);
-                var properties = PropertiesDocument.Empty();
-                properties.Set("server-port", server.Port.ToString()); properties.Set("motd", server.Name);
-                properties.Set("max-players", "20"); properties.Set("online-mode", "true");
-                await File.WriteAllTextAsync(Path.Combine(stage, "server.properties"), properties.ToString(), new UTF8Encoding(false), cancellationToken);
-                var destination = paths.Instance(id);
-                if (Directory.Exists(destination)) throw PanelProblems.Conflict("SERVER_BUSY", "The managed server directory already exists.");
-                Directory.Move(stage, destination);
+                await WriteEulaAndPropertiesAsync(stage, server, mergeExisting: false, cancellationToken);
+                MoveStageToInstance(id, stage);
                 server.LaunchMode = LaunchMode.Jar;
                 server.LaunchTarget = "custom-server.jar";
                 server.RequiredJavaMajor = requiredJava;
@@ -379,13 +416,7 @@ public sealed partial class ServerInstallerService(
             }
             catch
             {
-                try
-                {
-                    await using var failureDb = await stateFactory.CreateDbContextAsync(CancellationToken.None);
-                    var server = await failureDb.Servers.FindAsync([id], CancellationToken.None);
-                    if (server is not null) { server.State = ServerState.Error; server.UpdatedAt = DateTimeOffset.UtcNow; await failureDb.SaveChangesAsync(); }
-                }
-                catch (Exception exception) { logger.LogWarning(exception, "Could not record custom JAR installation failure"); }
+                await MarkInstallFailedAsync(id, null, "custom JAR");
                 throw;
             }
             finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
@@ -402,60 +433,24 @@ public sealed partial class ServerInstallerService(
             var stage = Path.Combine(paths.Staging, $"install-{id:N}-{jobId:N}");
             try
             {
-                if (Directory.Exists(stage)) Directory.Delete(stage, true);
-                Directory.CreateDirectory(stage);
+                PrepareStageDirectory(stage);
                 await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
                 var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
-                var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(
-                    x => x.Id == server.JavaRuntimeId, cancellationToken)
-                    ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+                var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
                 await operations.ProgressAsync(jobId, 5, "Resolving modpack server distribution", cancellationToken);
                 var plan = await catalog.ResolveAsync(server.Kind, server.Version, server.DistributionBuild,
                     server.LoaderVersion, server.InstallerVersion, true, cancellationToken);
-                if (runtime.Major < plan.RequiredJavaMajor)
-                    throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Minecraft {server.Version} requires Java {plan.RequiredJavaMajor} or newer.");
-                if (server.Kind == ServerKind.Forge && plan.RequiredJavaMajor == 8 && runtime.Major != 8)
-                    throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
-                await operations.ProgressAsync(jobId, 15, "Downloading and verifying server files", cancellationToken);
-                var artifactPath = Path.Combine(stage, plan.Artifact.FileName);
-                await downloads.DownloadAsync(plan.Artifact, artifactPath, cancellationToken);
-                if (IsModLoader(server.Kind))
-                {
-                    await operations.ProgressAsync(jobId, 25, $"Running the verified {server.Kind} installer", cancellationToken);
-                    var launch = await RunLoaderInstallerAsync(server, runtime.Path, plan, artifactPath, stage, cancellationToken);
-                    server.LaunchMode = launch.Mode; server.LaunchTarget = launch.Target;
-                    server.LoaderVersion = plan.LoaderVersion; server.InstallerVersion = plan.InstallerVersion;
-                    File.Delete(artifactPath);
-                    Directory.CreateDirectory(Path.Combine(stage, "mods"));
-                }
-                else
-                {
-                    File.Move(artifactPath, Path.Combine(stage, "server.jar"));
-                    server.LaunchMode = LaunchMode.Jar; server.LaunchTarget = "server.jar";
-                    server.DistributionBuild = plan.Build;
-                }
-                server.RequiredJavaMajor = plan.RequiredJavaMajor;
-                server.IsExperimental = plan.Experimental;
+                EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
+                var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage,
+                    (p, m) => operations.ProgressAsync(jobId, p, m, cancellationToken), 15, 25, cancellationToken);
+                ApplyStagedDistribution(server, staged);
                 var installed = await modpacks.InstallFilesAsync(claim, stage, selectedOptionalFiles,
                     (progress, message) => operations.ProgressAsync(jobId, progress, message, cancellationToken),
                     cancellationToken);
                 await operations.ProgressAsync(jobId, 75, "Applying server configuration", cancellationToken);
-                var propertiesPath = Path.Combine(stage, "server.properties");
-                var properties = File.Exists(propertiesPath)
-                    ? PropertiesDocument.Parse(await File.ReadAllTextAsync(propertiesPath, cancellationToken))
-                    : PropertiesDocument.Empty();
-                properties.Set("server-port", server.Port.ToString());
-                if (properties.Get("motd") is null) properties.Set("motd", server.Name);
-                if (properties.Get("max-players") is null) properties.Set("max-players", "20");
-                if (properties.Get("online-mode") is null) properties.Set("online-mode", "true");
-                await File.WriteAllTextAsync(propertiesPath, properties.ToString(), new UTF8Encoding(false), cancellationToken);
-                await File.WriteAllTextAsync(Path.Combine(stage, "eula.txt"),
-                    $"# Accepted through MC Panel at {server.EulaAcceptedAt:O}{Environment.NewLine}eula=true{Environment.NewLine}",
-                    new UTF8Encoding(false), cancellationToken);
+                await WriteEulaAndPropertiesAsync(stage, server, mergeExisting: true, cancellationToken);
                 await modpacks.CommitBaselineAsync(server, claim, installed, stage, cancellationToken);
-                var destination = paths.Instance(id);
-                if (Directory.Exists(destination)) throw PanelProblems.Conflict("SERVER_BUSY", "The managed server directory already exists.");
-                Directory.Move(stage, destination);
+                MoveStageToInstance(id, stage);
                 if (permissions is not null) await permissions.NormalizeInstanceAsync(id, cancellationToken);
                 server.State = ServerState.Stopped;
                 server.UpdatedAt = DateTimeOffset.UtcNow;
@@ -468,18 +463,7 @@ public sealed partial class ServerInstallerService(
             catch
             {
                 modpacks.Delete(id);
-                try
-                {
-                    await using var failureDb = await stateFactory.CreateDbContextAsync(CancellationToken.None);
-                    var server = await failureDb.Servers.FindAsync([id], CancellationToken.None);
-                    if (server is not null)
-                    {
-                        server.State = ServerState.Error; server.UpdatedAt = DateTimeOffset.UtcNow;
-                        await failureDb.SaveChangesAsync();
-                    }
-                    await console.AppendAsync(id, "system", "Modpack installation failed. No partial server directory was activated.");
-                }
-                catch (Exception exception) { logger.LogWarning(exception, "Could not record modpack installation failure"); }
+                await MarkInstallFailedAsync(id, "Modpack installation failed. No partial server directory was activated.", "modpack");
                 throw;
             }
             finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
@@ -492,8 +476,7 @@ public sealed partial class ServerInstallerService(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         if (server.State != ServerState.Stopped) throw PanelProblems.Conflict("SERVER_NOT_STOPPED", "Stop the server before updating it.");
-        var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == server.JavaRuntimeId, cancellationToken)
-            ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+        var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
         server.State = ServerState.Updating; await db.SaveChangesAsync(cancellationToken);
         var stage = Path.Combine(paths.Staging, $"update-{id:N}-{jobId:N}");
         try
@@ -501,10 +484,7 @@ public sealed partial class ServerInstallerService(
             Directory.CreateDirectory(stage);
             await operations.ProgressAsync(jobId, 15, "Resolving latest pinned-version build", cancellationToken);
             var plan = await catalog.ResolveAsync(server.Kind, server.Version, null, null, null, server.IsExperimental, cancellationToken);
-            if (runtime.Major < plan.RequiredJavaMajor)
-                throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{SoftwareName(server)} requires Java {plan.RequiredJavaMajor} or newer.");
-            if (server.Kind == ServerKind.Forge && plan.RequiredJavaMajor == 8 && runtime.Major != 8)
-                throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
+            EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
             var artifact = Path.Combine(stage, plan.Artifact.FileName);
             IReadOnlyList<string> changedPaths;
             await downloads.DownloadAsync(plan.Artifact, artifact, cancellationToken);
@@ -561,7 +541,7 @@ public sealed partial class ServerInstallerService(
             : new[] { "-jar", installerPath, "--installServer" };
         foreach (var argument in arguments)
             start.ArgumentList.Add(argument);
-        ClearJavaInjection(start);
+        ProcessSupervisor.ClearJavaInjection(start);
         using var process = Process.Start(start) ?? throw new PanelException(500, "OPERATION_FAILED", $"The {server.Kind} installer could not start.");
         var stdout = PumpAsync(process.StandardOutput, server.Id, "system", cancellationToken);
         var stderr = PumpAsync(process.StandardError, server.Id, "stderr", cancellationToken);
@@ -617,13 +597,6 @@ public sealed partial class ServerInstallerService(
             catch (Exception exception) when (exception is not OperationCanceledException)
             { logger.LogError(exception, "Loader installer console persistence failed for {ServerId}; continuing to drain {Stream}", id, stream); }
         }
-    }
-
-    private static void ClearJavaInjection(ProcessStartInfo start)
-    {
-        start.Environment.Remove("JAVA_TOOL_OPTIONS"); start.Environment.Remove("_JAVA_OPTIONS"); start.Environment.Remove("JDK_JAVA_OPTIONS");
-        foreach (var key in start.Environment.Keys.Where(x => x.StartsWith("MCPANEL_", StringComparison.OrdinalIgnoreCase) || x.StartsWith("ASPNETCORE_", StringComparison.OrdinalIgnoreCase)).ToArray())
-            start.Environment.Remove(key);
     }
 
     private static void CopyDirectory(string source, string destination)

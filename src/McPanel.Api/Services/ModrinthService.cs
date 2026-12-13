@@ -153,30 +153,27 @@ public sealed class ModrinthService(
         return ParseVersion(json.RootElement);
     }
 
-    public async Task<(ServerEntity Server, ModrinthVersion Version, ModrinthFile File)> ResolveModAsync(
-        Guid serverId, string projectId, string versionId, CancellationToken cancellationToken)
-    {
-        var server = await ServerAsync(serverId, cancellationToken);
-        if (Loader(server.Kind) is null) throw PanelProblems.Validation("This server does not support Modrinth mods.");
-        var version = await VersionAsync(versionId, cancellationToken);
-        if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) || !Compatible(server, version, plugin: false))
-            throw PanelProblems.Validation("The selected Modrinth version is not compatible with this server.");
-        var file = InstallableJar(version, []);
-        return (server, version, file);
-    }
+    public Task<(ServerEntity Server, ModrinthVersion Version, ModrinthFile File)> ResolveModAsync(
+        Guid serverId, string projectId, string versionId, CancellationToken cancellationToken) =>
+        ResolveExtensionAsync(serverId, projectId, versionId, plugin: false, cancellationToken);
 
-    public async Task<(ServerEntity Server, ModrinthVersion Version, ModrinthFile File)> ResolvePluginAsync(
-        Guid serverId, string projectId, string versionId, CancellationToken cancellationToken)
+    public Task<(ServerEntity Server, ModrinthVersion Version, ModrinthFile File)> ResolvePluginAsync(
+        Guid serverId, string projectId, string versionId, CancellationToken cancellationToken) =>
+        ResolveExtensionAsync(serverId, projectId, versionId, plugin: true, cancellationToken);
+
+    private async Task<(ServerEntity Server, ModrinthVersion Version, ModrinthFile File)> ResolveExtensionAsync(
+        Guid serverId, string projectId, string versionId, bool plugin, CancellationToken cancellationToken)
     {
         var server = await ServerAsync(serverId, cancellationToken);
-        if (PluginLoader(server.Kind) is null)
-            throw PanelProblems.Validation("This server does not support Modrinth plugins.");
+        if ((plugin ? PluginLoader(server.Kind) : Loader(server.Kind)) is null)
+            throw PanelProblems.Validation($"This server does not support Modrinth {(plugin ? "plugins" : "mods")}.");
         var version = await VersionAsync(versionId, cancellationToken);
-        var velocity = server.Kind == ServerKind.Velocity;
-        if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) || !Compatible(server, version, plugin: true))
-            throw PanelProblems.Validation($"The selected Modrinth version is not compatible with this {(velocity ? "Velocity proxy" : "Paper server")}.");
-        var file = InstallableJar(version, JarPlatforms(server.Kind));
-        return (server, version, file);
+        if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) || !Compatible(server, version, plugin))
+        {
+            var target = !plugin ? "this server" : server.Kind == ServerKind.Velocity ? "this Velocity proxy" : "this Paper server";
+            throw PanelProblems.Validation($"The selected Modrinth version is not compatible with {target}.");
+        }
+        return (server, version, InstallableJar(version, plugin ? JarPlatforms(server.Kind) : []));
     }
 
     /// <summary>The Modrinth projects a version requires, including those it names only by version.</summary>

@@ -94,34 +94,6 @@ export interface PanelSettingsDto {
   revision?: string
 }
 
-export interface ServerConfigurationDto {
-  motd: string
-  maxPlayers: number
-  gameMode: string
-  difficulty: string
-  whitelist: boolean
-  onlineMode: boolean
-  pvp: boolean
-  commandBlocks: boolean
-  allowFlight: boolean
-  spawnProtection: number
-  viewDistance: number
-  simulationDistance: number
-  worldName: string
-  port: number
-  memoryMb: number
-  javaRuntimeId: string
-  jvmArguments: string
-  startOnBoot: boolean
-  crashRecovery: boolean
-  advertisedAddressOverride?: string | null
-  resolvedConnectionAddress?: string | null
-  connectionAddressSource?: string | null
-  connectionRouteKind?: "Direct" | "GateDefault" | "GateHost" | "Unavailable"
-  connectionNote?: string | null
-  addressRevision?: string
-}
-
 export interface ServerPropertyDto {
   key: string
   value: string
@@ -324,14 +296,19 @@ export const defaultGateClassicConfiguration: GateClassicConfigurationDto = {
   bedrockBackendFloodgateEnabled: false,
   bedrockBackendFloodgateServerIds: [],
 }
-export interface GateConfigurationDto {
+interface GateConfigurationFields {
   backendHostnames?: Record<string, string | null>
   memoryMb?: number
-  minimumMemoryMb?: number
   mode: GateMode
   defaultServerId?: string | null
   backendServerIds: string[]
   classicForwardingMode: GateForwardingMode
+  defaultExternalBackendId?: string | null
+  externalBackends: GateExternalBackendDto[]
+  classic: GateClassicConfigurationDto
+}
+export interface GateConfigurationDto extends GateConfigurationFields {
+  minimumMemoryMb?: number
   hasVelocitySecret: boolean
   hasBungeeGuardSecret: boolean
   revision: string
@@ -340,9 +317,6 @@ export interface GateConfigurationDto {
   listenerPort: number
   startOnBoot: boolean
   crashRecovery: boolean
-  defaultExternalBackendId?: string | null
-  externalBackends: GateExternalBackendDto[]
-  classic: GateClassicConfigurationDto
 }
 export interface GateExternalBackendDto { id: string; name: string; address: string }
 export interface GateBackendCheckDto {
@@ -389,20 +363,34 @@ export interface GateStatusDto {
   routes: GateRouteDto[]
   warnings: string[]
 }
-export interface GateConfigurationWriteDto {
-  backendHostnames?: Record<string, string | null>
-  memoryMb?: number
+export interface GateConfigurationWriteDto extends GateConfigurationFields {
   expectedRevision: string
-  mode: GateMode
-  defaultServerId?: string | null
-  backendServerIds: string[]
-  classicForwardingMode: GateForwardingMode
   listenerPort?: number
   startOnBoot?: boolean
   crashRecovery?: boolean
-  defaultExternalBackendId?: string | null
-  externalBackends: GateExternalBackendDto[]
-  classic: GateClassicConfigurationDto
+}
+
+export function gateWriteDraft(
+  gate: GateStatusDto,
+  options?: { memoryMb?: number; fallbackHostnamesFromRoutes?: boolean },
+): GateConfigurationWriteDto {
+  const { configuration } = gate
+  return {
+    expectedRevision: configuration.revision,
+    ...(options?.memoryMb !== undefined ? { memoryMb: configuration.memoryMb ?? options.memoryMb } : {}),
+    mode: configuration.mode,
+    defaultServerId: configuration.defaultServerId ?? null,
+    defaultExternalBackendId: configuration.defaultExternalBackendId ?? null,
+    backendServerIds: configuration.backendServerIds,
+    backendHostnames: configuration.backendHostnames ??
+      (options?.fallbackHostnamesFromRoutes ? Object.fromEntries(gate.routes.map((route) => [route.serverId, route.publicHost ?? null])) : undefined),
+    externalBackends: configuration.externalBackends ?? [],
+    classicForwardingMode: configuration.classicForwardingMode,
+    listenerPort: configuration.listenerPort,
+    startOnBoot: configuration.startOnBoot,
+    crashRecovery: configuration.crashRecovery,
+    classic: configuration.classic,
+  }
 }
 
 export interface InventoryItemDto { id: string; count: number; displayName: string; metadata: string[] }
@@ -545,28 +533,26 @@ export interface VelocityForcedHostDto {
   servers: string[]
 }
 
-export interface VelocityConfigurationDto {
-  serverId: string
-  revision: string
+interface VelocityRoutingFields {
   port: number
-  servers: VelocityBackendDto[]
   try: string[]
   forcedHosts: VelocityForcedHostDto[]
   forwardingMode: VelocityForwardingMode
   onlineMode: boolean
+}
+
+export interface VelocityConfigurationDto extends VelocityRoutingFields {
+  serverId: string
+  revision: string
+  servers: VelocityBackendDto[]
   hasForwardingSecret: boolean
   restartRequired: boolean
   warnings: string[]
 }
 
-export interface UpdateVelocityConfigurationRequest {
+export interface UpdateVelocityConfigurationRequest extends VelocityRoutingFields {
   expectedRevision: string
-  port: number
   servers: Array<Pick<VelocityBackendDto, "name" | "address">>
-  try: string[]
-  forcedHosts: VelocityForcedHostDto[]
-  forwardingMode: VelocityForwardingMode
-  onlineMode: boolean
 }
 
 export interface VelocitySecretDto {
@@ -770,16 +756,30 @@ export interface ModpackInspectionDto {
   optionalFiles: Array<{ path: string; size: number }>
 }
 
-export interface CreateModpackServerRequest {
+interface CreateServerBase {
   name: string
+  port: number
+  startOnBoot?: boolean
+  clientRequestId?: string
+}
+
+interface SoftwareSelectionRequest {
+  kind: ServerKind
+  version: string
+  javaRuntimeId: string
+  includeExperimental?: boolean
+  build?: string
+  loaderVersion?: string
+  installerVersion?: string
+  customJarImportToken?: string
+}
+
+export interface CreateModpackServerRequest extends CreateServerBase {
   importToken: string
   javaRuntimeId: string
   memoryMb: number
-  port: number
   eulaAccepted: true
-  startOnBoot?: boolean
   selectedOptionalFiles?: string[]
-  clientRequestId?: string
 }
 
 export type ModpackChangeStatus = "Added" | "Modified" | "Removed"
@@ -799,22 +799,10 @@ export interface ModpackChangesDto {
   message?: string | null
 }
 
-export interface CreateServerRequest {
-  name: string
-  kind: ServerKind
-  version: string
-  javaRuntimeId: string
+export interface CreateServerRequest extends CreateServerBase, SoftwareSelectionRequest {
   memoryMb: number
-  port: number
   /** Always true for Minecraft servers; Velocity proxies send false because they have no EULA. */
   eulaAccepted: boolean
-  startOnBoot?: boolean
-  includeExperimental?: boolean
-  build?: string
-  loaderVersion?: string
-  installerVersion?: string
-  customJarImportToken?: string
-  clientRequestId?: string
 }
 
 export interface CustomJarImportDto {
@@ -843,26 +831,14 @@ export interface ServerSoftwareDto {
   jarCandidates: CustomJarCandidateDto[]
 }
 
-export interface ChangeServerSoftwareRequest {
-  kind: ServerKind
-  version: string
-  javaRuntimeId: string
-  includeExperimental?: boolean
+export interface ChangeServerSoftwareRequest extends SoftwareSelectionRequest {
   createBackup: boolean
-  build?: string
-  loaderVersion?: string
-  installerVersion?: string
-  customJarImportToken?: string
   existingJarPath?: string
   clientRequestId?: string
 }
 
-export interface CreateGateServerRequest {
+export interface CreateGateServerRequest extends CreateServerBase {
   version?: string
-  name: string
-  port: number
-  startOnBoot?: boolean
-  clientRequestId?: string
 }
 
 export interface IncidentDto {

@@ -97,10 +97,7 @@ public sealed class PersistentRuntimeClient(PanelPaths paths, IHostEnvironment e
     public async Task<IReadOnlyList<RuntimeServerSnapshot>> RefreshAsync(CancellationToken cancellationToken)
     {
         if (!Enabled) return [];
-        var snapshots = await SendAsync<IReadOnlyList<RuntimeServerSnapshot>>("snapshot", null, cancellationToken) ?? [];
-        _snapshots.Clear();
-        foreach (var snapshot in snapshots) _snapshots[snapshot.ServerId] = snapshot;
-        return snapshots;
+        return ReplaceSnapshots(await SendAsync<IReadOnlyList<RuntimeServerSnapshot>>("snapshot", null, cancellationToken) ?? []);
     }
 
     public async Task<IReadOnlyList<RuntimeServerSnapshot>> SubscribeAsync(CancellationToken cancellationToken)
@@ -108,41 +105,34 @@ public sealed class PersistentRuntimeClient(PanelPaths paths, IHostEnvironment e
         var subscription = await SendAsync<RuntimeSubscription>("subscribe", _revision, cancellationToken)
             ?? throw RuntimeUnavailable("The runtime returned no subscription result.");
         _revision = subscription.Revision;
+        return ReplaceSnapshots(subscription.Servers);
+    }
+
+    public Task<RuntimeServerSnapshot> StartAsync(RuntimeLaunchRequest launch, CancellationToken cancellationToken) =>
+        SendSnapshotAsync("start", launch.ServerId, launch, cancellationToken);
+
+    public Task<RuntimeServerSnapshot> StopAsync(Guid id, CancellationToken cancellationToken) =>
+        SendSnapshotAsync("stop", id, id, cancellationToken);
+
+    public Task<RuntimeServerSnapshot> RestartAsync(RuntimeLaunchRequest launch, CancellationToken cancellationToken) =>
+        SendSnapshotAsync("restart", launch.ServerId, launch, cancellationToken);
+
+    public Task<RuntimeServerSnapshot> KillAsync(Guid id, CancellationToken cancellationToken) =>
+        SendSnapshotAsync("kill", id, id, cancellationToken);
+
+    private async Task<RuntimeServerSnapshot> SendSnapshotAsync(string operation, Guid id, object payload, CancellationToken cancellationToken)
+    {
+        var snapshot = await SendAsync<RuntimeServerSnapshot>(operation, payload, cancellationToken)
+            ?? throw RuntimeUnavailable($"The runtime returned no {operation} result.");
+        _snapshots[id] = snapshot;
+        return snapshot;
+    }
+
+    private IReadOnlyList<RuntimeServerSnapshot> ReplaceSnapshots(IReadOnlyList<RuntimeServerSnapshot> snapshots)
+    {
         _snapshots.Clear();
-        foreach (var snapshot in subscription.Servers) _snapshots[snapshot.ServerId] = snapshot;
-        return subscription.Servers;
-    }
-
-    public async Task<RuntimeServerSnapshot> StartAsync(RuntimeLaunchRequest launch, CancellationToken cancellationToken)
-    {
-        var snapshot = await SendAsync<RuntimeServerSnapshot>("start", launch, cancellationToken)
-            ?? throw RuntimeUnavailable("The runtime returned no start result.");
-        _snapshots[launch.ServerId] = snapshot;
-        return snapshot;
-    }
-
-    public async Task<RuntimeServerSnapshot> StopAsync(Guid id, CancellationToken cancellationToken)
-    {
-        var snapshot = await SendAsync<RuntimeServerSnapshot>("stop", id, cancellationToken)
-            ?? throw RuntimeUnavailable("The runtime returned no stop result.");
-        _snapshots[id] = snapshot;
-        return snapshot;
-    }
-
-    public async Task<RuntimeServerSnapshot> RestartAsync(RuntimeLaunchRequest launch, CancellationToken cancellationToken)
-    {
-        var snapshot = await SendAsync<RuntimeServerSnapshot>("restart", launch, cancellationToken)
-            ?? throw RuntimeUnavailable("The runtime returned no restart result.");
-        _snapshots[launch.ServerId] = snapshot;
-        return snapshot;
-    }
-
-    public async Task<RuntimeServerSnapshot> KillAsync(Guid id, CancellationToken cancellationToken)
-    {
-        var snapshot = await SendAsync<RuntimeServerSnapshot>("kill", id, cancellationToken)
-            ?? throw RuntimeUnavailable("The runtime returned no kill result.");
-        _snapshots[id] = snapshot;
-        return snapshot;
+        foreach (var snapshot in snapshots) _snapshots[snapshot.ServerId] = snapshot;
+        return snapshots;
     }
 
     public Task CommandAsync(Guid id, string command, CancellationToken cancellationToken) =>
@@ -714,37 +704,15 @@ internal sealed partial class RuntimeEngine(
 
     private RuntimeServerSnapshot Measure(RuntimeProcess managed)
     {
-        try
-        {
-            lock (managed.MetricsLock)
-            {
-                managed.Process.Refresh();
-                var now = DateTimeOffset.UtcNow;
-                var cpu = managed.Process.TotalProcessorTime;
-                var elapsed = (now - managed.LastMetricAt).TotalMilliseconds;
-                var percent = elapsed <= 0 ? managed.LastCpuPercent : Math.Clamp((cpu - managed.LastCpuTime).TotalMilliseconds / elapsed / Environment.ProcessorCount * 100, 0, 100);
-                managed.LastMetricAt = now; managed.LastCpuTime = cpu; managed.LastCpuPercent = percent;
-                var memory = cgroups.Read(managed.Cgroup);
-                return new(Guid.Empty, RuntimeProcessState.Running, managed.ProcessId, managed.StartedAt, now, null, false, percent,
-                    (memory?.WorkingSetBytes ?? managed.Process.WorkingSet64) / 1024d / 1024d,
-                    (memory?.PeakBytes ?? managed.Process.PeakWorkingSet64) / 1024d / 1024d,
-                    (memory?.SwapBytes ?? 0) / 1024d / 1024d,
-                    (memory?.AnonymousBytes ?? 0) / 1024d / 1024d, (memory?.FileBytes ?? 0) / 1024d / 1024d,
-                    (memory?.KernelBytes ?? 0) / 1024d / 1024d, (memory?.SocketBytes ?? 0) / 1024d / 1024d,
-                    managed.Cgroup?.MemoryEnforced == true,
-                    Math.Max(0, (long)(now - managed.StartedAt).TotalSeconds));
-            }
-        }
-        catch { return new(Guid.Empty, RuntimeProcessState.Running, managed.ProcessId, managed.StartedAt, DateTimeOffset.UtcNow, null, false, 0, 0, 0, 0, 0, 0, 0, 0, managed.Cgroup?.MemoryEnforced == true, Math.Max(0, (long)(DateTimeOffset.UtcNow - managed.StartedAt).TotalSeconds)); }
+        var (now, m) = managed.Metrics.Sample(managed.Process, managed.Cgroup, cgroups);
+        return new(Guid.Empty, RuntimeProcessState.Running, managed.ProcessId, managed.StartedAt, now, null, false,
+            m.CpuPercent, m.MemoryUsedMb, m.MemoryPeakMb, m.SwapUsedMb, m.AnonymousMemoryMb, m.FileMemoryMb,
+            m.KernelMemoryMb, m.SocketMemoryMb, m.MemoryEnforced, m.UptimeSeconds);
     }
 
-    private async Task PersistAsync(RuntimeServerSnapshot snapshot, CancellationToken cancellationToken)
-    {
-        var destination = Path.Combine(paths.RuntimeState, $"{snapshot.ServerId:N}.json");
-        var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(snapshot, new JsonSerializerOptions(JsonSerializerDefaults.Web)), cancellationToken);
-        File.Move(temporary, destination, true);
-    }
+    private Task PersistAsync(RuntimeServerSnapshot snapshot, CancellationToken cancellationToken) =>
+        DurableFile.WriteAtomicJsonAsync(Path.Combine(paths.RuntimeState, $"{snapshot.ServerId:N}.json"),
+            snapshot, new JsonSerializerOptions(JsonSerializerDefaults.Web), cancellationToken);
 
     private void Changed() => Interlocked.Increment(ref _revision);
 
@@ -812,12 +780,7 @@ internal sealed partial class RuntimeEngine(
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
-        try
-        {
-            await managed.InputLock.WaitAsync(deadline.Token);
-            try { await managed.Process.StandardInput.WriteLineAsync(command.AsMemory(), deadline.Token); await managed.Process.StandardInput.FlushAsync(deadline.Token); }
-            finally { managed.InputLock.Release(); }
-        }
+        try { await ProcessSupervisor.WriteProcessInputAsync(managed.Process, managed.InputLock, command, deadline.Token); }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         { throw new TimeoutException("The workload did not accept console input within five seconds."); }
     }
@@ -843,10 +806,7 @@ internal sealed partial class RuntimeEngine(
         public TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<int> Exit { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public SemaphoreSlim InputLock { get; } = new(1, 1);
-        public object MetricsLock { get; } = new();
-        public DateTimeOffset LastMetricAt { get; set; } = startedAt;
-        public TimeSpan LastCpuTime { get; set; } = process.TotalProcessorTime;
-        public double LastCpuPercent { get; set; }
+        public ProcessMetricSampler Metrics { get; } = new(startedAt, process.TotalProcessorTime);
     }
 
     private static class NativeSignal

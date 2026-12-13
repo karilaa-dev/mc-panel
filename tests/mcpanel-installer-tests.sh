@@ -17,44 +17,14 @@ is_root() { return 1; }
 test_command_path="$test_root/global-bin/mcpanel"
 system_manager_command_path() { printf '%s\n' "$test_command_path"; }
 
-cleanup() {
-  rm -rf -- "$test_root"
-}
+# shellcheck disable=SC1091
+source "$test_script_dir/mcpanel-test-lib.sh"
+
+cleanup() { rm -rf -- "$test_root"; }
 trap cleanup EXIT
 
-fail() {
-  printf 'FAIL: %s\n' "$*" >&2
-  exit 1
-}
-
-assert_equal() {
-  local expected="$1" actual="$2" label="$3"
-  [[ "$actual" == "$expected" ]] || fail "$label: expected '$expected', got '$actual'"
-}
-
-assert_fails() {
-  local label="$1"
-  shift
-  if ("$@" >/dev/null 2>&1); then fail "$label: command unexpectedly succeeded"; fi
-}
-
-write_artifact() {
-  local artifact_dir="$1" release="$2" commit="$3" rid="$4"
-  mkdir -p -- "$artifact_dir/wwwroot"
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$artifact_dir/McPanel.Api"
-  chmod 0755 "$artifact_dir/McPanel.Api"
-  printf '<!doctype html>\n' > "$artifact_dir/wwwroot/index.html"
-  {
-    printf 'schema=1\n'
-    printf 'release=%s\n' "$release"
-    printf 'commit=%s\n' "$commit"
-    printf 'rid=%s\n' "$rid"
-  } > "$artifact_dir/$RELEASE_METADATA_NAME"
-}
-
 create_fixture_release() {
-  local release="$1" commit="$2" release_dir
-  local installer rid artifact archive
+  local release="$1" commit="$2" release_dir installer rid artifact archive
   release_dir="$test_root/releases/$release"
   installer="$release_dir/mcpanel-$commit.sh"
   mkdir -p -- "$release_dir"
@@ -67,13 +37,10 @@ create_fixture_release() {
     write_artifact "$artifact" "$release" "$commit" "$rid"
     tar --create --gzip --file "$archive" --directory "$artifact" .
   done
-  {
-    printf 'schema=1\n'
-    printf 'commit=%s\n' "$commit"
-    printf 'script_sha256=%s\n' "$(sha256sum --binary -- "$installer" | awk '{print $1}')"
-    printf 'linux_x64_sha256=%s\n' "$(sha256sum --binary -- "$release_dir/mcpanel-$commit-linux-x64.tar.gz" | awk '{print $1}')"
-    printf 'linux_arm64_sha256=%s\n' "$(sha256sum --binary -- "$release_dir/mcpanel-$commit-linux-arm64.tar.gz" | awk '{print $1}')"
-  } > "$release_dir/$RELEASE_MANIFEST_NAME"
+  write_release_manifest "$release_dir/$RELEASE_MANIFEST_NAME" "$commit" \
+    "$(sha256sum --binary -- "$installer" | awk '{print $1}')" \
+    "$(sha256sum --binary -- "$release_dir/mcpanel-$commit-linux-x64.tar.gz" | awk '{print $1}')" \
+    "$(sha256sum --binary -- "$release_dir/mcpanel-$commit-linux-arm64.tar.gz" | awk '{print $1}')"
 }
 
 test_option_parsing() {

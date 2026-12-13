@@ -1,11 +1,11 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { fireEvent, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter, useLocation } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { CreateServerPage } from "@/pages/core-pages"
 import { api } from "@/lib/api"
 import { recommendedJavaMajor } from "@/lib/java-version"
+import { makeCatalog, renderWithQuery } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({
   api: {
@@ -30,37 +30,21 @@ function CurrentLocation() {
   return <output data-testid="current-location">{useLocation().pathname}</output>
 }
 
-function renderPage() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(
-    <MemoryRouter>
-      <QueryClientProvider client={client}>
-        <CreateServerPage />
-        <CurrentLocation />
-      </QueryClientProvider>
-    </MemoryRouter>,
-  )
-}
+const renderPage = () => renderWithQuery(<MemoryRouter><CreateServerPage /><CurrentLocation /></MemoryRouter>)
 
 describe("CreateServerPage", () => {
   beforeEach(() => {
     mockedApi.gateVersions.mockResolvedValue(["0.73.0", "0.72.6", "0.71.1"])
-    mockedApi.catalog.mockResolvedValue({
-      vanilla: ["1.21.8"],
+    mockedApi.catalog.mockResolvedValue(makeCatalog({
       paper: ["1.21.8"],
-      fabric: ["1.21.8"],
-      forge: ["1.21.8"],
-      neoForge: ["1.21.8"],
-      paperBuilds: {},
       fabricLoaders: [{ version: "0.16.14", stable: true }],
       fabricInstallers: [{ version: "1.0.3", stable: true }],
       forgeBuilds: { "1.21.8": [{ version: "58.1.0", channel: "Recommended", experimental: false }] },
       neoForgeBuilds: { "1.21.8": [{ version: "21.8.52", channel: "Stable", experimental: false }] },
-      fetchedAt: new Date().toISOString(),
       velocity: ["3.5.1", "3.4.0"],
       velocityBuilds: { "3.5.1": [{ id: "615", channel: "STABLE", experimental: false }], "3.4.0": [{ id: "520", channel: "RECOMMENDED", experimental: false }] },
       velocityJava: { "3.5.1": 21, "3.4.0": 17 },
-    })
+    }))
     mockedApi.java.mockResolvedValue([{ id: "java-21", path: "/usr/bin/java", version: "21.0.7", major: 21, vendor: "OpenJDK", architecture: "x64", isCustom: false }])
     mockedApi.systemInfo.mockResolvedValue({ version: "1.0.0", dataDirectory: "/var/lib/mcpanel", instancesDirectory: "/var/lib/mcpanel/instances", memoryAllocationLimitBytes: 8 * 1024 ** 3 })
     mockedApi.createServer.mockResolvedValue({ id: "job-12345678", type: "Install", state: "Queued", progress: 0, serverId: "server-1" })

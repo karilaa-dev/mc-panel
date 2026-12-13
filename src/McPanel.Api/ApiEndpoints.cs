@@ -29,31 +29,19 @@ public static partial class ApiEndpoints
             return await query.GetAsync(id, token);
         });
         api.MapPost("/servers", async (CreateServerRequest request, ServerInstallerService installer, CancellationToken token) =>
-        {
-            var (_, job) = await installer.CreateAsync(request, token);
-            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
-        });
+            AcceptedJob((await installer.CreateAsync(request, token)).Job));
         api.MapPost("/servers/modpack", async (CreateModpackServerRequest request, ServerInstallerService installer, CancellationToken token) =>
-        {
-            var (_, job) = await installer.CreateModpackAsync(request, token);
-            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
-        });
+            AcceptedJob((await installer.CreateModpackAsync(request, token)).Job));
         api.MapGet("/catalog/gate", async (GateReleaseService releases, CancellationToken token) =>
             (await releases.ListAsync(token)).Select(x => x.Version));
         api.MapPost("/servers/gate", async (CreateGateServerRequest request, ServerInstallerService installer, CancellationToken token) =>
-        {
-            var (_, job) = await installer.CreateGateAsync(request, token);
-            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
-        });
+            AcceptedJob((await installer.CreateGateAsync(request, token)).Job));
         api.MapPost("/server-jars/imports", PrepareCustomJarUploadAsync);
         api.MapGet("/servers/{id:guid}/software", (Guid id, ServerSoftwareService software, CancellationToken token) =>
             software.GetAsync(id, token));
         api.MapPost("/servers/{id:guid}/software/change", async (
             Guid id, ChangeServerSoftwareRequest request, ServerSoftwareService software, CancellationToken token) =>
-        {
-            var job = await software.QueueChangeAsync(id, request, token);
-            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
-        });
+            AcceptedJob(await software.QueueChangeAsync(id, request, token)));
         api.MapDelete("/servers/{id:guid}", DeleteServerAsync);
         api.MapPost("/servers/{id:guid}/actions/{action}", HandleActionAsync);
 
@@ -96,7 +84,6 @@ public static partial class ApiEndpoints
         api.MapPost("/servers/{id:guid}/players/{uuid}/inventory/backups", (Guid id, string uuid, CreatePlayerInventoryBackupRequest request, PlayerInventoryService service, CancellationToken token) => service.CreateBackupAsync(id, uuid, request, token));
         api.MapGet("/servers/{id:guid}/players/{uuid}/inventory/backups/{backupId:guid}", (Guid id, string uuid, Guid backupId, PlayerInventoryService service, CancellationToken token) => service.PreviewBackupAsync(id, uuid, backupId, token));
         api.MapPost("/servers/{id:guid}/players/{uuid}/inventory/backups/{backupId:guid}/restore", (Guid id, string uuid, Guid backupId, RestorePlayerInventoryRequest request, PlayerInventoryService service, CancellationToken token) => service.RestoreAsync(id, uuid, backupId, request, token));
-        api.MapGet("/servers/{id:guid}/mods", (Guid id, ModMetadataService service, CancellationToken token) => service.ListAsync(id, token));
         api.MapGet("/servers/{id:guid}/mods/icon", async (Guid id, string? file, ModMetadataService service, HttpContext context, CancellationToken token) =>
         {
             var (content, type) = await service.ReadIconAsync(id, file ?? "", token);
@@ -105,58 +92,8 @@ public static partial class ApiEndpoints
             context.Response.Headers["X-Content-Type-Options"] = "nosniff";
             return Results.File(content, type);
         });
-        api.MapPost("/servers/{id:guid}/mods/modrinth", async (
-            Guid id, InstallModrinthModRequest request, ModrinthModInstallerService service,
-            CancellationToken token) =>
-        {
-            var job = await service.QueueAsync(id, request, token);
-            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
-        });
-        // What a selection would replace beyond the project's own copies; nothing changes until a confirmed install.
-        api.MapPost("/servers/{id:guid}/mods/modrinth/preview", (
-            Guid id, InstallModrinthModRequest request, ModrinthModInstallerService service, CancellationToken token) =>
-            service.PreviewInstallAsync(id, false, request?.ProjectId ?? "", request?.VersionId ?? "",
-                request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, token));
-        api.MapPost("/servers/{id:guid}/plugins/modrinth/preview", (
-            Guid id, InstallModrinthPluginRequest request, ModrinthModInstallerService service, CancellationToken token) =>
-            service.PreviewInstallAsync(id, true, request?.ProjectId ?? "", request?.VersionId ?? "",
-                request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, token));
-        api.MapPost("/servers/{id:guid}/mods/updates/preview", (
-            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service, CancellationToken token) =>
-            service.PreviewUpdateAsync(id, false, request, token));
-        api.MapPost("/servers/{id:guid}/plugins/updates/preview", (
-            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service, CancellationToken token) =>
-            service.PreviewUpdateAsync(id, true, request, token));
-        api.MapGet("/servers/{id:guid}/plugins", (Guid id, ModMetadataService service, CancellationToken token) =>
-            service.ListPluginsAsync(id, token));
-        api.MapPost("/servers/{id:guid}/plugins/modrinth", async (
-            Guid id, InstallModrinthPluginRequest request, ModrinthModInstallerService service,
-            CancellationToken token) =>
-        {
-            var job = await service.QueuePluginAsync(id, request, token);
-            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
-        });
-        api.MapPost("/servers/{id:guid}/mods/updates", async (
-            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service,
-            CancellationToken token) =>
-        {
-            var job = await service.QueueUpdateAsync(id, false, request, token);
-            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
-        });
-        api.MapPost("/servers/{id:guid}/plugins/updates", async (
-            Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service,
-            CancellationToken token) =>
-        {
-            var job = await service.QueueUpdateAsync(id, true, request, token);
-            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
-        });
-        // A confirmed snapshot is admitted in one request; admission continues if the browser disconnects.
-        api.MapPost("/servers/{id:guid}/mods/updates/batch", (
-            Guid id, ApplyExtensionUpdatesRequest request, ModrinthModInstallerService service,
-            CancellationToken token) => QueueExtensionUpdatesAsync(service, id, false, request, token));
-        api.MapPost("/servers/{id:guid}/plugins/updates/batch", (
-            Guid id, ApplyExtensionUpdatesRequest request, ModrinthModInstallerService service,
-            CancellationToken token) => QueueExtensionUpdatesAsync(service, id, true, request, token));
+        MapExtensionRoutes(api, plugin: false);
+        MapExtensionRoutes(api, plugin: true);
         api.MapGet("/servers/{id:guid}/extension-updates", (
             Guid id, ExtensionIndexService service, CancellationToken token) => service.SummaryAsync(id, token));
         api.MapPost("/servers/{id:guid}/extension-updates/seen", (
@@ -188,10 +125,10 @@ public static partial class ApiEndpoints
         api.MapGet("/servers/{id:guid}/backups", (Guid id, BackupService backups, CancellationToken token) => backups.ListAsync(id, token));
         api.MapGet("/servers/{id:guid}/backups/settings", (Guid id, BackupService backups, CancellationToken token) => backups.GetSettingsAsync(id, token));
         api.MapPut("/servers/{id:guid}/backups/settings", (Guid id, SaveBackupSettingsRequest request, BackupService backups, CancellationToken token) => backups.SaveSettingsAsync(id, request, token));
-        api.MapPost("/servers/{id:guid}/backups", async (Guid id, BackupService backups, CancellationToken token) => { var job = await backups.QueueCreateAsync(id, "Manual", token); return Results.Accepted($"/api/v1/jobs/{job.Id}", job); });
+        api.MapPost("/servers/{id:guid}/backups", async (Guid id, BackupService backups, CancellationToken token) => AcceptedJob(await backups.QueueCreateAsync(id, "Manual", token)));
         api.MapGet("/servers/{id:guid}/backups/{backupId:guid}", async (Guid id, Guid backupId, BackupService backups, CancellationToken token) => { var item = await backups.DownloadAsync(id, backupId, token); return Results.File(item.Path, "application/zip", item.Name, enableRangeProcessing: true); });
         api.MapDelete("/servers/{id:guid}/backups/{backupId:guid}", async (Guid id, Guid backupId, BackupService backups, CancellationToken token) => { await backups.DeleteAsync(id, backupId, token); return Results.NoContent(); });
-        api.MapPost("/servers/{id:guid}/backups/{backupId:guid}/restore", async (Guid id, Guid backupId, BackupService backups, CancellationToken token) => { var job = await backups.QueueRestoreAsync(id, backupId, token); return Results.Accepted($"/api/v1/jobs/{job.Id}", job); });
+        api.MapPost("/servers/{id:guid}/backups/{backupId:guid}/restore", async (Guid id, Guid backupId, BackupService backups, CancellationToken token) => AcceptedJob(await backups.QueueRestoreAsync(id, backupId, token)));
 
         api.MapGet("/servers/{id:guid}/schedules", (Guid id, SchedulerService scheduler, CancellationToken token) => scheduler.ListAsync(id, token));
         api.MapGet("/servers/{id:guid}/schedules/{scheduleId:guid}/runs", (Guid id, Guid scheduleId, SchedulerService scheduler, CancellationToken token) => scheduler.HistoryAsync(id, scheduleId, token));
@@ -231,37 +168,19 @@ public static partial class ApiEndpoints
         api.MapPut("/servers/{id:guid}/gate/config", (Guid id, UpdateGateConfigurationRequest request, GateProxyService gate, CancellationToken token) => gate.UpdateAsync(id, request, token));
         api.MapPost("/servers/{id:guid}/gate/check-backends", (Guid id, CheckGateBackendsRequest request, GateProxyService gate, CancellationToken token) => gate.CheckBackendsAsync(id, request, token));
         api.MapPost("/servers/{id:guid}/gate/update", async (Guid id, GateActionRequest request, GateProxyService gate, CancellationToken token) =>
-        {
-            var job = await gate.QueueUpdateAsync(id, request.ConfirmDisconnectPlayers, token, request.Version);
-            return Results.Accepted($"/api/v1/jobs/{job.Id}", job);
-        });
-        api.MapPost("/servers/{id:guid}/gate/secrets/{kind}/reveal", async (Guid id, string kind, HttpResponse response, GateProxyService gate, CancellationToken token) =>
-        {
-            response.Headers.CacheControl = "no-store";
-            return await gate.RevealSecretAsync(id, kind, token);
-        });
-        api.MapPost("/servers/{id:guid}/gate/secrets/{kind}/rotate", async (Guid id, string kind, HttpResponse response, GateProxyService gate, CancellationToken token) =>
-        {
-            response.Headers.CacheControl = "no-store";
-            return await gate.RotateSecretAsync(id, kind, token);
-        });
-        api.MapPost("/servers/{id:guid}/gate/secrets/{kind}/generate", async (Guid id, string kind, GenerateGateSecretRequest request, HttpResponse response, GateProxyService gate, CancellationToken token) =>
-        {
-            response.Headers.CacheControl = "no-store";
-            return await gate.GenerateSecretAsync(id, kind, request.ConfirmReplace, token);
-        });
+            AcceptedJob(await gate.QueueUpdateAsync(id, request.ConfirmDisconnectPlayers, token, request.Version)));
+        api.MapPost("/servers/{id:guid}/gate/secrets/{kind}/reveal", (Guid id, string kind, HttpResponse response, GateProxyService gate, CancellationToken token) =>
+            NoStoreAsync(response, gate.RevealSecretAsync(id, kind, token)));
+        api.MapPost("/servers/{id:guid}/gate/secrets/{kind}/rotate", (Guid id, string kind, HttpResponse response, GateProxyService gate, CancellationToken token) =>
+            NoStoreAsync(response, gate.RotateSecretAsync(id, kind, token)));
+        api.MapPost("/servers/{id:guid}/gate/secrets/{kind}/generate", (Guid id, string kind, GenerateGateSecretRequest request, HttpResponse response, GateProxyService gate, CancellationToken token) =>
+            NoStoreAsync(response, gate.GenerateSecretAsync(id, kind, request.ConfirmReplace, token)));
         api.MapGet("/servers/{id:guid}/velocity", (Guid id, VelocityProxyService velocity, CancellationToken token) => velocity.GetAsync(id, token));
         api.MapPut("/servers/{id:guid}/velocity", (Guid id, UpdateVelocityConfigurationRequest request, VelocityProxyService velocity, CancellationToken token) => velocity.UpdateAsync(id, request, token));
-        api.MapPost("/servers/{id:guid}/velocity/secret/reveal", async (Guid id, HttpResponse response, VelocityProxyService velocity, CancellationToken token) =>
-        {
-            response.Headers.CacheControl = "no-store";
-            return await velocity.RevealSecretAsync(id, token);
-        });
-        api.MapPost("/servers/{id:guid}/velocity/secret/generate", async (Guid id, HttpResponse response, VelocityProxyService velocity, CancellationToken token) =>
-        {
-            response.Headers.CacheControl = "no-store";
-            return await velocity.GenerateSecretAsync(id, token);
-        });
+        api.MapPost("/servers/{id:guid}/velocity/secret/reveal", (Guid id, HttpResponse response, VelocityProxyService velocity, CancellationToken token) =>
+            NoStoreAsync(response, velocity.RevealSecretAsync(id, token)));
+        api.MapPost("/servers/{id:guid}/velocity/secret/generate", (Guid id, HttpResponse response, VelocityProxyService velocity, CancellationToken token) =>
+            NoStoreAsync(response, velocity.GenerateSecretAsync(id, token)));
         api.MapGet("/system/info", (PanelPaths paths) =>
         {
             var total = HostMetricsService.ReadMemory().Total;
@@ -411,44 +330,76 @@ public static partial class ApiEndpoints
             throw new PanelException(500, "DELETE_PATH_INVALID", "The server deletion target is outside its managed directory.");
     }
 
-    private static async Task<ModpackInspectionDto> PrepareModpackUploadAsync(
-        HttpRequest request, ModpackService service, CancellationToken token)
+    private static IResult AcceptedJob(JobDto job) => Results.Accepted($"/api/v1/jobs/{job.Id}", job);
+
+    private static async Task<T> NoStoreAsync<T>(HttpResponse response, Task<T> work)
     {
-        if (!request.HasFormContentType) throw PanelProblems.Validation("Modpack upload must use multipart/form-data.");
-        IFormCollection form;
-        try { form = await request.ReadFormAsync(token); }
-        catch (InvalidDataException exception) when (exception.Message.Contains("length limit", StringComparison.OrdinalIgnoreCase))
-        { throw new PanelException(413, "FILE_TOO_LARGE", "The uploaded modpack exceeds the configured limit."); }
-        catch (InvalidDataException) { throw PanelProblems.Validation("The multipart form data is invalid."); }
-        var file = form.Files.GetFile("file") ?? throw PanelProblems.Validation("Multipart field 'file' is required.");
-        return await service.PrepareUploadAsync(file, token);
+        response.Headers.CacheControl = "no-store";
+        return await work;
     }
 
-    private static async Task<CustomJarImportDto> PrepareCustomJarUploadAsync(
-        HttpRequest request, CustomJarService service, CancellationToken token)
+    private static void MapExtensionRoutes(RouteGroupBuilder api, bool plugin)
     {
-        if (!request.HasFormContentType) throw PanelProblems.Validation("Custom JAR upload must use multipart/form-data.");
+        var segment = plugin ? "plugins" : "mods";
+        var group = api.MapGroup($"/servers/{{id:guid}}/{segment}");
+        group.MapGet("", (Guid id, ModMetadataService service, CancellationToken token) =>
+            plugin ? service.ListPluginsAsync(id, token) : service.ListAsync(id, token));
+        if (plugin)
+        {
+            group.MapPost("/modrinth", async (Guid id, InstallModrinthPluginRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+                AcceptedJob(await service.QueuePluginAsync(id, request, token)));
+            group.MapPost("/modrinth/preview", (Guid id, InstallModrinthPluginRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+                service.PreviewInstallAsync(id, true, request?.ProjectId ?? "", request?.VersionId ?? "",
+                    request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, token));
+        }
+        else
+        {
+            group.MapPost("/modrinth", async (Guid id, InstallModrinthModRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+                AcceptedJob(await service.QueueAsync(id, request, token)));
+            group.MapPost("/modrinth/preview", (Guid id, InstallModrinthModRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+                service.PreviewInstallAsync(id, false, request?.ProjectId ?? "", request?.VersionId ?? "",
+                    request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, token));
+        }
+        group.MapPost("/updates/preview", (Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+            service.PreviewUpdateAsync(id, plugin, request, token));
+        group.MapPost("/updates", async (Guid id, ApplyExtensionUpdateRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+            AcceptedJob(await service.QueueUpdateAsync(id, plugin, request, token)));
+        // A confirmed snapshot is admitted in one request; admission continues if the browser disconnects.
+        group.MapPost("/updates/batch", (Guid id, ApplyExtensionUpdatesRequest request, ModrinthModInstallerService service, CancellationToken token) =>
+            QueueExtensionUpdatesAsync(service, id, plugin, request, token));
+    }
+
+    private sealed record UploadPolicy(string ContentTypeMessage, string TooLargeCode, string TooLargeMessage, string? SingleFileMessage = null);
+
+    private static readonly UploadPolicy ModpackUpload = new("Modpack upload must use multipart/form-data.", "FILE_TOO_LARGE", "The uploaded modpack exceeds the configured limit.");
+    private static readonly UploadPolicy CustomJarUpload = new("Custom JAR upload must use multipart/form-data.", "UPLOAD_TOO_LARGE", "The uploaded JAR exceeds the configured limit.", "Upload exactly one JAR file.");
+    private static readonly UploadPolicy PluginUpload = new("Plugin upload must use multipart/form-data.", "FILE_TOO_LARGE", "The plugin JAR exceeds the configured upload limit.", "Upload exactly one plugin JAR.");
+    private static readonly UploadPolicy FileUpload = new("Upload must use multipart/form-data.", "FILE_TOO_LARGE", "The uploaded file exceeds the configured limit.");
+    private static readonly UploadPolicy IconUpload = new("Icon upload must use multipart/form-data.", "ICON_TOO_LARGE", "The final server icon cannot exceed 256 KiB.");
+
+    private static async Task<(IFormCollection Form, IFormFile File)> ReadUploadAsync(HttpRequest request, UploadPolicy policy, CancellationToken token)
+    {
+        if (!request.HasFormContentType) throw PanelProblems.Validation(policy.ContentTypeMessage);
         IFormCollection form;
         try { form = await request.ReadFormAsync(token); }
         catch (InvalidDataException exception) when (exception.Message.Contains("length limit", StringComparison.OrdinalIgnoreCase))
-        { throw new PanelException(413, "UPLOAD_TOO_LARGE", "The uploaded JAR exceeds the configured limit."); }
+        { throw new PanelException(413, policy.TooLargeCode, policy.TooLargeMessage); }
         catch (InvalidDataException) { throw PanelProblems.Validation("The multipart form data is invalid."); }
-        if (form.Files.Count != 1) throw PanelProblems.Validation("Upload exactly one JAR file.");
+        if (policy.SingleFileMessage is not null && form.Files.Count != 1) throw PanelProblems.Validation(policy.SingleFileMessage);
         var file = form.Files.GetFile("file") ?? throw PanelProblems.Validation("Multipart field 'file' is required.");
-        return await service.PrepareAsync(file, token);
+        return (form, file);
     }
+
+    private static async Task<ModpackInspectionDto> PrepareModpackUploadAsync(HttpRequest request, ModpackService service, CancellationToken token) =>
+        await service.PrepareUploadAsync((await ReadUploadAsync(request, ModpackUpload, token)).File, token);
+
+    private static async Task<CustomJarImportDto> PrepareCustomJarUploadAsync(HttpRequest request, CustomJarService service, CancellationToken token) =>
+        await service.PrepareAsync((await ReadUploadAsync(request, CustomJarUpload, token)).File, token);
 
     private static async Task<PluginInstallResultDto> InstallPluginUploadAsync(
         Guid id, HttpRequest request, PluginFileInstallerService service, CancellationToken token)
     {
-        if (!request.HasFormContentType) throw PanelProblems.Validation("Plugin upload must use multipart/form-data.");
-        IFormCollection form;
-        try { form = await request.ReadFormAsync(token); }
-        catch (InvalidDataException exception) when (exception.Message.Contains("length limit", StringComparison.OrdinalIgnoreCase))
-        { throw new PanelException(413, "FILE_TOO_LARGE", "The plugin JAR exceeds the configured upload limit."); }
-        catch (InvalidDataException) { throw PanelProblems.Validation("The multipart form data is invalid."); }
-        if (form.Files.Count != 1) throw PanelProblems.Validation("Upload exactly one plugin JAR.");
-        var file = form.Files.GetFile("file") ?? throw PanelProblems.Validation("Multipart field 'file' is required.");
+        var (form, file) = await ReadUploadAsync(request, PluginUpload, token);
         // A confirmed replacement travels as a JSON array of {fileName, sha512} in the "replace" field.
         IReadOnlyList<ConfirmedExtensionReplacementDto>? replace = null;
         if (form.TryGetValue("replace", out var replaceField) && !string.IsNullOrWhiteSpace(replaceField.ToString()))
@@ -465,41 +416,16 @@ public static partial class ApiEndpoints
 
     private static async Task<IResult> UploadAsync(Guid id, string? path, HttpRequest request, FileManagerService files, CancellationToken token)
     {
-        if (!request.HasFormContentType) throw PanelProblems.Validation("Upload must use multipart/form-data.");
-        IFormCollection form;
-        try { form = await request.ReadFormAsync(token); }
-        catch (InvalidDataException exception) when (exception.Message.Contains("length limit", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new PanelException(413, "FILE_TOO_LARGE", "The uploaded file exceeds the configured limit.");
-        }
-        catch (InvalidDataException)
-        {
-            throw PanelProblems.Validation("The multipart form data is invalid.");
-        }
-        var file = form.Files.GetFile("file") ?? throw PanelProblems.Validation("Multipart field 'file' is required.");
-        await files.UploadAsync(id, path ?? "", file, token, request.Query["overwrite"] == "true"); return Results.NoContent();
+        var (_, file) = await ReadUploadAsync(request, FileUpload, token);
+        await files.UploadAsync(id, path ?? "", file, token, request.Query["overwrite"] == "true");
+        return Results.NoContent();
     }
 
-    private static async Task<IResult> UploadIconAsync(Guid id, HttpRequest request, ServerIconService icons, CancellationToken token)
-    {
-        return Results.Ok(await icons.SaveAsync(id, await ReadIconUploadAsync(request, token), token));
-    }
+    private static async Task<IResult> UploadIconAsync(Guid id, HttpRequest request, ServerIconService icons, CancellationToken token) =>
+        Results.Ok(await icons.SaveAsync(id, (await ReadUploadAsync(request, IconUpload, token)).File, token));
 
-    private static async Task<IResult> UploadLibraryIconAsync(HttpRequest request, ServerIconService icons, CancellationToken token)
-    {
-        return Results.Ok(await icons.SaveLibraryAsync(await ReadIconUploadAsync(request, token), token));
-    }
-
-    private static async Task<IFormFile> ReadIconUploadAsync(HttpRequest request, CancellationToken token)
-    {
-        if (!request.HasFormContentType) throw PanelProblems.Validation("Icon upload must use multipart/form-data.");
-        IFormCollection form;
-        try { form = await request.ReadFormAsync(token); }
-        catch (InvalidDataException exception) when (exception.Message.Contains("length limit", StringComparison.OrdinalIgnoreCase))
-        { throw new PanelException(413, "ICON_TOO_LARGE", "The final server icon cannot exceed 256 KiB."); }
-        catch (InvalidDataException) { throw PanelProblems.Validation("The multipart form data is invalid."); }
-        return form.Files.GetFile("file") ?? throw PanelProblems.Validation("Multipart field 'file' is required.");
-    }
+    private static async Task<IResult> UploadLibraryIconAsync(HttpRequest request, ServerIconService icons, CancellationToken token) =>
+        Results.Ok(await icons.SaveLibraryAsync((await ReadUploadAsync(request, IconUpload, token)).File, token));
 
     private static async Task EnsureServerAsync(IDbContextFactory<StateDbContext> factory, Guid id, CancellationToken token)
     {

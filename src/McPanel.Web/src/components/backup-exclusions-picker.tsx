@@ -25,14 +25,8 @@ import {
   sameExcludedPaths,
   toggleExcludedPath,
 } from "@/lib/backup-exclusions"
+import { formatBytes } from "@/lib/format"
 import { imageFileType } from "@/lib/image-file"
-
-const formatBytes = (value: number) => {
-  if (value < 1024) return `${value} B`
-  if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KiB`
-  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MiB`
-  return `${(value / 1024 ** 3).toFixed(1)} GiB`
-}
 
 export function BackupExclusionsModal({
   serverId,

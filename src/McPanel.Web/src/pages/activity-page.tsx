@@ -2,14 +2,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Badge, Banner, Button, LinkButton, Table } from "@cloudflare/kumo"
 import { AlertCircleFilledIcon, CircleCheckFilledIcon, DownloadIcon, HistoryIcon, ListCheckIcon, Terminal2Icon } from "@/components/icons"
 import { api } from "@/lib/api"
+import { formatDate as formatTime } from "@/lib/format"
 import type { JobDto } from "@/lib/contracts"
 import { toast } from "@/lib/toast"
 import { ProgressBar } from "@/components/controls"
 import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
 import { Page } from "@/components/page"
 import { Section } from "@/components/section"
-
-const formatTime = (value: string) => new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value))
 
 function JobStateBadge({ job }: { job: JobDto }) {
   if (job.state === "Failed" || job.state === "Interrupted") return <Badge variant="error" appearance="dot">{job.state}</Badge>

@@ -376,13 +376,4 @@ public sealed class PersistentRuntimeTests : IAsyncLifetime
         public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
     }
-
-    private sealed class TestApplicationLifetime : IHostApplicationLifetime
-    {
-        private readonly CancellationTokenSource _stopping = new();
-        public CancellationToken ApplicationStarted => CancellationToken.None;
-        public CancellationToken ApplicationStopping => _stopping.Token;
-        public CancellationToken ApplicationStopped => CancellationToken.None;
-        public void StopApplication() => _stopping.Cancel();
-    }
 }

@@ -260,39 +260,18 @@ public sealed partial class PlayerService(
         return true;
     }
 
-    private static async Task SaveListWithDatabaseAsync(StateDbContext db, ListFile list, CancellationToken cancellationToken)
+    private static Task SaveListWithDatabaseAsync(StateDbContext db, ListFile list, CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(list.Path)!);
-        var temporary = list.Path + $".mcpanel-{Guid.NewGuid():N}.tmp";
-        var rollback = list.Path + $".mcpanel-{Guid.NewGuid():N}.rollback";
-        var activated = false;
-        var committed = false;
-        try
-        {
-            var content = list.Root.ToJsonString(JsonOptions) + Environment.NewLine;
-            await File.WriteAllTextAsync(temporary, content, new UTF8Encoding(false), cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (list.Existed) File.Replace(temporary, list.Path, rollback);
-            else File.Move(temporary, list.Path);
-            activated = true;
-            await db.SaveChangesAsync(CancellationToken.None);
-            committed = true;
-        }
-        finally
-        {
-            if (activated && !committed)
-            {
-                if (list.Existed)
-                {
-                    if (!File.Exists(rollback)) throw new IOException("The prior player list rollback file is missing.");
-                    if (File.Exists(list.Path)) File.Replace(rollback, list.Path, null);
-                    else File.Move(rollback, list.Path);
-                }
-                else if (File.Exists(list.Path)) File.Delete(list.Path);
-            }
-            if (File.Exists(temporary)) File.Delete(temporary);
-            if (File.Exists(rollback)) File.Delete(rollback);
-        }
+        var nonce = Guid.NewGuid().ToString("N");
+        var temporary = list.Path + $".mcpanel-{nonce}.tmp";
+        var rollback = list.Path + $".mcpanel-{nonce}.rollback";
+        var content = list.Root.ToJsonString(JsonOptions) + Environment.NewLine;
+        return DurableFile.ReplaceWithCommitAsync(
+            list.Path, temporary, rollback, list.Existed,
+            "The prior player list rollback file is missing.",
+            token => File.WriteAllTextAsync(temporary, content, new UTF8Encoding(false), token),
+            () => db.SaveChangesAsync(CancellationToken.None),
+            cancellationToken);
     }
 
     private static string Command(string action, string name) => action switch

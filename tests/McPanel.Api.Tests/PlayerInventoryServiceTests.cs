@@ -34,7 +34,7 @@ public sealed class PlayerInventoryServiceTests : IAsyncLifetime
         File.WriteAllText(Path.Combine(instance, "server.properties"), "level-name=world\n");
         var playerData = Path.Combine(instance, "world", "playerdata"); Directory.CreateDirectory(playerData);
         CreateFixture(Path.Combine(playerData, Uuid + ".dat"));
-        _service = new PlayerInventoryService(_paths, new Factory(_options), new AsyncKeyedLock(), new StoppedStatus());
+        _service = new PlayerInventoryService(_paths, new TestDbFactory<StateDbContext>(_options, static o => new StateDbContext(o)), new AsyncKeyedLock(), new FixedProcessStatus());
     }
 
     [Fact]
@@ -297,15 +297,7 @@ public sealed class PlayerInventoryServiceTests : IAsyncLifetime
 
     public Task DisposeAsync()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
+        TestSupport.CleanupDirectory(_root);
         return Task.CompletedTask;
     }
-
-    private sealed class Factory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-        public Task<StateDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) => Task.FromResult(new StateDbContext(options));
-    }
-    private sealed class StoppedStatus : IServerProcessStatus { public bool IsRunning(Guid serverId) => false; }
 }

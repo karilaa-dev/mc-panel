@@ -8,7 +8,7 @@ import { AlertTriangleFilledIcon, ArrowsExchangeIcon, CircleCheckFilledIcon, Cub
 import { api } from "@/lib/api"
 import { createClientRequestId } from "@/lib/client-request-id"
 import type { ChangeServerSoftwareRequest, ServerKind } from "@/lib/contracts"
-import { recommendedJavaMajor } from "@/lib/java-version"
+import { catalogBuilds, catalogLoaderBuilds, catalogVersions, compatibleJavaRuntimes, pickOrFirst, recommendedJavaMajor } from "@/lib/java-version"
 import { serverKindLabel } from "@/lib/server-kind"
 import { toast } from "@/lib/toast"
 import { FileInput, SegmentedControl, SwitchField } from "@/components/controls"
@@ -89,30 +89,19 @@ function ServerCoreSettings({ serverId }: { serverId: string }) {
       setExistingJar(software.data.launchTarget)
   }
 
-  const versions = useMemo(() => {
-    if (!catalog.data) return []
-    if (kind === "Velocity") return catalog.data.velocity ?? []
-    if (kind === "NeoForge") return catalog.data.neoForge
-    return catalog.data[kind.toLowerCase() as "vanilla" | "paper" | "fabric" | "forge"]
-  }, [catalog.data, kind])
+  const versions = useMemo(() => catalogVersions(catalog.data, kind), [catalog.data, kind])
   const selectedVersion = mode === "Official" && !versions.includes(version) ? (versions[0] ?? "") : version
-  const paperBuilds = kind === "Paper" ? (catalog.data?.paperBuilds[selectedVersion] ?? [])
-    : kind === "Velocity" ? (catalog.data?.velocityBuilds?.[selectedVersion] ?? []) : []
-  const selectedBuild = paperBuilds.some((item) => item.id === build) ? build : (paperBuilds[0]?.id ?? "")
+  const paperBuilds = catalogBuilds(catalog.data, kind, selectedVersion)
+  const selectedBuild = pickOrFirst(paperBuilds, build, (item) => item.id)
   const fabricLoaders = catalog.data?.fabricLoaders ?? []
   const fabricInstallers = catalog.data?.fabricInstallers ?? []
-  const loaderBuilds = kind === "Forge" ? (catalog.data?.forgeBuilds[selectedVersion] ?? [])
-    : kind === "NeoForge" ? (catalog.data?.neoForgeBuilds[selectedVersion] ?? []) : []
-  const selectedLoader = kind === "Fabric"
-    ? (fabricLoaders.some((item) => item.version === loader) ? loader : (fabricLoaders[0]?.version ?? ""))
-    : (loaderBuilds.some((item) => item.version === loader) ? loader : (loaderBuilds[0]?.version ?? ""))
-  const selectedInstaller = fabricInstallers.some((item) => item.version === installer) ? installer : (fabricInstallers[0]?.version ?? "")
+  const loaderBuilds = catalogLoaderBuilds(catalog.data, kind, selectedVersion)
+  const selectedLoader = pickOrFirst<{ version: string }>(kind === "Fabric" ? fabricLoaders : loaderBuilds, loader, (item) => item.version)
+  const selectedInstaller = pickOrFirst(fabricInstallers, installer, (item) => item.version)
   const targetKind: ServerKind = mode === "CustomJar" ? "CustomJar" : kind
   const requiredJava = recommendedJavaMajor(selectedVersion, targetKind, catalog.data?.velocityJava)
-  const compatibleJava = (java.data ?? []).filter((runtime) => targetKind === "Forge" && requiredJava === 8
-    ? runtime.major === 8 : runtime.major >= requiredJava)
-  const selectedJava = compatibleJava.some((runtime) => runtime.id === javaRuntimeId)
-    ? javaRuntimeId : (compatibleJava[0]?.id ?? "")
+  const compatibleJava = compatibleJavaRuntimes(java.data ?? [], targetKind, requiredJava)
+  const selectedJava = pickOrFirst(compatibleJava, javaRuntimeId, (runtime) => runtime.id)
   const awaitingJob = Boolean(changeJobId) && !isTerminalJob(changeJob.data?.state)
   const stopped = server.data?.state === "Stopped"
   const customReady = customSource === "upload" ? Boolean(customJar) : Boolean(existingJar)

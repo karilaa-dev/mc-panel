@@ -385,47 +385,17 @@ public sealed class ModrinthServiceTests : IDisposable
         => CreateService(kind, response, null);
 
     private (ModrinthService Service, Guid ServerId, RecordingHandler Handler) CreateService(
-        ServerKind kind,
-        Func<HttpRequestMessage, string> response,
-        Action<PanelPaths, Guid>? arrange)
+        ServerKind kind, Func<HttpRequestMessage, string> response, Action<PanelPaths, Guid>? arrange)
     {
-        var suffix = Guid.NewGuid().ToString("N");
-        var options = new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, suffix, "data"),
-            ConfigDirectory = Path.Combine(_root, suffix, "config")
-        };
-        var paths = new PanelPaths(options);
-        paths.EnsureCreated();
-        var dbOptions = new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(options.DataDirectory, "state.db")}").Options;
-        var factory = new TestStateDbContextFactory(dbOptions);
-        var serverId = Guid.NewGuid();
-        using (var db = factory.CreateDbContext())
-        {
-            db.Database.EnsureCreated();
-            db.Servers.Add(new ServerEntity
-            {
-                Id = serverId,
-                Name = "Catalog",
-                Kind = kind,
-                Version = "1.21.1",
-                JavaRuntimeId = "java",
-                EulaAcceptedAt = DateTimeOffset.UtcNow,
-                State = ServerState.Stopped
-            });
-            db.SaveChanges();
-        }
+        var (_, paths) = TestSupport.CreatePaths(Path.Combine(_root, Guid.NewGuid().ToString("N")));
+        var (factory, _, serverId) = TestSupport.CreateServerDatabasesAsync(paths, kind, "1.21.1", "Catalog", sharedCache: false).GetAwaiter().GetResult();
         arrange?.Invoke(paths, serverId);
         var handler = new RecordingHandler(response);
         var client = new ValidatedDownloadClient(new StubHttpClientFactory(handler));
         return (new ModrinthService(client, paths, factory), serverId, handler);
     }
 
-    public void Dispose()
-    {
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
-    }
+    public void Dispose() => TestSupport.CleanupDirectory(_root);
 
     private sealed class RecordingHandler(Func<HttpRequestMessage, string> response) : HttpMessageHandler
     {
@@ -442,18 +412,5 @@ public sealed class ModrinthServiceTests : IDisposable
                 Content = new StringContent(response(request))
             });
         }
-    }
-
-    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
-    }
-
-    private sealed class TestStateDbContextFactory(DbContextOptions<StateDbContext> options)
-        : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-        public Task<StateDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) =>
-            Task.FromResult(CreateDbContext());
     }
 }

@@ -5,25 +5,14 @@ set -Eeuo pipefail
 test_root="$(mktemp -d)"
 test_script_dir="$(dirname -- "${BASH_SOURCE[0]}")"
 test_repo_root="$(realpath -e -- "$test_script_dir/..")"
+# shellcheck disable=SC1091
+source "$test_script_dir/mcpanel-test-lib.sh"
 
-cleanup() {
-  rm -rf -- "$test_root"
-}
+cleanup() { rm -rf -- "$test_root"; }
 trap cleanup EXIT
 
-fail() {
-  printf 'FAIL: %s\n' "$*" >&2
-  exit 1
-}
-
-assert_fails() {
-  local label="$1"
-  shift
-  if ("$@" >/dev/null 2>&1); then fail "$label: command unexpectedly succeeded"; fi
-}
-
 create_release() {
-  local release="$1" commit="$2" release_dir manager manager_checksum
+  local release="$1" commit="$2" release_dir manager manager_checksum zero_sha
   release_dir="$test_root/releases/$release"
   manager="$release_dir/mcpanel-$commit.sh"
   mkdir -p -- "$release_dir"
@@ -38,13 +27,8 @@ fi
 EOF
   chmod 0755 "$manager"
   manager_checksum="$(sha256sum --binary -- "$manager" | awk '{print $1}')"
-  {
-    printf 'schema=1\n'
-    printf 'commit=%s\n' "$commit"
-    printf 'script_sha256=%s\n' "$manager_checksum"
-    printf 'linux_x64_sha256=%064d\n' 0
-    printf 'linux_arm64_sha256=%064d\n' 0
-  } > "$release_dir/release-manifest.txt"
+  zero_sha="$(printf '%064d' 0)"
+  write_release_manifest "$release_dir/release-manifest.txt" "$commit" "$manager_checksum" "$zero_sha" "$zero_sha"
 }
 
 test_failed_manager_cleanup() {

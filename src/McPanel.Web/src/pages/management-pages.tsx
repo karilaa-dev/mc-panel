@@ -4,6 +4,7 @@ import { useParams, useSearchParams } from "react-router-dom"
 import { Badge, Button, DropdownMenu, Input, Label, Select, Switch, Table, Tabs } from "@cloudflare/kumo"
 import { ArrowDownIcon, ArrowUpIcon, CalendarCheckIcon, CoffeeIcon, DeviceDesktopIcon, DotsIcon, HistoryIcon, MoonIcon, PencilIcon, PlayerPlayIcon, PlusIcon, RefreshIcon, SunIcon, TrashIcon } from "@/components/icons"
 import { api } from "@/lib/api"
+import { formatDate } from "@/lib/format"
 import { withFrequencyDefaults } from "@/lib/schedule-defaults"
 import { toast } from "@/lib/toast"
 import type {
@@ -24,10 +25,6 @@ import { PanelBackups } from "@/components/panel-backups"
 import { DetailList, Section } from "@/components/section"
 import { PanelIconExplorer } from "@/components/server-icon"
 import { useTheme } from "@/components/theme-provider"
-
-const formatDate = (value?: string) => value
-  ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value))
-  : "Never"
 
 const actionTypes: ScheduleActionType[] = ["Start", "Stop", "Restart", "Backup", "InventoryBackup", "Update", "Command"]
 const actionLabel = (action: ScheduleActionType) => action === "InventoryBackup" ? "All player inventories" : action

@@ -1,11 +1,10 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { render, screen, waitFor } from "@testing-library/react"
+import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
-import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
+import type { ServerState } from "@/lib/contracts"
 import { PlayersPage } from "@/pages/operations-pages"
+import { makeServer, renderRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>()
@@ -23,37 +22,8 @@ vi.mock("@/lib/api", async (importOriginal) => {
 
 const mockedApi = vi.mocked(api)
 
-function server(state: ServerState): ServerSummaryDto {
-  return {
-    id: "server-1",
-    name: "Test server",
-    kind: "Paper",
-    version: "1.21.8",
-    state,
-    port: 25565,
-    memoryMb: 2048,
-    playerCount: 0,
-    maxPlayers: 20,
-    cpuPercent: 0,
-    memoryUsedMb: 0,
-    uptimeSeconds: 0,
-    restartRequired: false,
-    startOnBoot: false,
-  }
-}
-
-function renderPage() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(
-    <MemoryRouter initialEntries={["/servers/server-1/players"]}>
-      <QueryClientProvider client={client}>
-        <Routes>
-          <Route path="/servers/:serverId/players" element={<PlayersPage />} />
-        </Routes>
-      </QueryClientProvider>
-    </MemoryRouter>,
-  )
-}
+const server = (state: ServerState) => makeServer({ state })
+const renderPage = () => renderRoute("/servers/server-1/players", "/servers/:serverId/players", <PlayersPage />)
 
 describe("PlayersPage", () => {
   beforeEach(() => {

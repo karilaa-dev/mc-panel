@@ -74,38 +74,34 @@ public sealed class ModMetadataService(
         }
     }
 
-    internal async Task<ModFileDto> ReadFileAsync(ServerKind kind, string path, CancellationToken cancellationToken)
+    private async Task<ModFileDto> OpenArchiveAsync(string path, string kindLabel, Func<FileInfo, ZipArchive, Task<ModFileDto>> read, Func<Exception, bool> isExpected)
     {
         var info = new FileInfo(path);
         if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)
-            return Invalid(info, "Symbolic-link mod files are not scanned.");
+            return Invalid(info, $"Symbolic-link {kindLabel} files are not scanned.");
         try
         {
             using var archive = ZipFile.OpenRead(path);
             if (archive.Entries.Count > options.Value.MaxArchiveEntries)
                 return Invalid(info, "The JAR contains too many archive entries.");
+            return await read(info, archive);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception exception) when (isExpected(exception)) { return Invalid(info, CleanMessage(exception.Message)); }
+    }
+
+    internal Task<ModFileDto> ReadFileAsync(ServerKind kind, string path, CancellationToken cancellationToken) =>
+        OpenArchiveAsync(path, "mod", async (info, archive) =>
+        {
             var manifest = await ReadManifestAsync(archive, cancellationToken);
             var result = await ReadMetadataAsync(kind, info, archive, manifest, cancellationToken);
             var icon = await IconEntryAsync(archive, cancellationToken);
             return result with { HasIcon = icon is not null, IconRevision = icon is null ? null : IconRevision(icon) };
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception exception) when (exception is InvalidDataException or JsonException or IOException or UnauthorizedAccessException or TomlException)
-        {
-            return Invalid(info, CleanMessage(exception.Message));
-        }
-    }
+        }, e => e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException or TomlException);
 
-    internal async Task<ModFileDto> ReadPluginFileAsync(string path, CancellationToken cancellationToken, bool velocity = false)
-    {
-        var info = new FileInfo(path);
-        if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)
-            return Invalid(info, "Symbolic-link plugin files are not scanned.");
-        try
+    internal Task<ModFileDto> ReadPluginFileAsync(string path, CancellationToken cancellationToken, bool velocity = false) =>
+        OpenArchiveAsync(path, "plugin", async (info, archive) =>
         {
-            using var archive = ZipFile.OpenRead(path);
-            if (archive.Entries.Count > options.Value.MaxArchiveEntries)
-                return Invalid(info, "The JAR contains too many archive entries.");
             if (velocity)
             {
                 var velocityDescriptor = FindEntry(archive, "velocity-plugin.json");
@@ -119,15 +115,8 @@ public sealed class ModMetadataService(
             }
             var descriptor = FindEntry(archive, "paper-plugin.yml") ?? FindEntry(archive, "plugin.yml");
             if (descriptor is null) return Unrecognized(info, "No Paper or Bukkit plugin descriptor was found.");
-            var declaration = ParsePluginDescriptor(await ReadTextAsync(descriptor, cancellationToken));
-            return Parsed(info, descriptor.FullName, null, [declaration]);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException or JsonException or YamlException or DecoderFallbackException)
-        {
-            return Invalid(info, CleanMessage(exception.Message));
-        }
-    }
+            return Parsed(info, descriptor.FullName, null, [ParsePluginDescriptor(await ReadTextAsync(descriptor, cancellationToken))]);
+        }, e => e is InvalidDataException or IOException or UnauthorizedAccessException or JsonException or YamlException or DecoderFallbackException);
 
     internal const long MaximumIconBytes = 1024 * 1024;
 
@@ -253,36 +242,26 @@ public sealed class ModMetadataService(
     private static readonly SafePathResolver IconResolver = new();
 
     private async Task<ModFileDto> ReadMetadataAsync(
-        ServerKind kind,
-        FileInfo file,
-        ZipArchive archive,
-        IReadOnlyDictionary<string, string> manifest,
-        CancellationToken cancellationToken)
+        ServerKind kind, FileInfo file, ZipArchive archive, IReadOnlyDictionary<string, string> manifest, CancellationToken cancellationToken)
     {
-        var fabric = FindEntry(archive, "fabric.mod.json");
-        var forge = FindEntry(archive, "META-INF/mods.toml");
-        var neoForge = FindEntry(archive, "META-INF/neoforge.mods.toml");
-        var legacyForge = FindEntry(archive, "mcmod.info");
-
-        if (kind == ServerKind.Fabric && fabric is not null)
-            return await ReadFabricAsync(file, fabric, cancellationToken);
-        if (kind == ServerKind.Forge)
+        // Prefer the server's own loader descriptor, then fall back to any valid descriptor so the inventory stays descriptive.
+        string[] order = kind switch
         {
-            if (forge is not null) return await ReadTomlAsync(file, forge, "mods.toml", manifest, cancellationToken);
-            if (legacyForge is not null) return await ReadLegacyForgeAsync(file, legacyForge, cancellationToken);
-        }
-        if (kind == ServerKind.NeoForge)
+            ServerKind.Forge => ["META-INF/mods.toml", "mcmod.info", "fabric.mod.json", "META-INF/neoforge.mods.toml"],
+            ServerKind.NeoForge => ["META-INF/neoforge.mods.toml", "META-INF/mods.toml", "fabric.mod.json", "mcmod.info"],
+            _ => ["fabric.mod.json", "META-INF/neoforge.mods.toml", "META-INF/mods.toml", "mcmod.info"]
+        };
+        foreach (var path in order)
         {
-            if (neoForge is not null) return await ReadTomlAsync(file, neoForge, "neoforge.mods.toml", manifest, cancellationToken);
-            if (forge is not null) return await ReadTomlAsync(file, forge, "mods.toml", manifest, cancellationToken);
+            if (FindEntry(archive, path) is not { } entry) continue;
+            return path switch
+            {
+                "fabric.mod.json" => await ReadFabricAsync(file, entry, cancellationToken),
+                "META-INF/neoforge.mods.toml" => await ReadTomlAsync(file, entry, "neoforge.mods.toml", manifest, cancellationToken),
+                "META-INF/mods.toml" => await ReadTomlAsync(file, entry, "mods.toml", manifest, cancellationToken),
+                _ => await ReadLegacyForgeAsync(file, entry, cancellationToken)
+            };
         }
-
-        // Still expose valid metadata from a JAR built for a different loader. The inventory is
-        // intentionally descriptive; it does not claim compatibility or perform dependency checks.
-        if (fabric is not null) return await ReadFabricAsync(file, fabric, cancellationToken);
-        if (neoForge is not null) return await ReadTomlAsync(file, neoForge, "neoforge.mods.toml", manifest, cancellationToken);
-        if (forge is not null) return await ReadTomlAsync(file, forge, "mods.toml", manifest, cancellationToken);
-        if (legacyForge is not null) return await ReadLegacyForgeAsync(file, legacyForge, cancellationToken);
         return Unrecognized(file);
     }
 

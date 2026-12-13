@@ -1,11 +1,10 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { fireEvent, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { createMemoryRouter, RouterProvider } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api, ApiError } from "@/lib/api"
 import type { RuntimeConfigurationDto, ServerPropertiesDto, ServerState } from "@/lib/contracts"
 import { RuntimeSettingsPage, ServerPropertiesPage } from "@/pages/core-pages"
+import { makeServer, renderDataRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/api")>()),
@@ -49,19 +48,11 @@ const runtime: RuntimeConfigurationDto = {
   crashRecovery: true,
 }
 
-function server(state: ServerState, kind: "Vanilla" | "Paper" | "Fabric" | "Velocity" = "Paper") {
-  return {
-    id: "server-1", name: "Test server", kind, version: "1.21.8", state, port: 25565,
-    memoryMb: 4096, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0,
-    restartRequired: false, startOnBoot: false,
-  } as const
-}
+const server = (state: ServerState, kind: "Vanilla" | "Paper" | "Fabric" | "Velocity" = "Paper") =>
+  makeServer({ kind, state, memoryMb: 4096 })
 
-function renderPage(page: "properties" | "runtime") {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const router = createMemoryRouter([{ path: `/servers/:serverId/${page}`, element: page === "properties" ? <ServerPropertiesPage /> : <RuntimeSettingsPage /> }], { initialEntries: [`/servers/server-1/${page}`] })
-  return render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
-}
+const renderPage = (page: "properties" | "runtime") =>
+  renderDataRoute(`/servers/server-1/${page}`, [{ path: `/servers/:serverId/${page}`, element: page === "properties" ? <ServerPropertiesPage /> : <RuntimeSettingsPage /> }])
 
 describe("ServerPropertiesPage", () => {
   beforeEach(() => {

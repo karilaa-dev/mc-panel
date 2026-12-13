@@ -1,18 +1,12 @@
 // MCPANEL_WEB_URL=http://127.0.0.1:5174 node scripts/check-activity-views.mjs
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
-const base = process.env.MCPANEL_WEB_URL || 'http://127.0.0.1:5174';
-const evidence = await mkdtemp(join(tmpdir(), 'mcpanel-activity-'));
-const browser = await chromium.launch({ executablePath: process.env.MCPANEL_CHROMIUM_PATH || undefined });
-try {
+import { assertFitsViewport, baseUrl, createEvidenceDir, defaultAuthPayload, openFixturePage, withBrowser } from './browser-harness.mjs';
+const base = baseUrl('http://127.0.0.1:5174');
+const evidence = await createEvidenceDir('mcpanel-activity-');
+await withBrowser(async (browser) => {
   for (const [theme, width, height] of [['dark', 1440, 1000], ['light', 1440, 1000], ['dark', 390, 844]]) {
-    const page = await browser.newPage({ viewport: { width, height } });
-    const errors = [];
-    page.on('pageerror', error => errors.push(error.message));
-    await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
+    const { page, errors } = await openFixturePage(browser, { theme, width, height });
     let incidents = [
       {id:'one',code:'RECOVERY_BUNDLE_FAILED',message:"Access to the path '/etc/mcpanel/mcpanel.env' is denied.",openedAt:'2026-09-05T00:00:00Z'},
       {id:'two',serverId:'survival',code:'BACKUP_FAILED',message:'The backup destination is full. Free some disk space and retry.',openedAt:'2026-09-05T01:00:00Z'},
@@ -20,10 +14,8 @@ try {
     await page.route('**/api/v1/**', async route => {
       const p = new URL(route.request().url()).pathname.replace('/api/v1', '');
       assert.equal(route.request().method(), 'GET');
-      let body = [];
-      if (p === '/auth/status') body = {authenticated:true, setupRequired:false};
-      else if (p === '/auth/antiforgery') body = {token:'test-token'};
-      else if (p === '/servers') body = [{id:'survival',name:'Survival',kind:'Paper',version:'1.21',state:'Stopped'}, {id:'creative',name:'Creative',kind:'Vanilla',version:'1.21',state:'Stopped'}];
+      let body = defaultAuthPayload(p) ?? [];
+      if (p === '/servers') body = [{id:'survival',name:'Survival',kind:'Paper',version:'1.21',state:'Stopped'}, {id:'creative',name:'Creative',kind:'Vanilla',version:'1.21',state:'Stopped'}];
       else if (p === '/incidents') body = incidents;
       else if (p === '/jobs') body = [
         {id:'job',type:'Backup',serverId:'survival',state:'Failed',canRetry:true,message:'Failed',error:"Access to the path '/etc/mcpanel/mcpanel.env' is denied.",createdAt:'2026-09-05T00:00:00Z'},
@@ -37,7 +29,7 @@ try {
     await page.goto(base + '/activity');
     await page.getByText('Panel backup failed', {exact:true}).waitFor();
     assert.equal(await page.getByText('Machine recovery', {exact:true}).count(),0);
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Activity overflows');
+    await assertFitsViewport(page, 'Activity overflows');
     const operations = page.getByRole('region', {name:'Operations', exact:true});
     await operations.getByText('Failed', {exact:true}).first().waitFor();
     const activeRow = operations.getByRole('row').filter({has: page.getByRole('progressbar')});
@@ -62,7 +54,7 @@ try {
     await page.getByRole('checkbox', {name:'Survival',exact:true}).check();
     assert.ok(await page.getByRole('button', {name:'Export 1 selected instance',exact:true}).isEnabled());
     assert.ok(await page.getByRole('tab',{name:'Backups',exact:true}).getAttribute('aria-selected') === 'true');
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Settings overflows');
+    await assertFitsViewport(page, 'Settings overflows');
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({path:join(evidence,`backups-${theme}-${width}.png`), fullPage:true});
     incidents = [];
@@ -72,4 +64,4 @@ try {
     await page.close();
   }
   console.log(`Activity and backups desktop/mobile checks passed. Screenshots: ${evidence}`);
-} finally { await browser.close(); }
+});

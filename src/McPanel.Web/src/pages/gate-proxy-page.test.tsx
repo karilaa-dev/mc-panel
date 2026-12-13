@@ -1,11 +1,10 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { render, screen, waitFor } from "@testing-library/react"
+import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
-import { defaultGateClassicConfiguration, type GateStatusDto, type ServerSummaryDto } from "@/lib/contracts"
+import { defaultGateClassicConfiguration } from "@/lib/contracts"
 import { GateProxyPage } from "@/pages/gate-proxy-page"
+import { makeGateStatus, makeServer, renderRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({ api: {
   gateVersions: vi.fn(), gate: vi.fn(), server: vi.fn(), updateGate: vi.fn(), saveGate: vi.fn(),
@@ -13,16 +12,9 @@ vi.mock("@/lib/api", () => ({ api: {
   checkGateBackends: vi.fn(),
 } }))
 const mockedApi = vi.mocked(api)
-const gateServer: ServerSummaryDto = { id: "gate-1", name: "Edge Gate", kind: "Gate", version: "0.71.1", state: "Stopped", port: 25565, memoryMb: 256, playerCount: 0, maxPlayers: 0, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0, restartRequired: false, startOnBoot: false, addressRevision: "address-1" }
-const status: GateStatusDto = {
-  serverId: "gate-1",
-  installation: { installed: true, version: "0.71.1", latestVersion: "0.71.1", updateAvailable: false },
-  runtime: { state: "Stopped", desiredRunning: false, activeConnections: 0, onlinePlayers: 0 },
-  configuration: { mode: "Classic", defaultServerId: "server-1", backendServerIds: ["server-1"], externalBackends: [], classicForwardingMode: "Velocity", hasVelocitySecret: false, hasBungeeGuardSecret: false, revision: "revision-1", configurationDirty: false, listenerPort: 25565, startOnBoot: false, crashRecovery: true, classic: defaultGateClassicConfiguration },
-  routes: [],
-  warnings: [],
-}
-function renderPage() { return render(<MemoryRouter initialEntries={["/servers/gate-1/gate"]}><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><Routes><Route path="/servers/:serverId/gate" element={<GateProxyPage />} /></Routes></QueryClientProvider></MemoryRouter>) }
+const gateServer = makeServer({ id: "gate-1", name: "Edge Gate", kind: "Gate", version: "0.71.1", memoryMb: 256, maxPlayers: 0, addressRevision: "address-1" })
+const status = makeGateStatus()
+const renderPage = () => renderRoute("/servers/gate-1/gate", "/servers/:serverId/gate", <GateProxyPage />)
 
 describe("GateProxyPage", () => {
   beforeEach(() => {

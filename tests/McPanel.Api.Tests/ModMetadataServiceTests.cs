@@ -306,63 +306,19 @@ public sealed class ModMetadataServiceTests : IDisposable
         Assert.Equal(second.IconRevision, Assert.Single(await service.ListAsync(serverId, CancellationToken.None)).IconRevision);
     }
 
-    private static void CreateBinaryJar(string path, params (string Path, byte[] Content)[] entries)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
-        foreach (var item in entries)
-        {
-            using var stream = archive.CreateEntry(item.Path).Open();
-            stream.Write(item.Content);
-        }
-    }
+    private static void CreateBinaryJar(string path, params (string Path, byte[] Content)[] entries) =>
+        TestArchives.WriteBinaryZip(path, entries);
 
     private (ModMetadataService Service, PanelPaths Paths, Guid ServerId) CreateService(ServerKind kind, int maxArchiveEntries = 20_000)
     {
-        var suffix = Guid.NewGuid().ToString("N");
-        var panelOptions = new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, suffix, "data"),
-            ConfigDirectory = Path.Combine(_root, suffix, "config"),
-            MaxArchiveEntries = maxArchiveEntries
-        };
-        var paths = new PanelPaths(panelOptions);
-        paths.EnsureCreated();
-        var dbOptions = new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(panelOptions.DataDirectory, "state.db")}").Options;
-        var factory = new TestStateDbContextFactory(dbOptions);
-        var serverId = Guid.NewGuid();
-        using (var db = factory.CreateDbContext())
-        {
-            db.Database.EnsureCreated();
-            db.Servers.Add(new ServerEntity
-            {
-                Id = serverId, Name = "Mods", Kind = kind, Version = "1.21.1",
-                JavaRuntimeId = "java", EulaAcceptedAt = DateTimeOffset.UtcNow, State = ServerState.Stopped
-            });
-            db.SaveChanges();
-        }
+        var (panelOptions, paths) = TestSupport.CreatePaths(Path.Combine(_root, Guid.NewGuid().ToString("N")), o => o.MaxArchiveEntries = maxArchiveEntries);
+        var (factory, _, serverId) = TestSupport.CreateServerDatabasesAsync(paths, kind, "1.21.1", "Mods", sharedCache: false).GetAwaiter().GetResult();
         Directory.CreateDirectory(Path.Combine(paths.Instance(serverId), "mods"));
         return (new ModMetadataService(paths, factory, Options.Create(panelOptions)), paths, serverId);
     }
 
-    private static void CreateJar(string path, params (string Path, string Content)[] entries)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
-        foreach (var item in entries)
-        {
-            var entry = archive.CreateEntry(item.Path);
-            using var writer = new StreamWriter(entry.Open());
-            writer.Write(item.Content);
-        }
-    }
+    private static void CreateJar(string path, params (string Path, string Content)[] entries) =>
+        TestArchives.WriteTextZip(path, entries);
 
-    private sealed class TestStateDbContextFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-        public Task<StateDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) => Task.FromResult(CreateDbContext());
-    }
-
-    public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, true); }
+    public void Dispose() => TestSupport.CleanupDirectory(_root);
 }

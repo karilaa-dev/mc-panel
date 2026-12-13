@@ -686,10 +686,7 @@ done
         using var response = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/actions/dance", "{}");
 
         await AssertProblemAsync(response, HttpStatusCode.BadRequest, "VALIDATION_FAILED");
-        await using var scope = _factory!.Services.CreateAsyncScope();
-        var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var db = await stateFactory.CreateDbContextAsync();
-        Assert.Empty(await db.Jobs.ToListAsync());
+        Assert.Equal(0, await CountJobsAsync());
     }
 
     [Fact]
@@ -701,10 +698,8 @@ done
             await AssertProblemAsync(paper, HttpStatusCode.BadRequest, "VALIDATION_FAILED");
 
         var fabricId = Guid.NewGuid();
-        await using (var scope = _factory!.Services.CreateAsyncScope())
+        await WithStateDbAsync(async db =>
         {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
             db.Servers.Add(new ServerEntity
             {
                 Id = fabricId, Name = "Fabric inventory", Kind = ServerKind.Fabric, Version = "1.20.4",
@@ -712,15 +707,9 @@ done
                 JavaRuntimeId = JavaId, EulaAcceptedAt = DateTimeOffset.UtcNow
             });
             await db.SaveChangesAsync();
-        }
+        });
         var mods = Path.Combine(_paths!.Instance(fabricId), "mods");
-        Directory.CreateDirectory(mods);
-        using (var archive = ZipFile.Open(Path.Combine(mods, "valid.jar"), ZipArchiveMode.Create))
-        {
-            var entry = archive.CreateEntry("fabric.mod.json");
-            await using var writer = new StreamWriter(entry.Open());
-            await writer.WriteAsync("{\"id\":\"valid\",\"name\":\"Valid Mod\",\"version\":\"1.0\"}");
-        }
+        TestArchives.WriteTextZip(Path.Combine(mods, "valid.jar"), ("fabric.mod.json", "{\"id\":\"valid\",\"name\":\"Valid Mod\",\"version\":\"1.0\"}"));
         await File.WriteAllTextAsync(Path.Combine(mods, "broken.jar"), "not a jar");
 
         using var response = await _client.GetAsync($"/api/v1/servers/{fabricId}/mods");
@@ -750,11 +739,8 @@ done
         using var response = await SendJsonAsync(HttpMethod.Post, "/api/v1/servers", request);
 
         await AssertProblemAsync(response, HttpStatusCode.BadRequest, "VALIDATION_FAILED");
-        await using var scope = _factory!.Services.CreateAsyncScope();
-        var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var db = await stateFactory.CreateDbContextAsync();
-        Assert.Single(await db.Servers.ToListAsync());
-        Assert.Empty(await db.Jobs.ToListAsync());
+        Assert.Single(await WithStateDbAsync(db => db.Servers.ToListAsync()));
+        Assert.Equal(0, await CountJobsAsync());
     }
 
     [Fact]
@@ -787,10 +773,7 @@ done
         using (var control = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/schedules", Schedule("nightly\nrestart")))
             await AssertProblemAsync(control, HttpStatusCode.BadRequest, "VALIDATION_FAILED");
 
-        await using var scope = _factory!.Services.CreateAsyncScope();
-        var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var db = await stateFactory.CreateDbContextAsync();
-        Assert.Equal(validName, Assert.Single(await db.Schedules.ToListAsync()).Name);
+        Assert.Equal(validName, Assert.Single(await WithStateDbAsync(db => db.Schedules.ToListAsync())).Name);
     }
 
     [Fact]
@@ -896,10 +879,7 @@ done
         Assert.Equal(512, document.RootElement.GetProperty("motd").GetString()!.Length);
         Assert.Equal(128, document.RootElement.GetProperty("worldName").GetString()!.Length);
         Assert.Equal(2048, document.RootElement.GetProperty("jvmArguments").GetString()!.Length);
-        await using var scope = _factory!.Services.CreateAsyncScope();
-        var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var db = await stateFactory.CreateDbContextAsync();
-        Assert.Equal(2048, (await db.Servers.SingleAsync(x => x.Id == _serverId)).JvmArguments.Length);
+        Assert.Equal(2048, (await ReadServerAsync()).JvmArguments.Length);
     }
 
     [Fact]
@@ -1024,15 +1004,13 @@ done
     [Fact]
     public async Task Colored_player_events_reconcile_uuid_and_remove_legacy_ansi_leak()
     {
-        await using (var scope = _factory!.Services.CreateAsyncScope())
+        await WithStateDbAsync(async db =>
         {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
             db.Players.AddRange(
                 new PlayerEntity { ServerId = _serverId, Name = "11mKaRiLaA", Online = true },
                 new PlayerEntity { ServerId = _serverId, Name = "KaRiLaA", Uuid = "b67e9dfc-d4d7-4f31-b30b-e1ab374cb0ee" });
             await db.SaveChangesAsync();
-        }
+        });
         using (var listed = await _client!.GetAsync($"/api/v1/servers/{_serverId}/players"))
         {
             Assert.Equal(HttpStatusCode.OK, listed.StatusCode);
@@ -1044,10 +1022,7 @@ done
             console.AppendAsync(_serverId, "stdout", "UUID of player KaRiLaA is b67e9dfc-d4d7-4f31-b30b-e1ab374cb0ee"),
             console.AppendAsync(_serverId, "stdout", "[Server thread/INFO]: \u001b[38;5;11mKaRiLaA\u001b[0m joined the game"));
 
-        await using var verifyScope = _factory.Services.CreateAsyncScope();
-        var verifyFactory = verifyScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var verify = await verifyFactory.CreateDbContextAsync();
-        var player = Assert.Single(await verify.Players.Where(x => x.ServerId == _serverId).ToListAsync());
+        var player = Assert.Single(await WithStateDbAsync(db => db.Players.Where(x => x.ServerId == _serverId).ToListAsync()));
         Assert.Equal("KaRiLaA", player.Name);
         Assert.Equal("b67e9dfc-d4d7-4f31-b30b-e1ab374cb0ee", player.Uuid);
         Assert.True(player.Online);
@@ -1183,18 +1158,13 @@ done
         using var loaded = await _client!.GetAsync($"/api/v1/servers/{_serverId}/properties");
         using var loadedJson = JsonDocument.Parse(await loaded.Content.ReadAsStringAsync());
         var revision = loadedJson.RootElement.GetProperty("revision").GetString()!;
-        await using (var triggerScope = _factory!.Services.CreateAsyncScope())
-        {
-            var stateFactory = triggerScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            await db.Database.ExecuteSqlRawAsync("""
+        await ExecuteSqlAsync("""
 CREATE TRIGGER fail_properties_server_update
 BEFORE UPDATE ON Servers
 BEGIN
     SELECT RAISE(ABORT, 'forced properties update failure');
 END;
 """);
-        }
         var body = JsonSerializer.Serialize(new
         {
             revision,
@@ -1214,10 +1184,8 @@ END;
     {
         var file = Path.Combine(_paths!.Instance(_serverId), "server.properties");
         var priorBytes = await File.ReadAllBytesAsync(file);
-        await using (var seedScope = _factory!.Services.CreateAsyncScope())
+        await WithStateDbAsync(async db =>
         {
-            var stateFactory = seedScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
             db.Servers.Add(new ServerEntity
             {
                 Id = Guid.NewGuid(), Name = "Port owner", Kind = ServerKind.Paper, Version = "1.21.8",
@@ -1225,7 +1193,7 @@ END;
                 JavaRuntimeId = JavaId, EulaAcceptedAt = DateTimeOffset.UtcNow
             });
             await db.SaveChangesAsync();
-        }
+        });
         using var loaded = await _client!.GetAsync($"/api/v1/servers/{_serverId}/properties");
         using var loadedJson = JsonDocument.Parse(await loaded.Content.ReadAsStringAsync());
         var body = JsonSerializer.Serialize(new
@@ -1365,18 +1333,13 @@ END;
         var instance = _paths!.Instance(_serverId);
         var path = Path.Combine(instance, "banned-players.json");
         await File.WriteAllTextAsync(Path.Combine(instance, "server.properties"), "online-mode=false\n");
-        await using (var triggerScope = _factory!.Services.CreateAsyncScope())
-        {
-            var stateFactory = triggerScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            await db.Database.ExecuteSqlRawAsync("""
+        await ExecuteSqlAsync("""
 CREATE TRIGGER fail_player_insert
 BEFORE INSERT ON Players
 BEGIN
     SELECT RAISE(ABORT, 'forced player insert failure');
 END;
 """);
-        }
 
         using var response = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/players/Notch/ban", "{}");
 
@@ -1402,10 +1365,7 @@ END;
             using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             Assert.True(result.RootElement.GetProperty("operator").GetBoolean());
             Assert.False(File.Exists(Path.Combine(instance, "ops.json")));
-            await using var scope = _factory!.Services.CreateAsyncScope();
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            Assert.True((await db.Players.SingleAsync(x => x.ServerId == _serverId && x.Name == "Alex")).Operator);
+            Assert.True((await WithStateDbAsync(db => db.Players.SingleAsync(x => x.ServerId == _serverId && x.Name == "Alex"))).Operator);
         }
         finally
         {
@@ -1468,10 +1428,7 @@ END;
 
             await AssertProblemAsync(response, HttpStatusCode.Conflict, "SERVER_BUSY");
             Assert.False(Directory.Exists(instance));
-            await using var scope = _factory!.Services.CreateAsyncScope();
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            var server = await db.Servers.AsNoTracking().SingleAsync(x => x.Id == _serverId);
+            var server = await ReadServerAsync();
             Assert.Equal(state, server.State);
             Assert.False(server.RestartRequired);
         }
@@ -1489,10 +1446,7 @@ END;
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var properties = await File.ReadAllTextAsync(Path.Combine(instance, "server.properties"));
         Assert.Contains("motd=Validation server", properties);
-        await using var scope = _factory!.Services.CreateAsyncScope();
-        var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var db = await stateFactory.CreateDbContextAsync();
-        var server = await db.Servers.AsNoTracking().SingleAsync(x => x.Id == _serverId);
+        var server = await ReadServerAsync();
         Assert.Equal(ServerState.Crashed, server.State);
         Assert.False(server.RestartRequired);
     }
@@ -1528,18 +1482,13 @@ END;
         var file = Path.Combine(_paths!.Instance(_serverId), "server.properties");
         if (!existingFile) File.Delete(file);
         var priorBytes = existingFile ? await File.ReadAllBytesAsync(file) : null;
-        await using (var triggerScope = _factory!.Services.CreateAsyncScope())
-        {
-            var stateFactory = triggerScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            await db.Database.ExecuteSqlRawAsync("""
+        await ExecuteSqlAsync("""
 CREATE TRIGGER fail_server_update
 BEFORE UPDATE ON Servers
 BEGIN
     SELECT RAISE(ABORT, 'forced server update failure');
 END;
 """);
-        }
         var configuration = ValidConfiguration();
         configuration["motd"] = "Must be rolled back";
         configuration["port"] = 32_124;
@@ -1713,62 +1662,36 @@ END;
     [Fact]
     public async Task Backup_creation_succeeds_for_stopped_server_without_a_process()
     {
-        using var response = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/backups", "{}");
-        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-
-        var job = await WaitForJobAsync(document.RootElement.GetProperty("id").GetGuid());
+        var job = await PostJobAndWaitAsync($"/api/v1/servers/{_serverId}/backups");
 
         Assert.Equal("Completed", job.GetProperty("state").GetString());
-        await using var scope = _factory!.Services.CreateAsyncScope();
-        var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var db = await stateFactory.CreateDbContextAsync();
-        var backup = Assert.Single(await db.Backups.AsNoTracking().ToListAsync());
+        var backup = Assert.Single(await WithStateDbAsync(db => db.Backups.AsNoTracking().ToListAsync()));
         Assert.True(File.Exists(Path.Combine(_paths!.ServerBackups(_serverId), backup.FileName)));
-        Assert.Equal(ServerState.Stopped, (await db.Servers.AsNoTracking().SingleAsync(x => x.Id == _serverId)).State);
+        Assert.Equal(ServerState.Stopped, (await ReadServerAsync()).State);
     }
 
     [Fact]
     public async Task Backup_restore_uses_the_software_metadata_captured_before_a_core_change()
     {
-        await using (var scope = _factory!.Services.CreateAsyncScope())
-        {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            var server = await db.Servers.SingleAsync(x => x.Id == _serverId);
-            server.RestartRequired = true;
-            await db.SaveChangesAsync();
-        }
-        using (var response = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/backups", "{}"))
-        {
-            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            var creation = await WaitForJobAsync(document.RootElement.GetProperty("id").GetGuid());
-            Assert.Equal("Completed", creation.GetProperty("state").GetString());
-        }
+        await WithStateDbAsync(async db => { (await db.Servers.SingleAsync(x => x.Id == _serverId)).RestartRequired = true; await db.SaveChangesAsync(); });
+        var creation = await PostJobAndWaitAsync($"/api/v1/servers/{_serverId}/backups");
+        Assert.Equal("Completed", creation.GetProperty("state").GetString());
 
-        Guid backupId;
-        await using (var scope = _factory!.Services.CreateAsyncScope())
+        var backupId = await WithStateDbAsync(async db =>
         {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
             var backup = Assert.Single(await db.Backups.AsNoTracking().ToListAsync());
             Assert.False(string.IsNullOrWhiteSpace(backup.SoftwareMetadataJson));
-            backupId = backup.Id;
             var server = await db.Servers.SingleAsync(x => x.Id == _serverId);
             server.Kind = ServerKind.CustomJar;
             server.Version = "1.21.8";
             server.LaunchTarget = "custom-server.jar";
             server.RequiredJavaMajor = 21;
             await db.SaveChangesAsync();
-        }
+            return backup.Id;
+        });
         await File.WriteAllBytesAsync(Path.Combine(_paths!.Instance(_serverId), "custom-server.jar"), []);
 
-        using var restore = await SendJsonAsync(HttpMethod.Post,
-            $"/api/v1/servers/{_serverId}/backups/{backupId}/restore", "{}");
-        Assert.Equal(HttpStatusCode.Accepted, restore.StatusCode);
-        using var restoreDocument = JsonDocument.Parse(await restore.Content.ReadAsStringAsync());
-        var restoration = await WaitForJobAsync(restoreDocument.RootElement.GetProperty("id").GetGuid());
+        var restoration = await PostJobAndWaitAsync($"/api/v1/servers/{_serverId}/backups/{backupId}/restore");
 
         Assert.Equal("Completed", restoration.GetProperty("state").GetString());
         var restored = await ReadServerAsync();
@@ -1802,22 +1725,13 @@ END;
             customJarImportToken = token,
             clientRequestId = Guid.NewGuid()
         };
-        using (var response = await SendJsonAsync(HttpMethod.Post,
-                   $"/api/v1/servers/{_serverId}/software/change", JsonSerializer.Serialize(request)))
-        {
-            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            var failed = await WaitForJobAsync(document.RootElement.GetProperty("id").GetGuid());
-            Assert.Equal("Failed", failed.GetProperty("state").GetString());
-        }
+        var failed = await PostJobAndWaitAsync($"/api/v1/servers/{_serverId}/software/change", JsonSerializer.Serialize(request));
+        Assert.Equal("Failed", failed.GetProperty("state").GetString());
         Directory.Delete(conflict);
 
-        using var retry = await SendJsonAsync(HttpMethod.Post,
+        var completed = await PostJobAndWaitAsync(
             $"/api/v1/servers/{_serverId}/software/change",
             JsonSerializer.Serialize(request with { clientRequestId = Guid.NewGuid() }));
-        Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
-        using var retryDocument = JsonDocument.Parse(await retry.Content.ReadAsStringAsync());
-        var completed = await WaitForJobAsync(retryDocument.RootElement.GetProperty("id").GetGuid());
 
         Assert.Equal("Completed", completed.GetProperty("state").GetString());
         Assert.Equal(ServerKind.CustomJar, (await ReadServerAsync()).Kind);
@@ -1826,10 +1740,8 @@ END;
     [Fact]
     public async Task Backup_restore_recovers_the_modpack_baseline_with_its_link_metadata()
     {
-        await using (var scope = _factory!.Services.CreateAsyncScope())
+        await WithStateDbAsync(async db =>
         {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
             var server = await db.Servers.SingleAsync(x => x.Id == _serverId);
             server.ModpackName = "Review Pack";
             server.ModpackVersion = "1.0.0";
@@ -1837,25 +1749,17 @@ END;
             server.ModrinthVersionId = "version";
             server.ModpackSource = "Modrinth";
             await db.SaveChangesAsync();
-        }
+        });
         var modpack = _paths!.ServerModpack(_serverId);
         Directory.CreateDirectory(modpack);
         await File.WriteAllTextAsync(Path.Combine(modpack, "baseline.json"), "baseline-state");
         await File.WriteAllTextAsync(Path.Combine(modpack, "source.mrpack"), "pack-archive");
 
-        Guid backupId;
-        using (var response = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/backups", "{}"))
+        var creation = await PostJobAndWaitAsync($"/api/v1/servers/{_serverId}/backups");
+        Assert.Equal("Completed", creation.GetProperty("state").GetString());
+        var backupId = await WithStateDbAsync(async db =>
         {
-            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            var creation = await WaitForJobAsync(document.RootElement.GetProperty("id").GetGuid());
-            Assert.Equal("Completed", creation.GetProperty("state").GetString());
-        }
-        await using (var scope = _factory.Services.CreateAsyncScope())
-        {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            backupId = (await db.Backups.AsNoTracking().SingleAsync()).Id;
+            var id = (await db.Backups.AsNoTracking().SingleAsync()).Id;
             var server = await db.Servers.SingleAsync(x => x.Id == _serverId);
             server.ModpackName = null;
             server.ModpackVersion = null;
@@ -1863,14 +1767,11 @@ END;
             server.ModrinthVersionId = null;
             server.ModpackSource = null;
             await db.SaveChangesAsync();
-        }
+            return id;
+        });
         Directory.Delete(modpack, true);
 
-        using var restore = await SendJsonAsync(HttpMethod.Post,
-            $"/api/v1/servers/{_serverId}/backups/{backupId}/restore", "{}");
-        Assert.Equal(HttpStatusCode.Accepted, restore.StatusCode);
-        using var restoreDocument = JsonDocument.Parse(await restore.Content.ReadAsStringAsync());
-        var restoration = await WaitForJobAsync(restoreDocument.RootElement.GetProperty("id").GetGuid());
+        var restoration = await PostJobAndWaitAsync($"/api/v1/servers/{_serverId}/backups/{backupId}/restore");
 
         Assert.Equal("Completed", restoration.GetProperty("state").GetString());
         var restored = await ReadServerAsync();
@@ -1880,37 +1781,28 @@ END;
         Assert.Equal("pack-archive", await File.ReadAllTextAsync(Path.Combine(modpack, "source.mrpack")));
     }
 
-    [Fact]
-    public async Task Startup_recovery_rolls_back_a_restore_interrupted_before_its_commit_marker()
+    private async Task StageInterruptedRestoreAsync(bool markCommitted)
     {
         var backups = _factory!.Services.GetRequiredService<BackupService>();
-        SoftwareActivationService.SoftwareMetadataSnapshot original;
-        await using (var scope = _factory.Services.CreateAsyncScope())
-        {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(
-                await db.Servers.SingleAsync(x => x.Id == _serverId));
-        }
-        var target = original with
-        {
-            Kind = ServerKind.CustomJar,
-            Version = "1.21.8",
-            LaunchTarget = "custom-server.jar"
-        };
-        var transaction = new BackupService.RestoreTransaction(
-            _paths!, Guid.NewGuid(), _serverId, original, target, false, false);
+        var original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(await ReadServerAsync());
+        var target = original with { Kind = ServerKind.CustomJar, Version = "1.21.8", LaunchTarget = "custom-server.jar" };
+        var transaction = new BackupService.RestoreTransaction(_paths!, Guid.NewGuid(), _serverId, original, target, false, false);
         Directory.CreateDirectory(transaction.Stage);
         await File.WriteAllTextAsync(Path.Combine(transaction.Stage, "custom-server.jar"), "custom");
         transaction.Activate();
-        await using (var scope = _factory.Services.CreateAsyncScope())
+        await WithStateDbAsync(async db =>
         {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
             target.Restore(await db.Servers.SingleAsync(x => x.Id == _serverId));
             await db.SaveChangesAsync();
+            if (markCommitted) transaction.MarkCommitted();
             await backups.RecoverInterruptedRestoresAsync(db, CancellationToken.None);
-        }
+        });
+    }
+
+    [Fact]
+    public async Task Startup_recovery_rolls_back_a_restore_interrupted_before_its_commit_marker()
+    {
+        await StageInterruptedRestoreAsync(markCommitted: false);
 
         var restored = await ReadServerAsync();
         Assert.Equal(ServerKind.Paper, restored.Kind);
@@ -1923,35 +1815,7 @@ END;
     [Fact]
     public async Task Startup_recovery_finishes_a_restore_with_a_committed_marker()
     {
-        var backups = _factory!.Services.GetRequiredService<BackupService>();
-        SoftwareActivationService.SoftwareMetadataSnapshot original;
-        await using (var scope = _factory.Services.CreateAsyncScope())
-        {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(
-                await db.Servers.SingleAsync(x => x.Id == _serverId));
-        }
-        var target = original with
-        {
-            Kind = ServerKind.CustomJar,
-            Version = "1.21.8",
-            LaunchTarget = "custom-server.jar"
-        };
-        var transaction = new BackupService.RestoreTransaction(
-            _paths!, Guid.NewGuid(), _serverId, original, target, false, false);
-        Directory.CreateDirectory(transaction.Stage);
-        await File.WriteAllTextAsync(Path.Combine(transaction.Stage, "custom-server.jar"), "custom");
-        transaction.Activate();
-        await using (var scope = _factory.Services.CreateAsyncScope())
-        {
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            target.Restore(await db.Servers.SingleAsync(x => x.Id == _serverId));
-            await db.SaveChangesAsync();
-            transaction.MarkCommitted();
-            await backups.RecoverInterruptedRestoresAsync(db, CancellationToken.None);
-        }
+        await StageInterruptedRestoreAsync(markCommitted: true);
 
         var restored = await ReadServerAsync();
         Assert.Equal(ServerKind.CustomJar, restored.Kind);
@@ -1964,18 +1828,13 @@ END;
     [Fact]
     public async Task Backup_creation_removes_activated_archive_when_metadata_commit_fails()
     {
-        await using (var triggerScope = _factory!.Services.CreateAsyncScope())
-        {
-            var stateFactory = triggerScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            await db.Database.ExecuteSqlRawAsync("""
+        await ExecuteSqlAsync("""
 CREATE TRIGGER fail_backup_insert
 BEFORE INSERT ON Backups
 BEGIN
     SELECT RAISE(ABORT, 'forced backup insert failure');
 END;
 """);
-        }
 
         using var response = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/backups", "{}");
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
@@ -1987,11 +1846,8 @@ END;
         Assert.True(Directory.Exists(backupDirectory));
         Assert.Empty(Directory.EnumerateFiles(backupDirectory, "*", SearchOption.AllDirectories));
         Assert.Empty(Directory.EnumerateDirectories(_paths.Staging, $"backup-{_serverId:N}-*"));
-        await using var verifyScope = _factory.Services.CreateAsyncScope();
-        var verifyFactory = verifyScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var verifyDb = await verifyFactory.CreateDbContextAsync();
-        Assert.Empty(await verifyDb.Backups.AsNoTracking().ToListAsync());
-        Assert.Equal(ServerState.Stopped, (await verifyDb.Servers.AsNoTracking().SingleAsync(x => x.Id == _serverId)).State);
+        Assert.Empty(await WithStateDbAsync(db => db.Backups.AsNoTracking().ToListAsync()));
+        Assert.Equal(ServerState.Stopped, (await ReadServerAsync()).State);
     }
 
     [Theory]
@@ -2013,11 +1869,8 @@ END;
         var backupDirectory = _paths!.ServerBackups(_serverId);
         if (Directory.Exists(backupDirectory)) Assert.Empty(Directory.EnumerateFiles(backupDirectory, "*", SearchOption.AllDirectories));
         Assert.Empty(Directory.EnumerateDirectories(_paths.Staging, $"backup-{_serverId:N}-*"));
-        await using var verifyScope = _factory.Services.CreateAsyncScope();
-        var verifyFactory = verifyScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var verifyDb = await verifyFactory.CreateDbContextAsync();
-        Assert.Empty(await verifyDb.Backups.AsNoTracking().ToListAsync());
-        Assert.Equal(ServerState.Stopped, (await verifyDb.Servers.AsNoTracking().SingleAsync(x => x.Id == _serverId)).State);
+        Assert.Empty(await WithStateDbAsync(db => db.Backups.AsNoTracking().ToListAsync()));
+        Assert.Equal(ServerState.Stopped, (await ReadServerAsync()).State);
     }
 
     [Fact]
@@ -2044,12 +1897,9 @@ END;
             var job = await WaitForJobAsync(document.RootElement.GetProperty("id").GetGuid());
             Assert.Equal("Completed", job.GetProperty("state").GetString());
 
-            await using var scope = _factory!.Services.CreateAsyncScope();
-            var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            var backup = Assert.Single(await db.Backups.AsNoTracking().ToListAsync());
+            var backup = Assert.Single(await WithStateDbAsync(db => db.Backups.AsNoTracking().ToListAsync()));
             Assert.True(File.Exists(Path.Combine(_paths.ServerBackups(_serverId), backup.FileName)));
-            Assert.Equal(ServerState.Running, (await db.Servers.AsNoTracking().SingleAsync(x => x.Id == _serverId)).State);
+            Assert.Equal(ServerState.Running, (await ReadServerAsync()).State);
         }
         finally
         {
@@ -2066,15 +1916,13 @@ END;
         Directory.CreateDirectory(backupDirectory);
         var backupPath = Path.Combine(backupDirectory, fileName);
         await File.WriteAllBytesAsync(backupPath, [1, 2, 3]);
-        await using (var seedScope = _factory!.Services.CreateAsyncScope())
+        await WithStateDbAsync(async db =>
         {
-            var stateFactory = seedScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
             db.Backups.Add(new BackupEntity { Id = backupId, ServerId = _serverId, FileName = fileName, Size = 3 });
             await db.SaveChangesAsync();
-        }
+        });
 
-        var keyedLock = _factory.Services.GetRequiredService<AsyncKeyedLock>();
+        var keyedLock = _factory!.Services.GetRequiredService<AsyncKeyedLock>();
         var backups = _factory.Services.GetRequiredService<BackupService>();
         Task deleteTask;
         using (await keyedLock.AcquireAsync(_serverId))
@@ -2083,18 +1931,12 @@ END;
             await Task.Delay(100);
             Assert.False(deleteTask.IsCompleted);
             Assert.True(File.Exists(backupPath));
-            await using var blockedScope = _factory.Services.CreateAsyncScope();
-            var stateFactory = blockedScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-            await using var db = await stateFactory.CreateDbContextAsync();
-            Assert.True(await db.Backups.AnyAsync(x => x.Id == backupId));
+            Assert.True(await WithStateDbAsync(db => db.Backups.AnyAsync(x => x.Id == backupId)));
         }
 
         await deleteTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.False(File.Exists(backupPath));
-        await using var verifyScope = _factory.Services.CreateAsyncScope();
-        var verifyFactory = verifyScope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var verifyDb = await verifyFactory.CreateDbContextAsync();
-        Assert.False(await verifyDb.Backups.AnyAsync(x => x.Id == backupId));
+        Assert.False(await WithStateDbAsync(db => db.Backups.AnyAsync(x => x.Id == backupId)));
     }
 
     public async Task DisposeAsync()
@@ -2105,63 +1947,45 @@ END;
         if (Directory.Exists(_root)) Directory.Delete(_root, true);
     }
 
-    private async Task<HttpResponseMessage> UploadAsync(string fileName, byte[] content)
-    {
-        var csrf = await GetAntiforgeryAsync();
-        using var multipart = new MultipartFormDataContent();
-        multipart.Add(new ByteArrayContent(content), "file", fileName);
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/servers/{_serverId}/files/upload") { Content = multipart };
-        request.Headers.Add("X-XSRF-TOKEN", csrf);
-        return await _client!.SendAsync(request);
-    }
-
-    private async Task<HttpResponseMessage> UploadIconAsync(byte[] content)
+    private async Task<HttpResponseMessage> UploadMultipartAsync(HttpMethod method, string path, string fileName, byte[] content, string? mediaType = null)
     {
         var csrf = await GetAntiforgeryAsync();
         using var multipart = new MultipartFormDataContent();
         var file = new ByteArrayContent(content);
-        file.Headers.ContentType = new("image/png");
-        multipart.Add(file, "file", "server-icon.png");
-        using var request = new HttpRequestMessage(HttpMethod.Put, $"/api/v1/servers/{_serverId}/icon") { Content = multipart };
-        request.Headers.Add("X-XSRF-TOKEN", csrf);
-        return await _client!.SendAsync(request);
-    }
-
-    private async Task<HttpResponseMessage> UploadCustomJarAsync(string fileName, byte[] content)
-    {
-        var csrf = await GetAntiforgeryAsync();
-        using var multipart = new MultipartFormDataContent();
-        var file = new ByteArrayContent(content);
-        file.Headers.ContentType = new("application/java-archive");
+        if (mediaType is not null) file.Headers.ContentType = new(mediaType);
         multipart.Add(file, "file", fileName);
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/server-jars/imports") { Content = multipart };
+        using var request = new HttpRequestMessage(method, path) { Content = multipart };
         request.Headers.Add("X-XSRF-TOKEN", csrf);
         return await _client!.SendAsync(request);
     }
 
-    private static byte[] CreateExecutableJar()
+    private Task<HttpResponseMessage> UploadAsync(string fileName, byte[] content) =>
+        UploadMultipartAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/files/upload", fileName, content);
+
+    private Task<HttpResponseMessage> UploadIconAsync(byte[] content) =>
+        UploadMultipartAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/icon", "server-icon.png", content, "image/png");
+
+    private Task<HttpResponseMessage> UploadCustomJarAsync(string fileName, byte[] content) =>
+        UploadMultipartAsync(HttpMethod.Post, "/api/v1/server-jars/imports", fileName, content, "application/java-archive");
+
+    private static byte[] CreateExecutableJar() => TestArchives.CreateExecutableJarBytes();
+
+    private Task<HttpResponseMessage> UploadLibraryIconAsync(byte[] content) =>
+        UploadMultipartAsync(HttpMethod.Post, "/api/v1/icons", "panel-icon.png", content, "image/png");
+
+    private async Task WithStateDbAsync(Func<StateDbContext, Task> action)
     {
-        using var output = new MemoryStream();
-        using (var archive = new ZipArchive(output, ZipArchiveMode.Create, true))
-        {
-            var manifest = archive.CreateEntry("META-INF/MANIFEST.MF");
-            using var writer = new StreamWriter(manifest.Open());
-            writer.Write("Manifest-Version: 1.0\r\nMain-Class: example.Main\r\n");
-        }
-        return output.ToArray();
+        await using var db = await _factory!.Services.GetRequiredService<IDbContextFactory<StateDbContext>>().CreateDbContextAsync();
+        await action(db);
     }
 
-    private async Task<HttpResponseMessage> UploadLibraryIconAsync(byte[] content)
+    private async Task<T> WithStateDbAsync<T>(Func<StateDbContext, Task<T>> action)
     {
-        var csrf = await GetAntiforgeryAsync();
-        using var multipart = new MultipartFormDataContent();
-        var file = new ByteArrayContent(content);
-        file.Headers.ContentType = new("image/png");
-        multipart.Add(file, "file", "panel-icon.png");
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/icons") { Content = multipart };
-        request.Headers.Add("X-XSRF-TOKEN", csrf);
-        return await _client!.SendAsync(request);
+        await using var db = await _factory!.Services.GetRequiredService<IDbContextFactory<StateDbContext>>().CreateDbContextAsync();
+        return await action(db);
     }
+
+    private Task ExecuteSqlAsync(string sql) => WithStateDbAsync(db => db.Database.ExecuteSqlRawAsync(sql));
 
     private async Task<HttpResponseMessage> SendJsonAsync(HttpMethod method, string path, string body)
     {
@@ -2182,16 +2006,13 @@ END;
         return document.RootElement.GetProperty("token").GetString()!;
     }
 
-    private async Task SetServerStateAsync(ServerState state)
+    private Task SetServerStateAsync(ServerState state) => WithStateDbAsync(async db =>
     {
-        await using var scope = _factory!.Services.CreateAsyncScope();
-        var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var db = await stateFactory.CreateDbContextAsync();
         var server = await db.Servers.SingleAsync(x => x.Id == _serverId);
         server.State = state;
         server.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync();
-    }
+    });
 
     private async Task<bool> ReadRestartRequiredAsync()
     {
@@ -2200,13 +2021,8 @@ END;
         return server.RestartRequired;
     }
 
-    private async Task<ServerEntity> ReadServerAsync()
-    {
-        await using var scope = _factory!.Services.CreateAsyncScope();
-        var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var db = await stateFactory.CreateDbContextAsync();
-        return await db.Servers.AsNoTracking().SingleAsync(x => x.Id == _serverId);
-    }
+    private Task<ServerEntity> ReadServerAsync() =>
+        WithStateDbAsync(db => db.Servers.AsNoTracking().SingleAsync(x => x.Id == _serverId));
 
     private async Task WaitForServerAsync(Func<ServerEntity, bool> predicate)
     {
@@ -2218,21 +2034,18 @@ END;
         throw new TimeoutException("The server did not reach the expected state.");
     }
 
-    private async Task<int> CountJobsAsync()
-    {
-        await using var scope = _factory!.Services.CreateAsyncScope();
-        var stateFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<StateDbContext>>();
-        await using var db = await stateFactory.CreateDbContextAsync();
-        return await db.Jobs.CountAsync();
-    }
+    private Task<int> CountJobsAsync() => WithStateDbAsync(db => db.Jobs.CountAsync());
 
-    private async Task<JsonElement> QueueActionAndWaitAsync(string action)
+    private async Task<JsonElement> PostJobAndWaitAsync(string path, string body = "{}")
     {
-        using var response = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/actions/{action}", "{}");
+        using var response = await SendJsonAsync(HttpMethod.Post, path, body);
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         return await WaitForJobAsync(document.RootElement.GetProperty("id").GetGuid());
     }
+
+    private Task<JsonElement> QueueActionAndWaitAsync(string action) =>
+        PostJobAndWaitAsync($"/api/v1/servers/{_serverId}/actions/{action}");
 
     private async Task StopManagedServerAsync()
     {
