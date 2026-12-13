@@ -78,41 +78,11 @@ public sealed class InstancePermissionServiceTests : IDisposable
 
     private async Task<(InstancePermissionService Service, PanelPaths Paths, Guid ServerId)> CreateAsync(ServerKind kind)
     {
-        var paths = new PanelPaths(new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, "data"),
-            ConfigDirectory = Path.Combine(_root, "config")
-        });
-        paths.EnsureCreated();
-        var options = new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={paths.StateDatabase}").Options;
-        var factory = new TestDbFactory(options);
-        var serverId = Guid.NewGuid();
-        await using (var db = factory.CreateDbContext())
-        {
-            await db.Database.EnsureCreatedAsync();
-            db.Servers.Add(new ServerEntity
-            {
-                Id = serverId,
-                Name = "Permission test",
-                Kind = kind,
-                Version = kind == ServerKind.Gate ? "latest" : "1.21.8",
-                JavaRuntimeId = "java",
-                State = ServerState.Stopped
-            });
-            await db.SaveChangesAsync();
-        }
-        Directory.CreateDirectory(paths.Instance(serverId));
+        var (_, paths) = TestSupport.CreatePaths(_root);
+        var (factory, _, serverId) = await TestSupport.CreateServerDatabasesAsync(
+            paths, kind, kind == ServerKind.Gate ? "latest" : "1.21.8", "Permission test", sharedCache: false);
         return (new InstancePermissionService(paths, factory), paths, serverId);
     }
 
-    public void Dispose()
-    {
-        try { if (Directory.Exists(_root)) Directory.Delete(_root, true); } catch { }
-    }
-
-    private sealed class TestDbFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-    }
+    public void Dispose() { try { TestSupport.CleanupDirectory(_root); } catch { } }
 }

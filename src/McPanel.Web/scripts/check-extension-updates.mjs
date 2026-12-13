@@ -1,19 +1,14 @@
 // Run against a local Vite server or installed panel. All API traffic uses fixtures.
 // MCPANEL_WEB_URL=http://127.0.0.1:5173 node scripts/check-extension-updates.mjs
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
+import { assertFitsViewport, baseUrl, createEvidenceDir, defaultAuthPayload, openFixturePage, rectSvg, serverFixture, withBrowser } from './browser-harness.mjs';
 
-const base = process.env.MCPANEL_WEB_URL || 'http://127.0.0.1:5173';
-const evidence = process.env.MCPANEL_EVIDENCE_DIR || await mkdtemp(join(tmpdir(), 'mcpanel-extension-updates-'));
-const browser = await chromium.launch({ executablePath: process.env.MCPANEL_CHROMIUM_PATH || undefined });
-const server = { id: 'one', name: 'Fabric survival', iconRevision: null, kind: 'Fabric', version: '1.21.1', state: 'Stopped', port: 25565, memoryMb: 4096, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0, restartRequired: false, startOnBoot: false };
+const base = baseUrl();
+const evidence = await createEvidenceDir('mcpanel-extension-updates-');
+const server = serverFixture({ name: 'Fabric survival', kind: 'Fabric', version: '1.21.1' });
 const identified = (versionId, versionNumber, update, iconUrl = null) => ({ status: 'Identified', projectId: versionId.split('-')[0], versionId, versionNumber, checkedAt: '2026-11-29T08:00:00Z', update, iconUrl });
 const mod = (fileName, name, version, modrinth, hasIcon = false) => ({ fileName, size: 1_400_000, metadataFormat: 'fabric.mod.json', status: 'Parsed', message: null, license: 'MIT', mods: [{ id: name.toLowerCase().replace(/\W/g, ''), name, version, description: `${name} for Fabric.`, authors: ['Author'] }], modrinth, hasIcon, iconRevision: hasIcon ? '5f3a9c2e1d7' : null });
-// Rectangular icons with marked corners (a wide Modrinth icon, a tall JAR logo): a cover crop would cut the marks off.
-const rectSvg = (width, height, color) => `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="${width}" height="${height}" fill="${color}"/><rect width="12" height="12" fill="#fff"/><rect x="${width - 12}" y="${height - 12}" width="12" height="12" fill="#000"/></svg>`;
 // A realistic long JAR name with no spaces to break on.
 const longJar = 'create-fabric-6.0.6.1+build.1730-mc1.21.1-bundled-with-ponder-flywheel-and-registrate.jar';
 /** Every extension icon on the page is contain-fit: its whole rectangular image is drawn inside its box. */
@@ -58,9 +53,8 @@ const assertUniform = (heights, label) => assert.ok(Math.max(...heights) - Math.
  * batch stays disabled when the page is left and opened again mid-request, the job reads stay
  * bounded, and the files that were not updated stay listed on the page in a bounded list.
  */
-async function checkLargeBatch(theme, width, height) {
-  const page = await browser.newPage({ viewport: { width, height } });
-  const errors = [];
+async function checkLargeBatch(browser, theme, width, height) {
+  const { page, errors } = await openFixturePage(browser, { theme, width, height });
   const count = 30;
   // Enough failures that the on-page list has to scroll.
   const failing = new Set(Array.from({ length: 12 }, (_, index) => `mod-${String(index * 2 + 1).padStart(2, '0')}.jar`));
@@ -70,16 +64,12 @@ async function checkLargeBatch(theme, width, height) {
   let batches = 0;
   let inventoryReads = 0;
   let jobReads = 0;
-  page.on('pageerror', error => errors.push(error.message));
-  await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
   await page.route('**/api/v1/**', async route => {
     const req = route.request();
     const p = new URL(req.url()).pathname.replace('/api/v1', '');
     const name = index => `mod-${String(index).padStart(2, '0')}.jar`;
-    let body = [];
-    if (p === '/auth/status') body = { authenticated: true, setupRequired: false };
-    else if (p === '/auth/antiforgery') body = { token: 'test-token' };
-    else if (p === '/servers') body = [server];
+    let body = defaultAuthPayload(p) ?? [];
+    if (p === '/servers') body = [server];
     else if (p === '/servers/one') body = server;
     else if (p === '/servers/one/extension-updates') body = { folder: 'mods', available: count - updated.size, unseen: 0, pending: 0, checkedAt: '2026-11-29T08:00:00Z' };
     else if (p === '/servers/one/mods') {
@@ -171,9 +161,8 @@ async function checkLargeBatch(theme, width, height) {
  * A job that finds an unconfirmed replacement while it runs is offered again, and confirming
  * retries just that update; the report merges into the original batch.
  */
-async function checkBulkReplacement(theme, width, height) {
-  const page = await browser.newPage({ viewport: { width, height } });
-  const errors = [];
+async function checkBulkReplacement(browser, theme, width, height) {
+  const { page, errors } = await openFixturePage(browser, { theme, width, height });
   const batchRequests = [];
   const updated = new Set();
   const previewCalls = new Map();
@@ -182,16 +171,12 @@ async function checkBulkReplacement(theme, width, height) {
     incoming: { fileName: incoming, name: 'Shared Library', version: '2.0.0' }, incomingSha512: `sha-${incoming}`, reason,
   });
   let failedOnce = false;
-  page.on('pageerror', error => errors.push(error.message));
-  await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
   await page.route('**/api/v1/**', async route => {
     const req = route.request();
     const p = new URL(req.url()).pathname.replace('/api/v1', '');
     const name = index => `mod-${String(index).padStart(2, '0')}.jar`;
-    let body = [];
-    if (p === '/auth/status') body = { authenticated: true, setupRequired: false };
-    else if (p === '/auth/antiforgery') body = { token: 'test-token' };
-    else if (p === '/servers') body = [server];
+    let body = defaultAuthPayload(p) ?? [];
+    if (p === '/servers') body = [server];
     else if (p === '/servers/one') body = server;
     else if (p === '/servers/one/extension-updates') body = { folder: 'mods', available: 3 - updated.size, unseen: 0, pending: 0, checkedAt: '2026-11-29T08:00:00Z' };
     else if (p === '/servers/one/mods') body = Array.from({ length: 3 }, (_, index) => updated.has(name(index))
@@ -270,10 +255,9 @@ async function checkBulkReplacement(theme, width, height) {
   await page.close();
 }
 
-try {
+await withBrowser(async (browser) => {
   for (const [theme, width, height] of [['light', 1440, 900], ['dark', 1440, 900], ['dark', 390, 844]]) {
-    const page = await browser.newPage({ viewport: { width, height } });
-    const errors = [];
+    const { page, errors } = await openFixturePage(browser, { theme, width, height });
     const calls = [];
     let seen = false;
     let applied = false;
@@ -281,13 +265,11 @@ try {
     const updateRequests = [];
     const previewRequests = [];
     const batchRequests = [];
-    page.on('pageerror', error => errors.push(error.message));
-    await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
-    await page.route('https://cdn.modrinth.com/**', route => route.fulfill({ contentType: 'image/svg+xml', body: rectSvg(160, 64, '#2f9e44') }));
+    await page.route('https://cdn.modrinth.com/**', route => route.fulfill({ contentType: 'image/svg+xml', body: rectSvg(160, 64, '#2f9e44', '#000') }));
     await page.route('**/api/v1/**', async route => {
       const req = route.request();
       const p = new URL(req.url()).pathname.replace('/api/v1', '');
-      if (p === '/servers/one/mods/icon') return route.fulfill({ contentType: 'image/svg+xml', body: rectSvg(48, 120, '#1971c2') });
+      if (p === '/servers/one/mods/icon') return route.fulfill({ contentType: 'image/svg+xml', body: rectSvg(48, 120, '#1971c2', '#000') });
       calls.push(`${req.method()} ${p}`);
       const summary = () => ({ folder: 'mods', available: (applied ? 0 : 1) + (lithiumApplied ? 0 : 1), unseen: seen ? 0 : 2, pending: 0, checkedAt: '2026-11-29T08:00:00Z' });
       let body = [];
@@ -420,7 +402,7 @@ try {
     await page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished)));
     await page.waitForTimeout(300);
     await assertFileNamesTruncate(page, width >= 1024 ? 'aside' : '[role=dialog]', `Long details ${width}`);
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'No horizontal page scroll with long details');
+    await assertFitsViewport(page, 'No horizontal page scroll with long details', 1);
     await page.screenshot({ path: join(evidence, `mods-details-long-${theme}-${width}.png`) });
     await page.screenshot({ path: join(evidence, `mods-details-icon-${theme}-${width}.png`) });
     if (width < 1024) await page.keyboard.press('Escape');
@@ -439,10 +421,8 @@ try {
     await page.screenshot({ path: join(evidence, `mods-updated-all-${theme}-${width}.png`), fullPage: true });
     assert.deepEqual(errors, []);
     await page.close();
-    await checkLargeBatch(theme, width, height);
-    await checkBulkReplacement(theme, width, height);
+    await checkLargeBatch(browser, theme, width, height);
+    await checkBulkReplacement(browser, theme, width, height);
   }
   console.log(`Extension update views passed. Screenshots: ${evidence}`);
-} finally {
-  await browser.close();
-}
+});

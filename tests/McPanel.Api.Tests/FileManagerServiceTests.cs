@@ -306,9 +306,9 @@ public sealed class FileManagerServiceTests : IDisposable
     {
         var (paths, options) = CreatePaths();
         var serverId = Guid.NewGuid();
-        var factory = CreateStateFactory(options);
+        var factory = TestDbFactory<StateDbContext>.State(Path.Combine(options.DataDirectory, $"file-tests-{Guid.NewGuid():N}.db"));
         await using (var db = await factory.CreateDbContextAsync()) await db.Database.EnsureCreatedAsync();
-        var service = new FileManagerService(paths, new SafePathResolver(), Options.Create(options), factory, new AsyncKeyedLock(), new TestProcessStatus(false));
+        var service = new FileManagerService(paths, new SafePathResolver(), Options.Create(options), factory, new AsyncKeyedLock(), new FixedProcessStatus(false));
 
         var exception = await Assert.ThrowsAsync<PanelException>(() =>
             service.CreateAsync(serverId, "blocked.txt", false, CancellationToken.None));
@@ -320,69 +320,28 @@ public sealed class FileManagerServiceTests : IDisposable
 
     private (PanelPaths Paths, PanelOptions Options) CreatePaths()
     {
-        var options = new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, "data"),
-            ConfigDirectory = Path.Combine(_root, "config")
-        };
-        var paths = new PanelPaths(options);
-        paths.EnsureCreated();
+        var (options, paths) = TestSupport.CreatePaths(_root);
         return (paths, options);
     }
 
-    private static void CreateArchive(string path, params (string Path, string Content)[] entries)
-    {
-        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
-        foreach (var item in entries)
-        {
-            var entry = archive.CreateEntry(item.Path);
-            using var writer = new StreamWriter(entry.Open());
-            writer.Write(item.Content);
-        }
-    }
+    private static void CreateArchive(string path, params (string Path, string Content)[] entries) =>
+        TestArchives.WriteTextZip(path, entries);
 
     private FileManagerService CreateService(PanelPaths paths, PanelOptions options, Guid serverId, ServerState state, bool processRunning, ServerKind kind = ServerKind.Vanilla)
     {
-        var factory = CreateStateFactory(options);
+        var factory = TestDbFactory<StateDbContext>.State(Path.Combine(options.DataDirectory, $"file-tests-{Guid.NewGuid():N}.db"));
         using (var db = factory.CreateDbContext())
         {
             db.Database.EnsureCreated();
             db.Servers.Add(new ServerEntity
             {
-                Id = serverId,
-                Name = "File test",
-                Kind = kind,
-                Version = kind == ServerKind.Gate ? "0.71.1" : "1.20.4",
-                State = state,
-                JavaRuntimeId = kind == ServerKind.Gate ? "gate" : "test-java",
-                EulaAcceptedAt = DateTimeOffset.UtcNow
+                Id = serverId, Name = "File test", Kind = kind, Version = kind == ServerKind.Gate ? "0.71.1" : "1.20.4",
+                State = state, JavaRuntimeId = kind == ServerKind.Gate ? "gate" : "test-java", EulaAcceptedAt = DateTimeOffset.UtcNow
             });
             db.SaveChanges();
         }
-        return new FileManagerService(paths, new SafePathResolver(), Options.Create(options), factory, new AsyncKeyedLock(), new TestProcessStatus(processRunning));
+        return new FileManagerService(paths, new SafePathResolver(), Options.Create(options), factory, new AsyncKeyedLock(), new FixedProcessStatus(processRunning));
     }
 
-    private TestStateDbContextFactory CreateStateFactory(PanelOptions options)
-    {
-        var database = Path.Combine(options.DataDirectory, $"file-tests-{Guid.NewGuid():N}.db");
-        var dbOptions = new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={database}").Options;
-        return new TestStateDbContextFactory(dbOptions);
-    }
-
-    private sealed class TestStateDbContextFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-        public Task<StateDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) =>
-            Task.FromResult(CreateDbContext());
-    }
-
-    private sealed class TestProcessStatus(bool running) : IServerProcessStatus
-    {
-        public bool IsRunning(Guid id) => running;
-    }
-
-    public void Dispose()
-    {
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
-    }
+    public void Dispose() => TestSupport.CleanupDirectory(_root);
 }

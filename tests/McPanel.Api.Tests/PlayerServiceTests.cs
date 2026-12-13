@@ -121,7 +121,7 @@ public sealed class PlayerServiceTests
             Directory.CreateDirectory(playerData);
             await File.WriteAllTextAsync(Path.Combine(instance, "server.properties"), "level-name=world\n");
             await File.WriteAllBytesAsync(Path.Combine(playerData, PlayerUuid + ".dat"), [0x1f, 0x8b]);
-            var service = new PlayerService(paths, new Factory(options), null!, null!, null!);
+            var service = new PlayerService(paths, new TestDbFactory<StateDbContext>(options, static o => new StateDbContext(o)), null!, null!, null!);
 
             var player = Assert.Single(await service.ListAsync(serverId, CancellationToken.None));
 
@@ -151,7 +151,7 @@ public sealed class PlayerServiceTests
 
     private static PlayerService Service(HttpResponseMessage response)
     {
-        var client = new HttpClient(new StaticHandler(response)) { BaseAddress = new Uri("https://profiles.test/") };
+        var client = new HttpClient(new DelegateHttpHandler(_ => response)) { BaseAddress = new Uri("https://profiles.test/") };
         return new PlayerService(null!, null!, null!, null!, new StaticClientFactory(client));
     }
 
@@ -166,17 +166,5 @@ public sealed class PlayerServiceTests
     private sealed class StaticClientFactory(HttpClient client) : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => client;
-    }
-
-    private sealed class StaticHandler(HttpResponseMessage response) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(response);
-    }
-
-    private sealed class Factory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-        public Task<StateDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) => Task.FromResult(new StateDbContext(options));
     }
 }

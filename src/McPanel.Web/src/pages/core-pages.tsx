@@ -14,7 +14,7 @@ import {
 import { AlertCircleFilledIcon, AlertTriangleFilledIcon, ArrowRightIcon, CheckIcon, CircleCheckFilledIcon, CpuIcon, CubeIcon, DatabaseIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, ChevronRightIcon, ServersIcon, InfoCircleFilledIcon, MemoryIcon, PlayerPlayIcon, PlayerStopIcon, PlusIcon, RefreshIcon, SearchIcon, Terminal2Icon, ShareIcon, TrashIcon } from "@/components/icons"
 import { ApiError, api } from "@/lib/api"
 import { createClientRequestId } from "@/lib/client-request-id"
-import { recommendedJavaMajor } from "@/lib/java-version"
+import { catalogBuilds, catalogLoaderBuilds, catalogVersions, compatibleJavaRuntimes, pickOrFirst, recommendedJavaMajor } from "@/lib/java-version"
 import {
   clampMemoryMb,
   DEFAULT_MEMORY_LIMIT_MB,
@@ -272,47 +272,23 @@ export function CreateServerPage() {
   const { data: java = [] } = useQuery({ queryKey: ["java"], queryFn: api.java })
   const { data: systemInfo } = useQuery({ queryKey: ["system-info"], queryFn: api.systemInfo })
   const serverKind: ServerKind = velocity ? "Velocity" : source === "Modpack" ? (packInspection?.kind ?? "Vanilla") : source === "CustomJar" ? "CustomJar" : kind
-  const versions = useMemo(
-    () => {
-      if (!catalog || serverKind === "Gate" || serverKind === "CustomJar") return []
-      if (serverKind === "Velocity") return catalog.velocity ?? []
-      if (serverKind === "NeoForge") return catalog.neoForge
-      return catalog[serverKind.toLowerCase() as "vanilla" | "paper" | "fabric" | "forge"]
-    },
-    [catalog, serverKind],
-  )
+  const versions = useMemo(() => catalogVersions(catalog, serverKind), [catalog, serverKind])
   const version = velocity ? (versions.includes(selectedVersion) ? selectedVersion : (versions[0] ?? ""))
     : source === "Modpack"
     ? (packInspection?.minecraftVersion ?? "")
     : source === "CustomJar" ? selectedVersion.trim()
       : versions.includes(selectedVersion) ? selectedVersion : (versions[0] ?? "")
   const requiredJava = recommendedJavaMajor(version, serverKind, catalog?.velocityJava)
-  const compatibleJava = java.filter((runtime) => serverKind === "Forge" && requiredJava === 8
-    ? runtime.major === requiredJava
-    : runtime.major >= requiredJava)
-  const javaId = compatibleJava.some((runtime) => runtime.id === selectedJavaId)
-    ? selectedJavaId
-    : (compatibleJava[0]?.id ?? "")
+  const compatibleJava = compatibleJavaRuntimes(java, serverKind, requiredJava)
+  const javaId = pickOrFirst(compatibleJava, selectedJavaId, (runtime) => runtime.id)
   const selectedRuntime = java.find((runtime) => runtime.id === javaId)
-  const builds = serverKind === "Paper" ? (catalog?.paperBuilds[version] ?? [])
-    : serverKind === "Velocity" ? (catalog?.velocityBuilds?.[version] ?? []) : []
-  const visibleBuilds = showExperimental ? builds : builds.filter((build) => !build.experimental)
-  const build = visibleBuilds.some((item) => item.id === selectedBuild)
-    ? selectedBuild
-    : (visibleBuilds[0]?.id ?? "")
+  const visibleBuilds = catalogBuilds(catalog, serverKind, version, showExperimental)
+  const build = pickOrFirst(visibleBuilds, selectedBuild, (item) => item.id)
   const fabricLoaders = (catalog?.fabricLoaders ?? []).filter((item) => showExperimental || item.stable)
   const installers = (catalog?.fabricInstallers ?? []).filter((item) => showExperimental || item.stable)
-  const loaderBuilds = serverKind === "Forge"
-    ? (catalog?.forgeBuilds[version] ?? [])
-    : serverKind === "NeoForge" ? (catalog?.neoForgeBuilds[version] ?? []) : []
-  const visibleLoaderBuilds = showExperimental ? loaderBuilds : loaderBuilds.filter((item) => !item.experimental)
-  const loaderChoices = serverKind === "Fabric" ? fabricLoaders : visibleLoaderBuilds
-  const loaderVersion = loaderChoices.some((item) => item.version === selectedLoader)
-    ? selectedLoader
-    : (loaderChoices[0]?.version ?? "")
-  const installerVersion = installers.some((item) => item.version === selectedInstaller)
-    ? selectedInstaller
-    : (installers[0]?.version ?? "")
+  const visibleLoaderBuilds = catalogLoaderBuilds(catalog, serverKind, version, showExperimental)
+  const loaderVersion = pickOrFirst<{ version: string }>(serverKind === "Fabric" ? fabricLoaders : visibleLoaderBuilds, selectedLoader, (item) => item.version)
+  const installerVersion = pickOrFirst(installers, selectedInstaller, (item) => item.version)
   const hostTotalMemoryLimitMb = systemInfo
     ? systemInfo.memoryAllocationLimitBytes / 1024 ** 2
     : DEFAULT_MEMORY_LIMIT_MB

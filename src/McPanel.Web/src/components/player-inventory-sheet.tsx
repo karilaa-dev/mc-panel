@@ -4,6 +4,7 @@ import itemTextureManifest from "minecraft-textures/manifest/26.3.id.json"
 import { Badge, Banner, Button } from "@cloudflare/kumo"
 import { ArchiveIcon, EyeIcon, HistoryIcon, InfoCircleFilledIcon } from "@/components/icons"
 import { api } from "@/lib/api"
+import { formatDate } from "@/lib/format"
 import type { InventoryItemDto, InventorySlotDto, PlayerDto } from "@/lib/contracts"
 import { toast } from "@/lib/toast"
 import { useRetained } from "@/hooks/use-retained"
@@ -15,7 +16,6 @@ type SlotKey = `${string}:${number}`
 type TextureEntry = { readable: string; texture: string }
 
 const keyOf = (section: string, index: number): SlotKey => `${section}:${index}`
-const formatDate = (value: string) => new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value))
 const itemTextures = itemTextureManifest.items as Record<string, TextureEntry>
 
 // Minecraft's UI sprites are tiny by design. They are scaled at an exact 2x with

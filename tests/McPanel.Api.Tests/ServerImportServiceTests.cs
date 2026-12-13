@@ -14,22 +14,14 @@ public sealed class ServerImportServiceTests : IAsyncLifetime
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "mcpanel-import-tests-" + Guid.NewGuid().ToString("N"));
     private PanelPaths _paths = null!;
-    private TestDbFactory _factory = null!;
+    private TestDbFactory<StateDbContext> _factory = null!;
     private ServerImportService _service = null!;
 
     public async Task InitializeAsync()
     {
-        var options = new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, "data"),
-            ConfigDirectory = Path.Combine(_root, "config")
-        };
-        _paths = new PanelPaths(options);
-        _paths.EnsureCreated();
-        var dbOptions = new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={_paths.StateDatabase}")
-            .Options;
-        _factory = new TestDbFactory(dbOptions);
+        var (_, paths) = TestSupport.CreatePaths(_root);
+        _paths = paths;
+        _factory = TestDbFactory<StateDbContext>.State(_paths.StateDatabase);
         await using var db = _factory.CreateDbContext();
         await db.Database.EnsureCreatedAsync();
         var java = new JavaDiscoveryService(_factory, NullLogger<JavaDiscoveryService>.Instance);
@@ -441,13 +433,8 @@ public sealed class ServerImportServiceTests : IAsyncLifetime
         return source;
     }
 
-    private static void CreateExecutableJar(string path)
-    {
-        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
-        var manifest = archive.CreateEntry("META-INF/MANIFEST.MF");
-        using var writer = new StreamWriter(manifest.Open());
-        writer.Write("Manifest-Version: 1.0\r\nMain-Class: example.Main\r\n");
-    }
+    private static void CreateExecutableJar(string path) =>
+        File.WriteAllBytes(path, TestArchives.CreateExecutableJarBytes());
 
     private static void CreateArchive(string source, string archive, string format)
     {
@@ -468,11 +455,6 @@ public sealed class ServerImportServiceTests : IAsyncLifetime
                 writer.WriteEntry(path, relative);
             }
         }
-    }
-
-    private sealed class TestDbFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
     }
 
     [DllImport("libc", EntryPoint = "link", SetLastError = true)]

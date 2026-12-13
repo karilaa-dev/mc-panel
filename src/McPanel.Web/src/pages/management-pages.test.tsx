@@ -1,13 +1,14 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { QueryClientProvider } from "@tanstack/react-query"
 import { act, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
+import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import { ThemeProvider } from "@/components/theme-provider"
 import type { ScheduleWriteDto } from "@/lib/contracts"
 import { withFrequencyDefaults } from "@/lib/schedule-defaults"
 import { PanelSettingsPage, SchedulesPage } from "@/pages/management-pages"
+import { createTestQueryClient as newClient, makeServer, renderRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({
   api: {
@@ -27,29 +28,10 @@ vi.mock("@/lib/api", () => ({
 
 const mockedApi = vi.mocked(api)
 
-function serverOfKind(kind: "Paper" | "Velocity") {
-  return {
-    id: "server-1", name: "Test server", kind, version: kind === "Velocity" ? "3.4.0" : "1.21.8", state: "Stopped", port: 25565,
-    memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0,
-    restartRequired: false, startOnBoot: false,
-  } as const
-}
+const serverOfKind = (kind: "Paper" | "Velocity") => makeServer({ kind, version: kind === "Velocity" ? "3.4.0" : "1.21.8" })
 
-function newClient() {
-  return new QueryClient({ defaultOptions: { queries: { retry: false } } })
-}
-
-function renderSchedules(client = newClient()) {
-  return render(
-    <MemoryRouter initialEntries={["/servers/server-1/schedules"]}>
-      <QueryClientProvider client={client}>
-        <Routes>
-          <Route path="/servers/:serverId/schedules" element={<SchedulesPage />} />
-        </Routes>
-      </QueryClientProvider>
-    </MemoryRouter>,
-  )
-}
+const renderSchedules = (client = newClient()) =>
+  renderRoute("/servers/server-1/schedules", "/servers/:serverId/schedules", <SchedulesPage />, { client })
 
 describe("schedule defaults", () => {
   beforeEach(() => {

@@ -1,15 +1,14 @@
 // Run against Vite or the installed panel. All API operations use fixtures.
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { baseUrl, serverFixture, withBrowser } from './browser-harness.mjs';
 
-const base = process.env.MCPANEL_WEB_URL || 'http://127.0.0.1:5173';
-const server = { id:'survival', name:'Survival', kind:'Paper', state:'Running', version:'1.21.8', port:25565, memoryMb:4096, playerCount:2, maxPlayers:20, cpuPercent:1, memoryUsedMb:128, uptimeSeconds:180, restartRequired:false, startOnBoot:false };
+const base = baseUrl();
+const server = serverFixture({ id:'survival', name:'Survival', state:'Running', playerCount:2, cpuPercent:1, memoryUsedMb:128, uptimeSeconds:180 });
 const creative = { ...server, id:'creative', name:'Creative', port:25566 };
 const properties = { revision:'1', minecraftVersion:server.version, available:[], entries:[
   { key:'max-players', value:'20', type:'integer', section:'General', catalogued:true, compatibility:'Supported', supportedRanges:[] },
 ] };
-const browser = await chromium.launch({ executablePath:process.env.MCPANEL_CHROMIUM_PATH || undefined });
-try {
+await withBrowser(async (browser) => {
   const page = await browser.newPage({viewport:{width:1280,height:800}});
   let job;
   let restarts = 0;
@@ -75,4 +74,4 @@ try {
   assert.ok(await restart.isEnabled());
   assert.equal(restarts, 1);
   console.log('Canceling the queued restart restores controls on return to the server.');
-} finally { await browser.close(); }
+});

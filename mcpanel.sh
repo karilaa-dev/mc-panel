@@ -36,6 +36,24 @@ system_manager_command_path() {
   printf '%s\n' "$DEFAULT_COMMAND_PATH"
 }
 
+usage_managed_path_options() {
+  cat <<'EOF'
+  --install-dir PATH        Binary directory (default: /opt/mcpanel)
+  --config-dir PATH         Configuration directory (default: /etc/mcpanel)
+  --data-dir PATH           Data directory (default: /var/lib/mcpanel)
+  --service-name NAME       systemd unit name (default: mcpanel)
+EOF
+}
+
+usage_network_options() {
+  cat <<'EOF'
+  --release REF            GitHub release tag (default: main)
+  --listen-address ADDRESS  HTTP bind address (default: 0.0.0.0)
+  --port PORT               HTTP port (default: 6050)
+EOF
+  usage_managed_path_options
+}
+
 usage() {
   local invocation="mcpanel"
   if source_checkout_available; then invocation="./mcpanel.sh"; fi
@@ -58,36 +76,15 @@ Commands:
   help                 Show this help
 EOF
   if source_checkout_available; then
-    cat <<'EOF'
-  build OUTPUT         Build a self-contained artifact without installing it
-EOF
+    printf '  build OUTPUT         Build a self-contained artifact without installing it\n'
   fi
+  printf '\nSetup options:\n'
+  usage_network_options
+  printf '\nInstall options:\n'
+  usage_network_options
+  printf '\nUpdate options:\n  --release REF            GitHub release tag (default: main)\n'
+  usage_managed_path_options
   cat <<'EOF'
-
-Setup options:
-  --release REF            GitHub release tag (default: main)
-  --listen-address ADDRESS  HTTP bind address (default: 0.0.0.0)
-  --port PORT               HTTP port (default: 6050)
-  --install-dir PATH        Binary directory (default: /opt/mcpanel)
-  --config-dir PATH         Configuration directory (default: /etc/mcpanel)
-  --data-dir PATH           Data directory (default: /var/lib/mcpanel)
-  --service-name NAME       systemd unit name (default: mcpanel)
-
-Install options:
-  --release REF            GitHub release tag (default: main)
-  --listen-address ADDRESS  HTTP bind address (default: 0.0.0.0)
-  --port PORT               HTTP port (default: 6050)
-  --install-dir PATH        Binary directory (default: /opt/mcpanel)
-  --config-dir PATH         Configuration directory (default: /etc/mcpanel)
-  --data-dir PATH           Data directory (default: /var/lib/mcpanel)
-  --service-name NAME       systemd unit name (default: mcpanel)
-
-Update options:
-  --release REF            GitHub release tag (default: main)
-  --install-dir PATH        Binary directory (default: /opt/mcpanel)
-  --config-dir PATH         Configuration directory (default: /etc/mcpanel)
-  --data-dir PATH           Data directory (default: /var/lib/mcpanel)
-  --service-name NAME       systemd unit name (default: mcpanel)
 
 Import-server options:
   --name NAME               Managed server name
@@ -103,16 +100,11 @@ Import-server options:
   --non-interactive         Fail instead of prompting for missing values
   --dry-run                 Validate without changing panel state
   --json                    Emit one JSON result and imply --non-interactive
-  --install-dir PATH        Binary directory (default: /opt/mcpanel)
-  --config-dir PATH         Configuration directory (default: /etc/mcpanel)
-  --data-dir PATH           Data directory (default: /var/lib/mcpanel)
-  --service-name NAME       systemd unit name (default: mcpanel)
-
-Uninstall/purge options:
-  --install-dir PATH        Binary directory (default: /opt/mcpanel)
-  --config-dir PATH         Configuration directory (default: /etc/mcpanel)
-  --data-dir PATH           Data directory (default: /var/lib/mcpanel)
-  --service-name NAME       systemd unit name (default: mcpanel)
+EOF
+  usage_managed_path_options
+  printf '\nUninstall/purge options:\n'
+  usage_managed_path_options
+  cat <<'EOF'
 
 Purge additionally requires --yes-really-purge.
 Status accepts --config-dir and --service-name.
@@ -780,14 +772,26 @@ publish_artifact() {
   info "Self-contained $rid artifact: $output_dir"
 }
 
-render_panel_unit() {
-  local install_dir="$1" config_dir="$2" data_dir="$3" service_name="$4"
+render_service_unit() {
+  local role="$1" install_dir="$2" config_dir="$3" data_dir="$4" service_name="${5:-}"
+  local description="MC Panel persistent Minecraft runtime" restart="always" umask_value="0007" protect_cgroups="no"
+  if [[ "$role" == "panel" ]]; then
+    description="MC Panel Minecraft server manager"
+    restart="on-failure"
+    umask_value="0077"
+    protect_cgroups="yes"
+  fi
   cat <<EOF
 [Unit]
-Description=MC Panel Minecraft server manager
+Description=$description
 Wants=network-online.target
-Wants=$service_name-runtime.service
-After=network-online.target $service_name-runtime.service
+EOF
+  if [[ "$role" == "panel" ]]; then
+    printf 'Wants=%s-runtime.service\nAfter=network-online.target %s-runtime.service\n' "$service_name" "$service_name"
+  else
+    printf 'After=network-online.target\n'
+  fi
+  cat <<EOF
 ConditionFileIsExecutable=$install_dir/McPanel.Api
 
 [Service]
@@ -796,19 +800,28 @@ User=$PANEL_USER
 Group=$PANEL_GROUP
 WorkingDirectory=$data_dir
 EnvironmentFile=$config_dir/mcpanel.env
-ExecStart=$install_dir/McPanel.Api
-StandardOutput=journal
-StandardError=journal
+EOF
+  if [[ "$role" == "panel" ]]; then
+    printf 'ExecStart=%s/McPanel.Api\nStandardOutput=journal\nStandardError=journal\n' "$install_dir"
+  else
+    printf 'ExecStart=%s/McPanel.Api --mcpanel-runtime-host\n' "$install_dir"
+  fi
+  cat <<EOF
 
-Restart=on-failure
+Restart=$restart
 RestartSec=5s
 TimeoutStartSec=30s
 TimeoutStopSec=75s
 KillSignal=SIGTERM
 KillMode=mixed
 SendSIGKILL=yes
+EOF
+  if [[ "$role" == "runtime" ]]; then
+    printf 'Delegate=memory\nMemoryAccounting=yes\n'
+  fi
+  cat <<EOF
 
-UMask=0077
+UMask=$umask_value
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -819,11 +832,14 @@ ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
-ProtectControlGroups=yes
+ProtectControlGroups=$protect_cgroups
 ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 RestrictRealtime=yes
+EOF
+  if [[ "$role" == "runtime" ]]; then printf 'RestrictSUIDSGID=yes\n'; fi
+  cat <<EOF
 RestrictNamespaces=yes
 LockPersonality=yes
 RemoveIPC=yes
@@ -840,72 +856,15 @@ WantedBy=multi-user.target
 EOF
 }
 
-render_runtime_unit() {
-  local install_dir="$1" config_dir="$2" data_dir="$3"
-  cat <<EOF
-[Unit]
-Description=MC Panel persistent Minecraft runtime
-Wants=network-online.target
-After=network-online.target
-ConditionFileIsExecutable=$install_dir/McPanel.Api
+render_panel_unit() { render_service_unit panel "$@"; }
 
-[Service]
-Type=simple
-User=$PANEL_USER
-Group=$PANEL_GROUP
-WorkingDirectory=$data_dir
-EnvironmentFile=$config_dir/mcpanel.env
-ExecStart=$install_dir/McPanel.Api --mcpanel-runtime-host
+render_runtime_unit() { render_service_unit runtime "$@"; }
 
-Restart=always
-RestartSec=5s
-TimeoutStartSec=30s
-TimeoutStopSec=75s
-KillSignal=SIGTERM
-KillMode=mixed
-SendSIGKILL=yes
-Delegate=memory
-MemoryAccounting=yes
-
-UMask=0007
-NoNewPrivileges=yes
-CapabilityBoundingSet=
-AmbientCapabilities=
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectSystem=strict
-ProtectHome=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=no
-ProtectClock=yes
-ProtectHostname=yes
-ProtectProc=invisible
-RestrictRealtime=yes
-RestrictSUIDSGID=yes
-RestrictNamespaces=yes
-LockPersonality=yes
-RemoveIPC=yes
-KeyringMode=private
-SystemCallArchitectures=native
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadOnlyPaths=$install_dir $config_dir
-ReadWritePaths=$data_dir
-LimitNOFILE=65536
-TasksMax=8192
-
-[Install]
-WantedBy=multi-user.target
-EOF
-}
-
-wait_for_active() {
-  local service="$1"
-  local consecutive=0
-  local attempt
-  for attempt in {1..30}; do
-    if systemctl is-active --quiet "$service"; then
+wait_until_stable() {
+  local attempts="$1"; shift
+  local consecutive=0 attempt
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    if "$@"; then
       ((consecutive += 1))
       if ((consecutive >= 3)); then return 0; fi
     else
@@ -916,46 +875,41 @@ wait_for_active() {
   return 1
 }
 
-runtime_socket_ready() {
-  [[ -S "$1" ]]
+runtime_socket_ready() { [[ -S "$1" ]]; }
+
+runtime_service_pid() { systemctl show --property MainPID --value "$1" 2>/dev/null || true; }
+
+runtime_ready_check() { systemctl is-active --quiet "$1" && runtime_socket_ready "$2"; }
+
+runtime_generation_check() {
+  local service="$1" socket="$2" old_pid="$3" current_pid
+  current_pid="$(runtime_service_pid "$service")"
+  [[ "$current_pid" =~ ^[1-9][0-9]*$ && "$current_pid" != "$old_pid" ]] &&
+    systemctl is-active --quiet "$service" && runtime_socket_ready "$socket"
 }
 
-runtime_service_pid() {
-  systemctl show --property MainPID --value "$1" 2>/dev/null || true
+wait_for_active() { wait_until_stable 30 systemctl is-active --quiet "$1"; }
+
+wait_for_runtime_ready() { wait_until_stable 45 runtime_ready_check "$1" "$2"; }
+
+wait_for_runtime_generation() { wait_until_stable 45 runtime_generation_check "$1" "$2" "$3"; }
+
+prepare_install_tree() {
+  local artifact_dir="$1" stage_dir="$2"
+  cp -a -- "$artifact_dir/." "$stage_dir/"
+  if find "$stage_dir" -type l -print -quit | grep -q .; then die "publish directory contains symbolic links"; fi
+  if find "$stage_dir" ! -type d ! -type f -print -quit | grep -q .; then die "publish directory contains a special file"; fi
+  find "$stage_dir" -type d -exec chmod 0755 {} +
+  find "$stage_dir" -type f -exec chmod 0644 {} +
+  chmod 0755 "$stage_dir/McPanel.Api"
+  chown -R root:root "$stage_dir"
 }
 
-wait_for_runtime_ready() {
-  local service="$1" socket="$2"
-  local consecutive=0
-  local attempt
-  for attempt in {1..45}; do
-    if systemctl is-active --quiet "$service" && runtime_socket_ready "$socket"; then
-      ((consecutive += 1))
-      if ((consecutive >= 3)); then return 0; fi
-    else
-      consecutive=0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
-wait_for_runtime_generation() {
-  local service="$1" socket="$2" old_pid="$3"
-  local consecutive=0 current_pid
-  local attempt
-  for attempt in {1..45}; do
-    current_pid="$(runtime_service_pid "$service")"
-    if [[ "$current_pid" =~ ^[1-9][0-9]*$ && "$current_pid" != "$old_pid" ]] &&
-       systemctl is-active --quiet "$service" && runtime_socket_ready "$socket"; then
-      ((consecutive += 1))
-      if ((consecutive >= 3)); then return 0; fi
-    else
-      consecutive=0
-    fi
-    sleep 1
-  done
-  return 1
+write_rendered_unit() {
+  local tmp_path="$1"; shift
+  "$@" > "$tmp_path"
+  chown root:root "$tmp_path"
+  chmod 0644 "$tmp_path"
 }
 
 http_probe_url() {
@@ -1064,13 +1018,7 @@ root_install() {
   install_parent="$(dirname -- "$install_dir")"
   install -d -o root -g root -m 0755 -- "$install_parent"
   stage_dir="$(mktemp -d "$install_parent/.mcpanel-install.XXXXXX")"
-  cp -a -- "$artifact_dir/." "$stage_dir/"
-  if find "$stage_dir" -type l -print -quit | grep -q .; then die "publish directory contains symbolic links"; fi
-  if find "$stage_dir" ! -type d ! -type f -print -quit | grep -q .; then die "publish directory contains a special file"; fi
-  find "$stage_dir" -type d -exec chmod 0755 {} +
-  find "$stage_dir" -type f -exec chmod 0644 {} +
-  chmod 0755 "$stage_dir/McPanel.Api"
-  chown -R root:root "$stage_dir"
+  prepare_install_tree "$artifact_dir" "$stage_dir"
 
   if ! getent group "$PANEL_GROUP" >/dev/null; then groupadd --system "$PANEL_GROUP"; fi
   if getent passwd "$PANEL_USER" >/dev/null; then
@@ -1118,11 +1066,9 @@ root_install() {
   configure_access_layout "$config_dir" "$data_dir" "$access_user"
 
   unit_tmp="$(mktemp "/etc/systemd/system/.${service_name}.service.XXXXXX")"
-  render_panel_unit "$install_dir" "$config_dir" "$data_dir" "$service_name" > "$unit_tmp"
-  chown root:root "$unit_tmp"; chmod 0644 "$unit_tmp"
+  write_rendered_unit "$unit_tmp" render_panel_unit "$install_dir" "$config_dir" "$data_dir" "$service_name"
   runtime_unit_tmp="$(mktemp "/etc/systemd/system/.${runtime_service_name}.service.XXXXXX")"
-  render_runtime_unit "$install_dir" "$config_dir" "$data_dir" > "$runtime_unit_tmp"
-  chown root:root "$runtime_unit_tmp"; chmod 0644 "$runtime_unit_tmp"
+  write_rendered_unit "$runtime_unit_tmp" render_runtime_unit "$install_dir" "$config_dir" "$data_dir"
 
   mv -- "$stage_dir" "$install_dir"; stage_dir=""; install_activated=1
   mv -- "$unit_tmp" "$service_unit"; panel_unit_created=1
@@ -1256,11 +1202,11 @@ root_update() {
   if installed_release_matches "$artifact_dir" "$install_dir"; then
     parse_release_metadata "$artifact_dir/$RELEASE_METADATA_NAME"
     unit_tmp="$(mktemp "/etc/systemd/system/.${service_name}.service.XXXXXX")"
-    render_panel_unit "$install_dir" "$config_dir" "$data_dir" "$service_name" > "$unit_tmp"
-    chown root:root "$unit_tmp"; chmod 0644 "$unit_tmp"; mv -- "$unit_tmp" "$service_unit"; unit_tmp=""
+    write_rendered_unit "$unit_tmp" render_panel_unit "$install_dir" "$config_dir" "$data_dir" "$service_name"
+    mv -- "$unit_tmp" "$service_unit"; unit_tmp=""
     runtime_unit_tmp="$(mktemp "/etc/systemd/system/.${runtime_service_name}.service.XXXXXX")"
-    render_runtime_unit "$install_dir" "$config_dir" "$data_dir" > "$runtime_unit_tmp"
-    chown root:root "$runtime_unit_tmp"; chmod 0644 "$runtime_unit_tmp"; mv -- "$runtime_unit_tmp" "$runtime_unit"; runtime_unit_tmp=""
+    write_rendered_unit "$runtime_unit_tmp" render_runtime_unit "$install_dir" "$config_dir" "$data_dir"
+    mv -- "$runtime_unit_tmp" "$runtime_unit"; runtime_unit_tmp=""
     systemctl daemon-reload
     systemctl enable --now "$runtime_service_name.service" >/dev/null
     if ((was_active)); then
@@ -1284,13 +1230,7 @@ root_update() {
 
   install_parent="$(dirname -- "$install_dir")"
   stage_dir="$(mktemp -d "$install_parent/.mcpanel-update.XXXXXX")"
-  cp -a -- "$artifact_dir/." "$stage_dir/"
-  if find "$stage_dir" -type l -print -quit | grep -q .; then die "publish directory contains symbolic links"; fi
-  if find "$stage_dir" ! -type d ! -type f -print -quit | grep -q .; then die "publish directory contains a special file"; fi
-  find "$stage_dir" -type d -exec chmod 0755 {} +
-  find "$stage_dir" -type f -exec chmod 0644 {} +
-  chmod 0755 "$stage_dir/McPanel.Api"
-  chown -R root:root "$stage_dir"
+  prepare_install_tree "$artifact_dir" "$stage_dir"
 
   # Check the staged build against populated data and the runtime before stopping or replacing the working panel.
   runuser --user "$PANEL_USER" -- env MCPANEL_DATA_DIR="$data_dir" MCPANEL_CONFIG_DIR="$config_dir" \
@@ -1305,11 +1245,11 @@ root_update() {
   mv -- "$stage_dir" "$install_dir"; stage_dir=""
 
   unit_tmp="$(mktemp "/etc/systemd/system/.${service_name}.service.XXXXXX")"
-  render_panel_unit "$install_dir" "$config_dir" "$data_dir" "$service_name" > "$unit_tmp"
-  chown root:root "$unit_tmp"; chmod 0644 "$unit_tmp"; mv -- "$unit_tmp" "$service_unit"
+  write_rendered_unit "$unit_tmp" render_panel_unit "$install_dir" "$config_dir" "$data_dir" "$service_name"
+  mv -- "$unit_tmp" "$service_unit"; unit_tmp=""
   runtime_unit_tmp="$(mktemp "/etc/systemd/system/.${runtime_service_name}.service.XXXXXX")"
-  render_runtime_unit "$install_dir" "$config_dir" "$data_dir" > "$runtime_unit_tmp"
-  chown root:root "$runtime_unit_tmp"; chmod 0644 "$runtime_unit_tmp"; mv -- "$runtime_unit_tmp" "$runtime_unit"
+  write_rendered_unit "$runtime_unit_tmp" render_runtime_unit "$install_dir" "$config_dir" "$data_dir"
+  mv -- "$runtime_unit_tmp" "$runtime_unit"; runtime_unit_tmp=""
   systemctl daemon-reload
   systemctl enable --now "$runtime_service_name.service"
   if ((was_runtime_active)); then
@@ -1853,7 +1793,8 @@ command_setup() {
   fi
 }
 
-command_install() {
+command_deploy_action() {
+  local action="$1"; shift
   local install_dir="$DEFAULT_INSTALL_DIR" config_dir="$DEFAULT_CONFIG_DIR" data_dir="$DEFAULT_DATA_DIR"
   local service_name="$DEFAULT_SERVICE_NAME" listen_address="0.0.0.0" port="$DEFAULT_PORT"
   local source="$DEFAULT_INSTALL_SOURCE" release="$DEFAULT_RELEASE" release_set=0
@@ -1861,50 +1802,37 @@ command_install() {
     case "$1" in
       --source) (($# >= 2)) || die "$1 requires a value"; source="$2"; shift 2 ;;
       --release) (($# >= 2)) || die "$1 requires a value"; release="$2"; release_set=1; shift 2 ;;
-      --listen-address) (($# >= 2)) || die "$1 requires a value"; listen_address="$2"; shift 2 ;;
-      --port) (($# >= 2)) || die "$1 requires a value"; port="$2"; shift 2 ;;
+      --listen-address) [[ "$action" == "install" ]] || die "unknown $action option: $1"; (($# >= 2)) || die "$1 requires a value"; listen_address="$2"; shift 2 ;;
+      --port) [[ "$action" == "install" ]] || die "unknown $action option: $1"; (($# >= 2)) || die "$1 requires a value"; port="$2"; shift 2 ;;
       --install-dir) (($# >= 2)) || die "$1 requires a value"; install_dir="$2"; shift 2 ;;
       --config-dir) (($# >= 2)) || die "$1 requires a value"; config_dir="$2"; shift 2 ;;
       --data-dir) (($# >= 2)) || die "$1 requires a value"; data_dir="$2"; shift 2 ;;
       --service-name) (($# >= 2)) || die "$1 requires a value"; service_name="$2"; shift 2 ;;
       -h|--help) usage; return ;;
-      *) die "unknown install option: $1" ;;
+      *) die "unknown $action option: $1" ;;
     esac
   done
   validate_install_source "$source"
   if [[ "$source" == "local" ]]; then
     ((!release_set)) || die "--release cannot be used with --source local"
-    build_for_system_command install "$install_dir" "$config_dir" "$data_dir" "$service_name" "$listen_address" "$port"
+    if [[ "$action" == "install" ]]; then
+      build_for_system_command "$action" "$install_dir" "$config_dir" "$data_dir" "$service_name" "$listen_address" "$port"
+    else
+      build_for_system_command "$action" "$install_dir" "$config_dir" "$data_dir" "$service_name"
+    fi
   else
     validate_release_ref "$release"
-    run_remote_system_command install "$release" "$install_dir" "$config_dir" "$data_dir" "$service_name" "$listen_address" "$port"
+    if [[ "$action" == "install" ]]; then
+      run_remote_system_command "$action" "$release" "$install_dir" "$config_dir" "$data_dir" "$service_name" "$listen_address" "$port"
+    else
+      run_remote_system_command "$action" "$release" "$install_dir" "$config_dir" "$data_dir" "$service_name"
+    fi
   fi
 }
 
-command_update() {
-  local install_dir="$DEFAULT_INSTALL_DIR" config_dir="$DEFAULT_CONFIG_DIR" data_dir="$DEFAULT_DATA_DIR" service_name="$DEFAULT_SERVICE_NAME"
-  local source="$DEFAULT_INSTALL_SOURCE" release="$DEFAULT_RELEASE" release_set=0
-  while (($#)); do
-    case "$1" in
-      --source) (($# >= 2)) || die "$1 requires a value"; source="$2"; shift 2 ;;
-      --release) (($# >= 2)) || die "$1 requires a value"; release="$2"; release_set=1; shift 2 ;;
-      --install-dir) (($# >= 2)) || die "$1 requires a value"; install_dir="$2"; shift 2 ;;
-      --config-dir) (($# >= 2)) || die "$1 requires a value"; config_dir="$2"; shift 2 ;;
-      --data-dir) (($# >= 2)) || die "$1 requires a value"; data_dir="$2"; shift 2 ;;
-      --service-name) (($# >= 2)) || die "$1 requires a value"; service_name="$2"; shift 2 ;;
-      -h|--help) usage; return ;;
-      *) die "unknown update option: $1" ;;
-    esac
-  done
-  validate_install_source "$source"
-  if [[ "$source" == "local" ]]; then
-    ((!release_set)) || die "--release cannot be used with --source local"
-    build_for_system_command update "$install_dir" "$config_dir" "$data_dir" "$service_name"
-  else
-    validate_release_ref "$release"
-    run_remote_system_command update "$release" "$install_dir" "$config_dir" "$data_dir" "$service_name"
-  fi
-}
+command_install() { command_deploy_action install "$@"; }
+
+command_update() { command_deploy_action update "$@"; }
 
 command_import_server() {
   local install_dir="$DEFAULT_INSTALL_DIR" config_dir="$DEFAULT_CONFIG_DIR" data_dir="$DEFAULT_DATA_DIR"

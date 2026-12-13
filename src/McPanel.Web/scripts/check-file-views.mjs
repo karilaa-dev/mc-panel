@@ -1,28 +1,22 @@
 // Run against a local Vite server or installed panel. All API traffic uses fixtures.
 // MCPANEL_WEB_URL=http://127.0.0.1:5173 npm run test:browser
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
+import { baseUrl, createEvidenceDir, defaultAuthPayload, openFixturePage, serverFixture, withBrowser } from './browser-harness.mjs';
 
-const base = process.env.MCPANEL_WEB_URL || 'http://127.0.0.1:5173';
-const evidence = await mkdtemp(join(tmpdir(), 'mcpanel-file-views-'));
-const browser = await chromium.launch({ executablePath: process.env.MCPANEL_CHROMIUM_PATH || undefined });
+const base = baseUrl();
+const evidence = await createEvidenceDir('mcpanel-file-views-');
 const original = '[05:58:05] [ServerMain/INFO]: Starting server\n[05:58:06] [Server thread/WARN]: Offline mode\n[05:58:07] [Server thread/ERROR]: Failed\njava.lang.IllegalStateException: Closed\n\tat net.minecraft.Main.main(Main.java:42)\n'
   + '[05:58:08] [Server thread/INFO]: Environment: ' + 'https://sessionserver.mojang.com/'.repeat(120) + '\n';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64');
-const server = { id: 'one', name: 'Survival server with a long name', iconRevision: 'icon', kind: 'Paper', version: '1.21.8', state: 'Running', port: 25565, memoryMb: 4096, playerCount: 2, maxPlayers: 20, cpuPercent: 5, memoryUsedMb: 1240, uptimeSeconds: 120, restartRequired: false, startOnBoot: false };
+const server = serverFixture({ name: 'Survival server with a long name', iconRevision: 'icon', state: 'Running', playerCount: 2, cpuPercent: 5, memoryUsedMb: 1240, uptimeSeconds: 120 });
 const files = ['latest.log', 'server-icon.PNG', 'broken.webp', 'settings.json'].map(name => ({name, path:name, isDirectory:false, size:2048, modifiedAt:'2026-09-05T00:00:00Z'}));
 
-try {
+await withBrowser(async (browser) => {
   for (const [theme, width, height] of [['light', 1440, 1000], ['dark', 1440, 1000], ['dark', 390, 844]]) {
-    const page = await browser.newPage({ viewport: { width, height } });
-    const errors = [];
+    const { page, errors } = await openFixturePage(browser, { theme, width, height });
     const saves = [];
     let textReads = 0;
-    page.on('pageerror', error => errors.push(error.message));
-    await page.addInitScript(theme => localStorage.setItem('theme', theme), theme);
     await page.route('**/api/v1/**', async route => {
       const req = route.request();
       const url = new URL(req.url());
@@ -34,13 +28,9 @@ try {
       assert.equal(req.method(), 'GET', `Unexpected mutation: ${p}`);
       if (p.endsWith('/icon') || p.startsWith('/icons/')) return route.fulfill({contentType:'image/png', body:png});
       if (p.endsWith('/files/download')) return route.fulfill({contentType:'application/octet-stream', body:url.searchParams.get('path') === 'broken.webp' ? Buffer.from('not an image') : png});
-      let body = [];
-      if (p === '/auth/status') body = {authenticated:true, setupRequired:false};
-      else if (p === '/auth/antiforgery') body = {token:'test-token'};
-      else if (p === '/servers') body = [server, {...server,id:'two',name:'Proxy',kind:'Gate',iconRevision:null}];
+      let body = defaultAuthPayload(p) ?? [];
+      if (p === '/servers') body = [server, {...server,id:'two',name:'Proxy',kind:'Gate',iconRevision:null}];
       else if (p === '/servers/one') body = server;
-      else if (p === '/system/status') body = {cpuPercent:5,memoryUsedBytes:1e9,memoryTotalBytes:8e9,diskUsedBytes:2e9,diskTotalBytes:1e11,samples:[]};
-      else if (p === '/system/settings') body = {keepServersRunningOnPanelStop:true,globalServerHost:'localhost',revision:'1'};
       else if (p === '/icons') body = [{revision:'icon',createdAt:'2026-09-05T00:00:00Z'}];
       else if (p.endsWith('/files')) body = files;
       else if (p.endsWith('/backups/settings')) body = { excludedPaths: [] };
@@ -119,4 +109,4 @@ try {
     await page.close();
   }
   console.log(`Screenshots: ${evidence}`);
-} finally { await browser.close(); }
+});

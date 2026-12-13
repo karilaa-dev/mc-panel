@@ -9,7 +9,7 @@ import { api } from "@/lib/api"
 import { createClientRequestId } from "@/lib/client-request-id"
 import { serverKindLabel } from "@/lib/server-kind"
 import { toast } from "@/lib/toast"
-import type { GateConfigurationWriteDto, GateExternalBackendDto, GateStatusDto, ServerSummaryDto } from "@/lib/contracts"
+import { gateWriteDraft, type GateConfigurationWriteDto, type GateExternalBackendDto, type GateStatusDto, type ServerSummaryDto } from "@/lib/contracts"
 import { EmptyState, ErrorBanner, SectionSkeleton } from "@/components/feedback"
 import { GateBackendChecks } from "@/components/gate-backend-checks"
 import { Page } from "@/components/page"
@@ -27,20 +27,7 @@ export function GateBackendsPage() {
 
 function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: ServerSummaryDto[] }) {
   const queryClient = useQueryClient()
-  const [form, setForm] = useState<GateConfigurationWriteDto>({
-    expectedRevision: gate.configuration.revision,
-    mode: gate.configuration.mode,
-    defaultServerId: gate.configuration.defaultServerId ?? null,
-    defaultExternalBackendId: gate.configuration.defaultExternalBackendId ?? null,
-    backendServerIds: gate.configuration.backendServerIds,
-    backendHostnames: gate.configuration.backendHostnames ?? Object.fromEntries(gate.routes.map((route) => [route.serverId, route.publicHost ?? null])),
-    externalBackends: gate.configuration.externalBackends ?? [],
-    classicForwardingMode: gate.configuration.classicForwardingMode,
-    listenerPort: gate.configuration.listenerPort,
-    startOnBoot: gate.configuration.startOnBoot,
-    crashRecovery: gate.configuration.crashRecovery,
-    classic: gate.configuration.classic,
-  })
+  const [form, setForm] = useState<GateConfigurationWriteDto>(() => gateWriteDraft(gate, { fallbackHostnamesFromRoutes: true }))
   const [adding, setAdding] = useState(false)
   const [managedId, setManagedId] = useState("")
   const [externalName, setExternalName] = useState("")

@@ -193,26 +193,7 @@ public sealed class PluginFileInstallerService(
             throw PanelProblems.Conflict("PLUGIN_CHANGED",
                 $"{changed.FileName} changed on disk while it was being replaced. Nothing was replaced; try again.");
         }
-        try
-        {
-            await ModrinthModInstallerService.SwapAsync(journal, [(staged, target)], replaced,
-                async moved =>
-                {
-                    server.RestartRequired |= server.State == ServerState.Running;
-                    server.UpdatedAt = DateTimeOffset.UtcNow;
-                    if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, [directory, .. moved], CancellationToken.None);
-                    await db.SaveChangesAsync(CancellationToken.None);
-                },
-                async restored =>
-                {
-                    if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, restored, CancellationToken.None);
-                });
-        }
-        catch (PanelException exception) when (exception.Code == "RECOVERY_REQUIRED")
-        {
-            await ModrinthModInstallerService.BlockForRecoveryAsync(stateFactory, serverId, exception);
-            throw;
-        }
+        await ModrinthModInstallerService.ExecuteSwapAsync(stateFactory, permissions, db, server, directory, journal, [(staged, target)], replaced);
         var previous = string.Join(", ", replacements.Select(x =>
             x.Installed.Version is { Length: > 0 } version ? $"{version} (plugins/{x.Installed.FileName})" : $"plugins/{x.Installed.FileName}"));
         await console.LogInstallAsync(serverId,
@@ -314,12 +295,8 @@ internal static class ExtensionDirectory
         catch (UnauthorizedAccessException) { return false; }
     }
 
-    public static async Task<string> Sha512Async(string path, CancellationToken cancellationToken)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 128 * 1024,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        return Convert.ToHexString(await SHA512.HashDataAsync(stream, cancellationToken));
-    }
+    public static Task<string> Sha512Async(string path, CancellationToken cancellationToken) =>
+        ArchiveIO.Sha512Async(path, cancellationToken, uppercase: true);
 
     private static string ValidateFileName(string? fileName)
     {

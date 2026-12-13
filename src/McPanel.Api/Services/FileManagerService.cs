@@ -72,14 +72,7 @@ public sealed class FileManagerService(
             if (!File.Exists(target) || Revision(await ReadTextAsync(serverId, relativePath, cancellationToken)) != expectedRevision)
                 throw PanelProblems.Conflict("FILE_REVISION_CONFLICT", "This file changed since it was opened. Your draft is preserved; reload the current file before saving.");
         }
-        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-        var temporary = target + $".mcpanel-{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await File.WriteAllTextAsync(temporary, content, new UTF8Encoding(false), cancellationToken);
-            File.Move(temporary, target, true);
-        }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        await DurableFile.WriteAtomicTextAsync(target, content, cancellationToken, tempSuffix: "mcpanel");
         if (permissions is not null) await permissions.NormalizeMutationAsync(serverId, target, CancellationToken.None);
     }
 
@@ -229,17 +222,10 @@ public sealed class FileManagerService(
         finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
     }
 
-    private static async Task<long> CopyWithLimitAsync(Stream source, Stream target, long total, long limit, CancellationToken cancellationToken)
-    {
-        var buffer = new byte[128 * 1024]; int read;
-        while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
-        {
-            total = checked(total + read);
-            if (total > limit) throw new PanelException(400, "ZIP_LIMIT_EXCEEDED", "The archive expands beyond the safe extraction limit.");
-            await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-        }
-        return total;
-    }
+    private static Task<long> CopyWithLimitAsync(Stream source, Stream target, long total, long limit, CancellationToken cancellationToken) =>
+        ArchiveIO.CopyWithLimitAsync(source, target, total, limit,
+            () => new PanelException(400, "ZIP_LIMIT_EXCEEDED", "The archive expands beyond the safe extraction limit."),
+            cancellationToken);
 
     private static void ActivateDirectory(string source, string destination)
     {

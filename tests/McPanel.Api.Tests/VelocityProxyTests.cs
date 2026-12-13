@@ -363,7 +363,7 @@ public sealed class VelocityProxyTests : IDisposable
     public async Task Install_plan_uses_fill_java_metadata_and_stable_channels(bool experimental, string expectedBuild, bool expectedExperimental)
     {
         using var handler = new FillHandler();
-        var catalog = new DistributionCatalogService(new ValidatedDownloadClient(new ClientFactory(handler)), NullLogger<DistributionCatalogService>.Instance);
+        var catalog = new DistributionCatalogService(new ValidatedDownloadClient(new StubHttpClientFactory(handler)), NullLogger<DistributionCatalogService>.Instance);
 
         var plan = await catalog.ResolveAsync(ServerKind.Velocity, "4.3.1", null, null, null, experimental, default);
 
@@ -378,7 +378,7 @@ public sealed class VelocityProxyTests : IDisposable
     public async Task Legacy_velocity_versions_are_rejected()
     {
         using var handler = new FillHandler();
-        var catalog = new DistributionCatalogService(new ValidatedDownloadClient(new ClientFactory(handler)), NullLogger<DistributionCatalogService>.Instance);
+        var catalog = new DistributionCatalogService(new ValidatedDownloadClient(new StubHttpClientFactory(handler)), NullLogger<DistributionCatalogService>.Instance);
 
         var exception = await Assert.ThrowsAsync<PanelException>(() => catalog.ResolveAsync(ServerKind.Velocity, "1.1.9", null, null, null, true, default));
 
@@ -392,11 +392,6 @@ public sealed class VelocityProxyTests : IDisposable
     [InlineData("ALPHA", false)]
     public void Recommended_and_stable_channels_are_not_experimental(string channel, bool stable) =>
         Assert.Equal(stable, DistributionCatalogService.IsStableVelocityChannel(channel));
-
-    private sealed class ClientFactory(HttpMessageHandler handler) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
-    }
 
     private sealed class FillHandler : HttpMessageHandler
     {

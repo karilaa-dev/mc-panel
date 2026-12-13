@@ -198,7 +198,6 @@ public sealed record GateBackendSettingCheckDto(
 public sealed record GateActionRequest(bool ConfirmDisconnectPlayers = false, string? Version = null);
 public sealed record GateSecretDto(string Secret, DateTimeOffset GeneratedAt);
 public sealed record GenerateGateSecretRequest(bool ConfirmReplace = false);
-public sealed record GateLogDto(IReadOnlyList<string> Lines);
 
 public sealed record InventoryItemDto(
     string Id, int Count, string DisplayName, IReadOnlyList<string> Metadata);

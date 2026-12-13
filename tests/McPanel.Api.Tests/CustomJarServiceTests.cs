@@ -165,42 +165,18 @@ public sealed class CustomJarServiceTests : IDisposable
 
     private (CustomJarService Service, PanelPaths Paths) CreateService()
     {
-        var options = new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, "data"),
-            ConfigDirectory = Path.Combine(_root, "config"),
-            MaxUploadBytes = 1024 * 1024
-        };
-        var paths = new PanelPaths(options);
-        paths.EnsureCreated();
+        var (options, paths) = TestSupport.CreatePaths(_root, o => o.MaxUploadBytes = 1024 * 1024);
         return (new CustomJarService(paths, new SafePathResolver(), Options.Create(options)), paths);
     }
 
     private static byte[] CreateJar(bool executable) => CreateJar(
         executable ? "Manifest-Version: 1.0\r\nMain-Class: example.Main\r\n" : "Manifest-Version: 1.0\r\n");
 
-    private static byte[] CreateJar(string manifestText, string manifestPath = "META-INF/MANIFEST.MF")
-    {
-        using var output = new MemoryStream();
-        using (var archive = new ZipArchive(output, ZipArchiveMode.Create, true))
-        {
-            var manifest = archive.CreateEntry(manifestPath);
-            using var writer = new StreamWriter(manifest.Open());
-            writer.Write(manifestText);
-        }
-        return output.ToArray();
-    }
-
-    private sealed class TestStateDbContextFactory(DbContextOptions<StateDbContext> options)
-        : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-        public Task<StateDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) =>
-            Task.FromResult(new StateDbContext(options));
-    }
+    private static byte[] CreateJar(string manifestText, string manifestPath = "META-INF/MANIFEST.MF") =>
+        TestArchives.CreateExecutableJarBytes(manifestText, manifestPath);
 
     public void Dispose()
     {
-        try { if (Directory.Exists(_root)) Directory.Delete(_root, true); } catch { }
+        try { TestSupport.CleanupDirectory(_root, clearPools: false); } catch { }
     }
 }

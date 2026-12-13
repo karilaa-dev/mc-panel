@@ -10,7 +10,6 @@ public sealed class ServerSoftwareService(
     PanelPaths paths,
     IDbContextFactory<StateDbContext> stateFactory,
     DistributionCatalogService catalog,
-    ValidatedDownloadClient downloads,
     ServerInstallerService installer,
     CustomJarService customJars,
     BackupService backups,
@@ -38,7 +37,7 @@ public sealed class ServerSoftwareService(
     public async Task<JobDto> QueueChangeAsync(Guid serverId, ChangeServerSoftwareRequest request, CancellationToken cancellationToken)
     {
         Validate(request);
-        var requestId = NormalizeRequestId(request.ClientRequestId);
+        var requestId = ServerInstallerService.NormalizeClientRequestId(request.ClientRequestId, "client request");
         using var requestLock = requestId is null
             ? null : await keyedLock.AcquireAsync(Guid.ParseExact(requestId, "N"), cancellationToken);
         await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
@@ -118,34 +117,17 @@ public sealed class ServerSoftwareService(
                 await operations.ProgressAsync(jobId, 15, "Resolving official server core metadata", cancellationToken);
                 var plan = await catalog.ResolveAsync(request.Kind, request.Version, request.Build,
                     request.LoaderVersion, request.InstallerVersion, request.IncludeExperimental, cancellationToken);
-                requiredJava = plan.RequiredJavaMajor;
-                EnsureJava(runtime.Major, requiredJava, request.Kind, request.Version);
-                var artifact = Path.Combine(stage, plan.Artifact.FileName);
-                await operations.ProgressAsync(jobId, 30, "Downloading and verifying server core", cancellationToken);
-                await downloads.DownloadAsync(plan.Artifact, artifact, cancellationToken);
-                if (ServerInstallerService.IsModLoader(request.Kind))
-                {
-                    var target = new ServerEntity
-                    {
-                        Id = server.Id, Name = server.Name, Kind = request.Kind, Version = request.Version,
-                        JavaRuntimeId = runtime.Id
-                    };
-                    await operations.ProgressAsync(jobId, 50, $"Running the verified {request.Kind} installer", cancellationToken);
-                    var launch = await installer.RunLoaderInstallerAsync(target, runtime.Path, plan, artifact, stage, cancellationToken);
-                    File.Delete(artifact);
-                    Directory.CreateDirectory(Path.Combine(stage, "mods"));
-                    launchMode = launch.Mode;
-                    launchTarget = launch.Target;
-                    loader = plan.LoaderVersion;
-                    installerVersion = plan.InstallerVersion;
-                }
-                else
-                {
-                    File.Move(artifact, Path.Combine(stage, "server.jar"));
-                    launchTarget = "server.jar";
-                    build = plan.Build;
-                }
-                experimental = plan.Experimental;
+                EnsureJava(runtime.Major, plan.RequiredJavaMajor, request.Kind, request.Version);
+                var target = new ServerEntity { Id = server.Id, Name = server.Name, Kind = request.Kind, Version = request.Version, JavaRuntimeId = runtime.Id };
+                var staged = await installer.StageOfficialDistributionAsync(target, runtime, plan, stage,
+                    (p, m) => operations.ProgressAsync(jobId, p, m, cancellationToken), 30, 50, cancellationToken);
+                launchMode = staged.LaunchMode;
+                launchTarget = staged.LaunchTarget;
+                build = staged.Build;
+                loader = staged.LoaderVersion;
+                installerVersion = staged.InstallerVersion;
+                requiredJava = staged.RequiredJavaMajor;
+                experimental = staged.IsExperimental;
             }
 
             await operations.ProgressAsync(jobId, 70, "Activating the new launch files", cancellationToken);
@@ -291,12 +273,4 @@ public sealed class ServerSoftwareService(
         if (request.Build?.Length > 64 || request.LoaderVersion?.Length > 64 || request.InstallerVersion?.Length > 64)
             throw PanelProblems.Validation("Server core metadata values are too long.");
     }
-
-    private static string? NormalizeRequestId(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        if (!Guid.TryParse(value, out var id)) throw PanelProblems.Validation("The client request identifier must be a UUID.");
-        return id.ToString("N");
-    }
-
 }

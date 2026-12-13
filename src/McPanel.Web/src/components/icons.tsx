@@ -1,9 +1,9 @@
 import { forwardRef } from "react"
 import {
-  IconActivity, IconAdjustmentsHorizontal, IconAlertCircle, IconAlertCircleFilled, IconAlertTriangle,
+  IconActivity, IconAdjustmentsHorizontal, IconAlertCircleFilled,
   IconAlertTriangleFilled, IconAlignLeft, IconArchive, IconArrowBackUp, IconArrowDown, IconArrowRight,
   IconArrowsExchange, IconArrowsLeftRight, IconArrowUp, IconBan, IconBold, IconBoltOff, IconBraces,
-  IconCalendarCheck, IconCheck, IconChevronDown, IconChevronRight, IconCircleCheck, IconCircleCheckFilled,
+  IconCalendarCheck, IconCheck, IconChevronDown, IconChevronRight, IconCircleCheckFilled,
   IconCloudUpload, IconCoffee, IconCopy, IconCpu, IconCube, IconDatabase, IconDeviceDesktop, IconDice5,
   IconDoorExit, IconDots, IconDownload, IconEraser, IconExternalLink, IconEye, IconEyeOff, IconFile,
   IconFileExport, IconFilePlus, IconFileZip, IconFolder, IconFolderFilled, IconFolderPlus, IconGauge,
@@ -40,9 +40,7 @@ function appIcon(Tabler: TablerIcon) {
 
 export const ActivityIcon = /* @__PURE__ */ appIcon(IconActivity)
 export const AdjustmentsHorizontalIcon = /* @__PURE__ */ appIcon(IconAdjustmentsHorizontal)
-export const AlertCircleIcon = /* @__PURE__ */ appIcon(IconAlertCircle)
 export const AlertCircleFilledIcon = /* @__PURE__ */ appIcon(IconAlertCircleFilled)
-export const AlertTriangleIcon = /* @__PURE__ */ appIcon(IconAlertTriangle)
 export const AlertTriangleFilledIcon = /* @__PURE__ */ appIcon(IconAlertTriangleFilled)
 export const AlignLeftIcon = /* @__PURE__ */ appIcon(IconAlignLeft)
 export const ArchiveIcon = /* @__PURE__ */ appIcon(IconArchive)
@@ -60,7 +58,6 @@ export const CalendarCheckIcon = /* @__PURE__ */ appIcon(IconCalendarCheck)
 export const CheckIcon = /* @__PURE__ */ appIcon(IconCheck)
 export const ChevronDownIcon = /* @__PURE__ */ appIcon(IconChevronDown)
 export const ChevronRightIcon = /* @__PURE__ */ appIcon(IconChevronRight)
-export const CircleCheckIcon = /* @__PURE__ */ appIcon(IconCircleCheck)
 export const CircleCheckFilledIcon = /* @__PURE__ */ appIcon(IconCircleCheckFilled)
 export const CloudUploadIcon = /* @__PURE__ */ appIcon(IconCloudUpload)
 export const CoffeeIcon = /* @__PURE__ */ appIcon(IconCoffee)

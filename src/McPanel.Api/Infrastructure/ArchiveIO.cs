@@ -1,5 +1,10 @@
+using System.ComponentModel;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace McPanel.Api.Infrastructure;
 
@@ -55,10 +60,22 @@ public static class ArchiveIO
         return (bytes, entries);
     }
 
-    public static DriveInfo DataDrive(string directory) => DriveInfo.GetDrives()
-        .Where(drive => Path.GetFullPath(directory).Equals(Path.TrimEndingDirectorySeparator(drive.Name), StringComparison.Ordinal) ||
-            Path.GetFullPath(directory).StartsWith(Path.EndsInDirectorySeparator(drive.Name) ? drive.Name : drive.Name + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-        .OrderByDescending(drive => drive.Name.Length).First();
+    public static DriveInfo DataDrive(string directory)
+    {
+        var fullPath = Path.GetFullPath(directory);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var drive = DriveInfo.GetDrives()
+            .Where(candidate =>
+            {
+                var mount = Path.GetFullPath(candidate.RootDirectory.FullName);
+                var trimmed = Path.TrimEndingDirectorySeparator(mount);
+                var prefix = Path.EndsInDirectorySeparator(mount) ? mount : mount + Path.DirectorySeparatorChar;
+                return fullPath.Equals(trimmed, comparison) || fullPath.StartsWith(prefix, comparison);
+            })
+            .OrderByDescending(candidate => Path.GetFullPath(candidate.RootDirectory.FullName).Length)
+            .FirstOrDefault() ?? throw new DriveNotFoundException($"No mounted filesystem contains {fullPath}.");
+        return drive.IsReady ? drive : throw new DriveNotFoundException($"The filesystem containing {fullPath} is not ready.");
+    }
 
     public static void RequireSpace(string directory, long bytes, long reserve)
     {
@@ -141,9 +158,149 @@ public static class ArchiveIO
         }
     }
 
+    public static async Task<long> CopyWithLimitAsync(
+        Stream source, Stream destination, long total, long limit, Func<Exception> onExceeded, CancellationToken token)
+    {
+        var buffer = new byte[128 * 1024];
+        int read;
+        while ((read = await source.ReadAsync(buffer, token)) > 0)
+        {
+            total = checked(total + read);
+            if (total > limit) throw onExceeded();
+            await destination.WriteAsync(buffer.AsMemory(0, read), token);
+        }
+        return total;
+    }
+
     public static async Task<string> Sha256Async(string file, CancellationToken token)
     {
         await using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, true);
         return Convert.ToHexString(await SHA256.HashDataAsync(input, token)).ToLowerInvariant();
     }
+
+    public static async Task<string> Sha512Async(string file, CancellationToken token, bool uppercase = false)
+    {
+        await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 128 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var hex = Convert.ToHexString(await SHA512.HashDataAsync(stream, token));
+        return uppercase ? hex : hex.ToLowerInvariant();
+    }
+}
+
+public static class DurableFile
+{
+    private const int AtCurrentWorkingDirectory = -100;
+    private static readonly bool ArmLinux = RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.Arm;
+    internal static readonly int LinuxOpenDirectoryFlag = ArmLinux ? 0x4000 : 0x10000;
+    internal static readonly int LinuxOpenNoFollowFlag = ArmLinux ? 0x8000 : 0x20000;
+    internal const int LinuxOpenCloseOnExecFlag = 0x80000;
+    private static readonly int OpenReadOnlyDirectoryNoFollow = LinuxOpenCloseOnExecFlag | LinuxOpenNoFollowFlag | LinuxOpenDirectoryFlag;
+
+    public static void FlushDirectory(string directory)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var descriptor = OpenAt(AtCurrentWorkingDirectory, directory, OpenReadOnlyDirectoryNoFollow);
+        if (descriptor < 0) throw new Win32Exception(Marshal.GetLastPInvokeError());
+        using var handle = new SafeFileHandle((IntPtr)descriptor, ownsHandle: true);
+        if (Fsync(descriptor) != 0) throw new Win32Exception(Marshal.GetLastPInvokeError());
+    }
+
+    public static void WriteJournal<T>(string destination, T value, JsonSerializerOptions options, bool overwrite = true, bool uniqueTemp = true)
+    {
+        var directory = Path.GetDirectoryName(destination)!;
+        Directory.CreateDirectory(directory);
+        var temporary = uniqueTemp ? $"{destination}.{Guid.NewGuid():N}.tmp" : destination + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temporary, uniqueTemp ? FileMode.CreateNew : FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, value, options);
+                stream.Flush(true);
+            }
+            File.Move(temporary, destination, overwrite);
+            FlushDirectory(directory);
+        }
+        finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
+    }
+
+    public static async Task WriteAtomicTextAsync(string destination, string content, CancellationToken token, UnixFileMode? mode = null, string tempSuffix = "tmp")
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        var temporary = $"{destination}.{tempSuffix}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temporary, content, new UTF8Encoding(false), token);
+#pragma warning disable CA1416
+            if (mode is { } unixMode && !OperatingSystem.IsWindows()) File.SetUnixFileMode(temporary, unixMode);
+#pragma warning restore CA1416
+            File.Move(temporary, destination, true);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
+    public static async Task WriteAtomicJsonAsync<T>(string destination, T value, JsonSerializerOptions? options, CancellationToken token, UnixFileMode? mode = null, bool flush = false)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        var temporary = $"{destination}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous))
+            {
+                await JsonSerializer.SerializeAsync(file, value, options, token);
+                await file.FlushAsync(token);
+                if (flush) file.Flush(true);
+            }
+#pragma warning disable CA1416
+            if (mode is { } unixMode && !OperatingSystem.IsWindows()) File.SetUnixFileMode(temporary, unixMode);
+#pragma warning restore CA1416
+            File.Move(temporary, destination, true);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
+    public static async Task ReplaceWithCommitAsync(
+        string destination,
+        string temporary,
+        string rollback,
+        bool destinationExisted,
+        string missingRollbackMessage,
+        Func<CancellationToken, Task> writeTemp,
+        Func<Task> commitDb,
+        CancellationToken requestCancellationToken)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        var activated = false;
+        var committed = false;
+        try
+        {
+            await writeTemp(requestCancellationToken);
+            requestCancellationToken.ThrowIfCancellationRequested();
+            if (destinationExisted) File.Replace(temporary, destination, rollback);
+            else File.Move(temporary, destination);
+            activated = true;
+            await commitDb();
+            committed = true;
+        }
+        finally
+        {
+            if (activated && !committed)
+            {
+                if (destinationExisted)
+                {
+                    if (!File.Exists(rollback)) throw new IOException(missingRollbackMessage);
+                    if (File.Exists(destination)) File.Replace(rollback, destination, null);
+                    else File.Move(rollback, destination);
+                }
+                else if (File.Exists(destination)) File.Delete(destination);
+            }
+            if (File.Exists(temporary)) File.Delete(temporary);
+            if (File.Exists(rollback)) File.Delete(rollback);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int OpenAt(int dirfd, string pathname, int flags);
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int Fsync(int fd);
 }

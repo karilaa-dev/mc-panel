@@ -279,14 +279,9 @@ public sealed partial class ApiValidationRegressionTests
     }
 
     private IDbContextFactory<StateDbContext> RaceStateFactory(params IInterceptor[] interceptors) =>
-        new RaceDbFactory(new DbContextOptionsBuilder<StateDbContext>()
+        new TestDbFactory<StateDbContext>(new DbContextOptionsBuilder<StateDbContext>()
             .UseSqlite($"Data Source={_paths!.StateDatabase};Cache=Shared")
-            .AddInterceptors(interceptors).Options);
-
-    private sealed class RaceDbFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-    }
+            .AddInterceptors(interceptors).Options, static o => new StateDbContext(o));
 
     private sealed class LifecycleSavePause(bool afterCommit, Func<StateDbContext, bool> matches) : SaveChangesInterceptor
     {

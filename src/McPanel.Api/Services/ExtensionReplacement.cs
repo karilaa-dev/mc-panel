@@ -80,14 +80,14 @@ internal sealed class ExtensionReplacement
                     throw new ExtensionContentChangedException(name, hash);
                 replacedFiles.Add(new(name, hash, backupName));
             }
-            ServerImportService.FlushJournalDirectory(backups);
+            DurableFile.FlushDirectory(backups);
             var replacement = new ExtensionReplacement(journal, root, new Manifest(
                 ManifestVersion, serverId, folder, false, velocity is not null,
                 velocity?.SecretPaths.Select(x => Resolver.Relative(root, x)).ToList() ?? [],
                 replacedFiles,
                 added.Select(x => new AddedFile(Path.GetFileName(x.Destination), x.Sha512)).ToList()));
             replacement.WriteManifest();
-            ServerImportService.FlushJournalDirectory(Path.GetDirectoryName(journal)!);
+            DurableFile.FlushDirectory(Path.GetDirectoryName(journal)!);
             return replacement;
         }
         catch
@@ -114,7 +114,7 @@ internal sealed class ExtensionReplacement
         var staging = Path.GetDirectoryName(_journal)!;
         var cleanup = Path.Combine(staging, $"{CleanupPrefix}{Guid.NewGuid():N}");
         Directory.Move(_journal, cleanup);
-        ServerImportService.FlushJournalDirectory(staging);
+        DurableFile.FlushDirectory(staging);
         try { Directory.Delete(cleanup, true); }
         catch { /* Startup removes leftover cleanup directories. */ }
     }
@@ -189,7 +189,7 @@ internal sealed class ExtensionReplacement
         }
 
         if (problems.Count > 0) throw new ExtensionReplacementRecoveryException(_journal, problems);
-        ServerImportService.FlushJournalDirectory(directory);
+        DurableFile.FlushDirectory(directory);
         return restored;
     }
 
@@ -322,7 +322,7 @@ internal sealed class ExtensionReplacement
         {
             await CopyDurablyAsync(backup, temporary, cancellationToken);
             File.Move(temporary, target, true);
-            ServerImportService.FlushJournalDirectory(directory);
+            DurableFile.FlushDirectory(directory);
         }
         finally
         {
@@ -350,18 +350,8 @@ internal sealed class ExtensionReplacement
 
     private static bool SameHash(string left, string right) => left.Equals(right, StringComparison.OrdinalIgnoreCase);
 
-    private void WriteManifest(Manifest? manifest = null)
-    {
-        var path = Path.Combine(_journal, ManifestName);
-        var temporary = path + ".tmp";
-        using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            JsonSerializer.Serialize(stream, manifest ?? _manifest, JsonOptions);
-            stream.Flush(true);
-        }
-        File.Move(temporary, path, true);
-        ServerImportService.FlushJournalDirectory(_journal);
-    }
+    private void WriteManifest(Manifest? manifest = null) =>
+        DurableFile.WriteJournal(Path.Combine(_journal, ManifestName), manifest ?? _manifest, JsonOptions, overwrite: true, uniqueTemp: false);
 
     private sealed record Manifest(
         int Version, Guid ServerId, string Folder, bool CommitRecorded, bool Velocity,

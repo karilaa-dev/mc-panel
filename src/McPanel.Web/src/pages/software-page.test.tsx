@@ -1,10 +1,9 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { render, screen, waitFor } from "@testing-library/react"
+import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { RuntimeSettingsPage } from "@/pages/core-pages"
 import { api } from "@/lib/api"
+import { makeCatalog, makeServer, renderRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({
   api: {
@@ -23,31 +22,23 @@ vi.mock("@/lib/api", () => ({
 
 const mockedApi = vi.mocked(api)
 
-function renderPage() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(<MemoryRouter initialEntries={["/servers/server-1/runtime"]}><QueryClientProvider client={client}><Routes><Route path="servers/:serverId/runtime" element={<RuntimeSettingsPage />} /></Routes></QueryClientProvider></MemoryRouter>)
-}
+const renderPage = () => renderRoute("/servers/server-1/runtime", "servers/:serverId/runtime", <RuntimeSettingsPage />)
 
 describe("Runtime server core settings", () => {
   beforeEach(() => {
-    mockedApi.server.mockResolvedValue({
-      id: "server-1", name: "Survival", kind: "Paper", version: "1.21.8", state: "Stopped", port: 25565,
-      memoryMb: 4096, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0,
-      restartRequired: false, startOnBoot: false,
-    })
+    mockedApi.server.mockResolvedValue(makeServer({ name: "Survival", memoryMb: 4096 }))
     mockedApi.software.mockResolvedValue({
       kind: "Paper", version: "1.21.8", build: "100", loaderVersion: null, installerVersion: null,
       launchMode: "Jar", launchTarget: "server.jar", javaRuntimeId: "java-21", requiredJavaMajor: 21,
       isExperimental: false, jarCandidates: [{ path: "server.jar", size: 123 }],
     })
-    mockedApi.catalog.mockResolvedValue({
-      vanilla: ["1.21.8"], paper: ["1.21.8"], fabric: ["1.21.8"], forge: ["1.21.8"], neoForge: ["1.21.8"],
+    mockedApi.catalog.mockResolvedValue(makeCatalog({
+      paper: ["1.21.8"],
       paperBuilds: { "1.21.8": [{ id: "100", channel: "STABLE", experimental: false }] },
       fabricLoaders: [{ version: "0.16.14", stable: true }], fabricInstallers: [{ version: "1.0.3", stable: true }],
       forgeBuilds: { "1.21.8": [{ version: "58.1.0", channel: "Recommended", experimental: false }] },
       neoForgeBuilds: { "1.21.8": [{ version: "21.8.52", channel: "Stable", experimental: false }] },
-      fetchedAt: new Date().toISOString(),
-    })
+    }))
     mockedApi.java.mockResolvedValue([{ id: "java-21", path: "/usr/bin/java", version: "21.0.7", major: 21, vendor: "OpenJDK", architecture: "x64", isCustom: false }])
     mockedApi.runtime.mockResolvedValue({
       initialMemoryMb: 4096, maximumMemoryMb: 4096, totalMemoryMb: 5120, javaRuntimeId: "java-21",

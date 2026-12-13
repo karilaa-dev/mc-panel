@@ -683,22 +683,8 @@ public sealed partial class BackupService(
             return new RestoreTransaction(paths, journal);
         }
 
-        private void WriteJournal(RestoreJournal journal)
-        {
-            Directory.CreateDirectory(_paths.Staging);
-            var temporary = JournalPath + $".{Guid.NewGuid():N}.tmp";
-            try
-            {
-                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    JsonSerializer.Serialize(stream, journal, MetadataJsonOptions);
-                    stream.Flush(true);
-                }
-                File.Move(temporary, JournalPath, true);
-                ServerImportService.FlushJournalDirectory(_paths.Staging);
-            }
-            finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
-        }
+        private void WriteJournal(RestoreJournal journal) =>
+            DurableFile.WriteJournal(JournalPath, journal, MetadataJsonOptions);
 
         // Puts each kept live entry back into the original tree before that tree returns. Until the stage becomes
         // current a kept entry is in the original tree or the stage; afterwards it is in the original or current tree.
@@ -829,13 +815,8 @@ public sealed partial class BackupService(
             if (entry.FullName.EndsWith('/')) { Directory.CreateDirectory(output); continue; }
             Directory.CreateDirectory(Path.GetDirectoryName(output)!);
             await using var source = entry.Open(); await using var target = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
-            var buffer = new byte[128 * 1024]; int read;
-            while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
-            {
-                actual = checked(actual + read);
-                if (actual > options.Value.MaxBackupBytes) throw new PanelException(400, "ZIP_LIMIT_EXCEEDED", "The backup expands beyond the safe limit.");
-                await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            }
+            actual = await ArchiveIO.CopyWithLimitAsync(source, target, actual, options.Value.MaxBackupBytes,
+                () => new PanelException(400, "ZIP_LIMIT_EXCEEDED", "The backup expands beyond the safe limit."), cancellationToken);
         }
     }
 

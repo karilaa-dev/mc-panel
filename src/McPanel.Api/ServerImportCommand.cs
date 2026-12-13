@@ -257,7 +257,7 @@ internal static class ServerImportCommand
             options.Kind = PromptKind(inspection.SuggestedKind);
         if (string.IsNullOrWhiteSpace(options.Version))
             options.Version = PromptText("Minecraft version", inspection.SuggestedVersion, required: true);
-        if (options.Kind is ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge && string.IsNullOrWhiteSpace(options.LoaderVersion))
+        if (RequiresLoader(options.Kind) && string.IsNullOrWhiteSpace(options.LoaderVersion))
             options.LoaderVersion = PromptText($"{options.Kind} loader version", inspection.SuggestedLoaderVersion, required: true);
         if (string.IsNullOrWhiteSpace(options.LaunchTarget))
             options.LaunchTarget = PromptLauncher(inspection.Launchers, options.Kind);
@@ -281,7 +281,7 @@ internal static class ServerImportCommand
         if (string.IsNullOrWhiteSpace(options.Name)) Missing("--name");
         if (options.Kind is null) Missing("--kind");
         if (string.IsNullOrWhiteSpace(options.Version)) Missing("--version");
-        if (options.Kind is ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge && string.IsNullOrWhiteSpace(options.LoaderVersion)) Missing("--loader-version");
+        if (RequiresLoader(options.Kind) && string.IsNullOrWhiteSpace(options.LoaderVersion)) Missing("--loader-version");
         if (string.IsNullOrWhiteSpace(options.LaunchTarget)) Missing("--launch-target");
         if (string.IsNullOrWhiteSpace(options.JavaRuntime)) Missing("--java-runtime");
         if (options.MemoryMb is null) Missing("--memory-mb");
@@ -331,14 +331,18 @@ internal static class ServerImportCommand
         Console.Error.WriteLine();
     }
 
+    private static bool RequiresLoader(ServerKind? kind) =>
+        kind is ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge;
+
+    private static string ReadLineOrCancel() =>
+        Console.ReadLine()?.Trim() ?? throw new ServerImportException(ServerImportFailureKind.Usage, "IMPORT_CANCELLED", "Input ended before the wizard completed.");
+
     private static string PromptText(string label, string? suggested, bool required)
     {
         while (true)
         {
             Console.Error.Write(suggested is null ? $"{label}: " : $"{label} [{suggested}]: ");
-            var value = Console.ReadLine();
-            if (value is null) throw new ServerImportException(ServerImportFailureKind.Usage, "IMPORT_CANCELLED", "Input ended before the wizard completed.");
-            value = value.Trim();
+            var value = ReadLineOrCancel();
             if (value.Length > 0) return value;
             if (suggested is not null) return suggested;
             if (!required) return "";
@@ -349,8 +353,7 @@ internal static class ServerImportCommand
     {
         while (true)
         {
-            var value = PromptText(label, suggested.ToString(), true);
-            if (int.TryParse(value, out var parsed)) return parsed;
+            if (int.TryParse(PromptText(label, suggested.ToString(), true), out var parsed)) return parsed;
             Console.Error.WriteLine("Enter a whole number.");
         }
     }
@@ -360,59 +363,55 @@ internal static class ServerImportCommand
         while (true)
         {
             Console.Error.Write($"{label} [{(suggested ? "Y/n" : "y/N")}]: ");
-            var value = Console.ReadLine();
-            if (value is null) throw new ServerImportException(ServerImportFailureKind.Usage, "IMPORT_CANCELLED", "Input ended before the wizard completed.");
-            value = value.Trim();
+            var value = ReadLineOrCancel();
             if (value.Length == 0) return suggested;
             if (value.Equals("y", StringComparison.OrdinalIgnoreCase) || value.Equals("yes", StringComparison.OrdinalIgnoreCase)) return true;
             if (value.Equals("n", StringComparison.OrdinalIgnoreCase) || value.Equals("no", StringComparison.OrdinalIgnoreCase)) return false;
         }
     }
 
+    private static TResult PromptChoice<TItem, TResult>(
+        string heading, IReadOnlyList<TItem> items, Func<TItem, string> format, int? defaultIndex,
+        string prompt, Func<TItem, TResult> select, Func<string, (bool Valid, TResult Value)> parseFreeText, string? invalidMessage = null)
+    {
+        Console.Error.WriteLine(heading);
+        for (var i = 0; i < items.Count; i++) Console.Error.WriteLine($"  {i + 1}. {format(items[i])}");
+        while (true)
+        {
+            var value = PromptText(prompt, defaultIndex?.ToString(), true);
+            if (int.TryParse(value, out var parsed) && parsed >= 1 && parsed <= items.Count) return select(items[parsed - 1]);
+            var free = parseFreeText(value);
+            if (free.Valid) return free.Value;
+            if (invalidMessage is not null) Console.Error.WriteLine(invalidMessage);
+        }
+    }
+
     private static ServerKind PromptKind(ServerKind? suggested)
     {
         var supported = new[] { ServerKind.Vanilla, ServerKind.Paper, ServerKind.Fabric, ServerKind.Forge, ServerKind.NeoForge };
-        Console.Error.WriteLine("Server kind:");
-        for (var index = 0; index < supported.Length; index++)
-            Console.Error.WriteLine($"  {index + 1}. {supported[index]}{(supported[index] == suggested ? " (suggested)" : "")}");
-        while (true)
-        {
-            int? defaultIndex = suggested is null ? null : Array.IndexOf(supported, suggested.Value) + 1;
-            var value = PromptText("Choose kind", defaultIndex?.ToString(), true);
-            if (int.TryParse(value, out var parsed) && parsed >= 1 && parsed <= supported.Length) return supported[parsed - 1];
-            if (Enum.TryParse<ServerKind>(value, true, out var kind) && supported.Contains(kind)) return kind;
-            Console.Error.WriteLine("Choose Vanilla, Paper, Fabric, Forge, or NeoForge.");
-        }
+        return PromptChoice("Server kind:", supported, k => $"{k}{(k == suggested ? " (suggested)" : "")}",
+            suggested is null ? null : Array.IndexOf(supported, suggested.Value) + 1,
+            "Choose kind", k => k,
+            v => Enum.TryParse<ServerKind>(v, true, out var kind) && supported.Contains(kind) ? (true, kind) : (false, default),
+            "Choose Vanilla, Paper, Fabric, Forge, or NeoForge.");
     }
 
     private static string PromptLauncher(IReadOnlyList<ServerImportLauncher> launchers, ServerKind? kind)
     {
         var suggested = launchers.FirstOrDefault(x => x.SuggestedKind == kind) ?? launchers.First();
-        Console.Error.WriteLine("Launch targets:");
-        for (var index = 0; index < launchers.Count; index++)
-            Console.Error.WriteLine($"  {index + 1}. {launchers[index].Path} ({launchers[index].Mode}){(launchers[index] == suggested ? " (suggested)" : "")}");
-        while (true)
-        {
-            var defaultIndex = Enumerable.Range(0, launchers.Count).First(index => launchers[index] == suggested) + 1;
-            var value = PromptText("Choose target number or enter a relative path", defaultIndex.ToString(), true);
-            if (int.TryParse(value, out var parsed) && parsed >= 1 && parsed <= launchers.Count) return launchers[parsed - 1].Path;
-            if (!string.IsNullOrWhiteSpace(value)) return value;
-        }
+        var defaultIndex = Enumerable.Range(0, launchers.Count).First(index => launchers[index] == suggested) + 1;
+        return PromptChoice("Launch targets:", launchers,
+            x => $"{x.Path} ({x.Mode}){(x == suggested ? " (suggested)" : "")}", defaultIndex,
+            "Choose target number or enter a relative path", x => x.Path,
+            v => (!string.IsNullOrWhiteSpace(v), v));
     }
 
-    private static string PromptJava(IReadOnlyList<JavaRuntimeEntity> runtimes)
-    {
-        if (runtimes.Count == 0) return PromptText("Absolute Java executable path", "/usr/bin/java", true);
-        Console.Error.WriteLine("Java runtimes:");
-        for (var index = 0; index < runtimes.Count; index++)
-            Console.Error.WriteLine($"  {index + 1}. Java {runtimes[index].Major} at {runtimes[index].Path}");
-        while (true)
-        {
-            var value = PromptText("Choose runtime number, ID, or absolute path", "1", true);
-            if (int.TryParse(value, out var parsed) && parsed >= 1 && parsed <= runtimes.Count) return runtimes[parsed - 1].Id;
-            if (!string.IsNullOrWhiteSpace(value)) return value;
-        }
-    }
+    private static string PromptJava(IReadOnlyList<JavaRuntimeEntity> runtimes) =>
+        runtimes.Count == 0
+            ? PromptText("Absolute Java executable path", "/usr/bin/java", true)
+            : PromptChoice("Java runtimes:", runtimes, r => $"Java {r.Major} at {r.Path}", 1,
+                "Choose runtime number, ID, or absolute path", r => r.Id,
+                v => (!string.IsNullOrWhiteSpace(v), v));
 
     private static string SuggestedName(string? sourceLabel)
     {

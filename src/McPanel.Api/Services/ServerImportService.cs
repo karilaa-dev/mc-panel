@@ -317,23 +317,18 @@ public static class ServerImportSource
     }
 
     private static async Task<long> CopyLimitedAsync(
-        Stream input,
-        Stream output,
-        long priorBytes,
-        long byteLimit,
-        CancellationToken cancellationToken)
+        Stream input, Stream output, long priorBytes, long byteLimit, CancellationToken cancellationToken)
     {
-        var buffer = new byte[128 * 1024];
-        var total = priorBytes;
-        int read;
-        while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
+        var limit = Math.Min(MaximumExpandedBytes, byteLimit);
+        try
         {
-            try { total = checked(total + read); }
-            catch (OverflowException) { throw Invalid("IMPORT_SIZE_LIMIT", "The source expands beyond the supported size."); }
-            EnsureBytes(total, byteLimit);
-            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            return await ArchiveIO.CopyWithLimitAsync(input, output, priorBytes, limit,
+                () => limit == MaximumExpandedBytes && byteLimit >= MaximumExpandedBytes
+                    ? Invalid("IMPORT_SIZE_LIMIT", "The source expands beyond the 1 TiB import limit.")
+                    : Invalid("IMPORT_DISK_SPACE", "The import would leave less than 1 GiB of free disk space."),
+                cancellationToken);
         }
-        return total;
+        catch (OverflowException) { throw Invalid("IMPORT_SIZE_LIMIT", "The source expands beyond the supported size."); }
     }
 
     private static string NormalizeEntryPath(string value)
@@ -489,9 +484,9 @@ public static class ServerImportSource
         public const int NoFollow = 0x100;
         public const int EmptyPath = 0x1000;
         public const int ReadOnly = 0;
-        public const int Directory = 0x10000;
-        public const int NoFollowOpen = 0x20000;
-        public const int CloseOnExec = 0x80000;
+        public static readonly int Directory = DurableFile.LinuxOpenDirectoryFlag;
+        public static readonly int NoFollowOpen = DurableFile.LinuxOpenNoFollowFlag;
+        public const int CloseOnExec = DurableFile.LinuxOpenCloseOnExecFlag;
         public const ushort FileTypeMask = 0xF000;
         public const ushort DirectoryType = 0x4000;
         public const ushort RegularFileType = 0x8000;
@@ -503,9 +498,6 @@ public static class ServerImportSource
 
         [DllImport("libc", EntryPoint = "statx", SetLastError = true, CharSet = CharSet.Ansi)]
         public static extern int Statx(int directoryFileDescriptor, string path, int flags, uint mask, out StatxBuffer buffer);
-
-        [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
-        public static extern int Fsync(int fileDescriptor);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct StatxTimestamp
@@ -557,27 +549,8 @@ public static class ServerImportSource
 
     internal static long AvailableBytes(string path)
     {
-        try
-        {
-            var fullPath = Path.GetFullPath(path);
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            var drive = DriveInfo.GetDrives()
-                .Where(candidate => candidate.IsReady && IsWithinMount(fullPath, candidate.RootDirectory.FullName, comparison))
-                .OrderByDescending(candidate => Path.GetFullPath(candidate.RootDirectory.FullName).Length)
-                .FirstOrDefault()
-                ?? throw new DriveNotFoundException($"No mounted filesystem contains {fullPath}.");
-            return drive.AvailableFreeSpace;
-        }
+        try { return ArchiveIO.DataDrive(path).AvailableFreeSpace; }
         catch (Exception exception) { throw Invalid("IMPORT_DISK_SPACE", "Free disk space could not be determined.", exception); }
-    }
-
-    private static bool IsWithinMount(string path, string mount, StringComparison comparison)
-    {
-        var fullMount = Path.GetFullPath(mount);
-        var trimmedMount = Path.TrimEndingDirectorySeparator(fullMount);
-        if (path.Equals(trimmedMount, comparison)) return true;
-        var prefix = Path.EndsInDirectorySeparator(fullMount) ? fullMount : fullMount + Path.DirectorySeparatorChar;
-        return path.StartsWith(prefix, comparison);
     }
 
     private static void EnsureBytes(long bytes, long byteLimit)
@@ -854,43 +827,11 @@ public sealed partial class ServerImportService(
 
     internal string CreateActivationJournal(Guid serverId)
     {
-        Directory.CreateDirectory(paths.Staging);
         var destination = Path.GetFullPath(paths.Instance(serverId));
         var journal = Path.Combine(paths.Staging, $"import-activation-{serverId:N}.json");
-        var temporary = journal + $".{Guid.NewGuid():N}.tmp";
-        try
-        {
-            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                JsonSerializer.Serialize(stream,
-                    new ImportActivationJournal(ImportActivationVersion, serverId, destination),
-                    ImportActivationJsonOptions);
-                stream.Flush(true);
-            }
-            File.Move(temporary, journal, false);
-            FlushJournalDirectory(paths.Staging);
-            return journal;
-        }
-        finally
-        {
-            try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
-        }
-    }
-
-    internal static void FlushJournalDirectory(string directory)
-    {
-        if (!OperatingSystem.IsLinux()) return;
-        var descriptor = ServerImportSource.NativeMethods.OpenAt(
-            ServerImportSource.NativeMethods.AtCurrentWorkingDirectory,
-            directory,
-            ServerImportSource.NativeMethods.ReadOnly |
-            ServerImportSource.NativeMethods.CloseOnExec |
-            ServerImportSource.NativeMethods.NoFollowOpen |
-            ServerImportSource.NativeMethods.Directory);
-        if (descriptor < 0) throw new Win32Exception(Marshal.GetLastPInvokeError());
-        using var handle = new SafeFileHandle((IntPtr)descriptor, ownsHandle: true);
-        if (ServerImportSource.NativeMethods.Fsync(descriptor) != 0)
-            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        DurableFile.WriteJournal(journal, new ImportActivationJournal(ImportActivationVersion, serverId, destination),
+            ImportActivationJsonOptions, overwrite: false);
+        return journal;
     }
 
     public static async Task RecoverInterruptedActivationsAsync(

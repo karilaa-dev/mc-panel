@@ -107,7 +107,7 @@ public sealed class GateReleaseServiceTests : IDisposable
             ]}
             """);
         var releasesJson = "[" + string.Join(',', releases) + "]";
-        var handler = new StubHandler(request =>
+        var handler = new DelegateHttpHandler(request =>
         {
             var path = request.RequestUri!.AbsolutePath;
             if (request.RequestUri.Host == "api.github.com") return Text(releasesJson, "application/json");
@@ -115,7 +115,7 @@ public sealed class GateReleaseServiceTests : IDisposable
             if (path.EndsWith('/' + asset, StringComparison.Ordinal)) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(binary) };
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
-        return new GateReleaseService(new ValidatedDownloadClient(new StubFactory(handler)), _paths);
+        return new GateReleaseService(new ValidatedDownloadClient(new StubHttpClientFactory(handler)), _paths);
     }
 
     private static byte[] Script(string version) => Encoding.UTF8.GetBytes($"#!/bin/sh\nprintf 'gate version {version}\\n'\n");
@@ -130,16 +130,5 @@ public sealed class GateReleaseServiceTests : IDisposable
     private static HttpResponseMessage Text(string value, string contentType) =>
         new(HttpStatusCode.OK) { Content = new StringContent(value, Encoding.UTF8, contentType) };
 
-    public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, true); }
-
-    private sealed class StubFactory(HttpMessageHandler handler) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
-    }
-
-    private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> response) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(response(request));
-    }
+    public void Dispose() => TestSupport.CleanupDirectory(_root, clearPools: false);
 }

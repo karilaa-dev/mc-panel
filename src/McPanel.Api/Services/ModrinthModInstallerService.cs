@@ -29,30 +29,27 @@ public sealed class ModrinthModInstallerService(
     private const long MaximumCombinedArtifactBytes = 1_073_741_824;
     private static readonly SafePathResolver Resolver = new();
 
-    public Task<JobDto> QueueAsync(
-        Guid serverId, InstallModrinthModRequest request, CancellationToken cancellationToken)
-    {
-        if (request is null || string.IsNullOrWhiteSpace(request.ProjectId) || string.IsNullOrWhiteSpace(request.VersionId))
-            throw PanelProblems.Validation("A Modrinth project and version are required.");
-        return operations.EnqueueAsync("InstallMod", serverId,
-            (_, jobId, token) => RunAsync(serverId, InstallAsync(
-                serverId, request.ProjectId, request.VersionId,
-                request.SelectedDependencyProjectIds, false, null, jobId, token, request.Reinstall,
-                ExtensionConflicts.Confirmations(request.Replace), projectCopies: ProjectCopies(request.ProjectCopies)), token),
-            cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(request));
-    }
+    public Task<JobDto> QueueAsync(Guid serverId, InstallModrinthModRequest request, CancellationToken cancellationToken) =>
+        QueueInstallAsync(serverId, false, "InstallMod", request?.ProjectId, request?.VersionId,
+            request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, request?.Replace, request?.ProjectCopies, request, cancellationToken);
 
-    public Task<JobDto> QueuePluginAsync(
-        Guid serverId, InstallModrinthPluginRequest request, CancellationToken cancellationToken)
+    public Task<JobDto> QueuePluginAsync(Guid serverId, InstallModrinthPluginRequest request, CancellationToken cancellationToken) =>
+        QueueInstallAsync(serverId, true, "InstallPlugin", request?.ProjectId, request?.VersionId,
+            request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, request?.Replace, request?.ProjectCopies, request, cancellationToken);
+
+    private Task<JobDto> QueueInstallAsync(
+        Guid serverId, bool plugin, string jobType, string? projectId, string? versionId,
+        IReadOnlyCollection<string>? selectedDeps, bool reinstall,
+        IReadOnlyList<ConfirmedExtensionReplacementDto>? replace,
+        IReadOnlyList<ConfirmedExtensionReplacementDto>? projectCopies, object? rawRequest, CancellationToken cancellationToken)
     {
-        if (request is null || string.IsNullOrWhiteSpace(request.ProjectId) || string.IsNullOrWhiteSpace(request.VersionId))
+        if (rawRequest is null || string.IsNullOrWhiteSpace(projectId) || string.IsNullOrWhiteSpace(versionId))
             throw PanelProblems.Validation("A Modrinth project and version are required.");
-        return operations.EnqueueAsync("InstallPlugin", serverId,
+        return operations.EnqueueAsync(jobType, serverId,
             (_, jobId, token) => RunAsync(serverId, InstallAsync(
-                serverId, request.ProjectId, request.VersionId,
-                request.SelectedDependencyProjectIds, true, null, jobId, token, request.Reinstall,
-                ExtensionConflicts.Confirmations(request.Replace), projectCopies: ProjectCopies(request.ProjectCopies)), token),
-            cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(request));
+                serverId, projectId, versionId, selectedDeps, plugin, null, jobId, token, reinstall,
+                ExtensionConflicts.Confirmations(replace), projectCopies: ProjectCopies(projectCopies)), token),
+            cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(rawRequest));
     }
 
     /// <summary>The project's own copies the administrator was shown, or null when the request did not name them.</summary>
@@ -760,24 +757,33 @@ public sealed class ModrinthModInstallerService(
         var journal = await ExtensionReplacement.BeginAsync(
             ExtensionReplacement.PathFor(paths.Staging, serverId, jobId), serverId, root, folder, velocity,
             activations.Select(x => (x.Destination, x.Sha512)).ToList(), replaced, cancellationToken, expectedReplaced);
+        await ExecuteSwapAsync(stateFactory, permissions, db, server, directory, journal,
+            activations.Select(x => (x.Source, x.Destination)).ToList(), replaced);
+    }
+
+    internal static async Task ExecuteSwapAsync(
+        IDbContextFactory<StateDbContext> stateFactory, InstancePermissionService? permissions,
+        StateDbContext db, ServerEntity server, string directory, ExtensionReplacement journal,
+        IReadOnlyList<(string Source, string Destination)> activations, IReadOnlyList<string> replaced)
+    {
         try
         {
-            await SwapAsync(journal, activations.Select(x => (x.Source, x.Destination)).ToList(), replaced,
+            await SwapAsync(journal, activations, replaced,
                 async moved =>
                 {
                     server.RestartRequired |= server.State == ServerState.Running;
                     server.UpdatedAt = DateTimeOffset.UtcNow;
-                    if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, [directory, .. moved], CancellationToken.None);
+                    if (permissions is not null) await permissions.NormalizeMutationsAsync(server.Id, [directory, .. moved], CancellationToken.None);
                     await db.SaveChangesAsync(CancellationToken.None);
                 },
                 async restored =>
                 {
-                    if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, restored, CancellationToken.None);
+                    if (permissions is not null) await permissions.NormalizeMutationsAsync(server.Id, restored, CancellationToken.None);
                 });
         }
         catch (PanelException exception) when (exception.Code == "RECOVERY_REQUIRED")
         {
-            await BlockForRecoveryAsync(stateFactory, serverId, exception);
+            await BlockForRecoveryAsync(stateFactory, server.Id, exception);
             throw;
         }
     }

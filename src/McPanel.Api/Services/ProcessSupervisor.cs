@@ -179,43 +179,14 @@ public sealed class ProcessSupervisor(
             await StartPersistentGateLockedAsync(server, db, recovery, cancellationToken);
             return;
         }
-        if (server.MemoryMb < PanelOptions.MinimumServerMemoryMb)
-            throw new PanelException(409, "MEMORY_LIMIT_TOO_LOW", "The configured server memory is below the supported minimum.",
-                $"Select at least {PanelOptions.MinimumServerMemoryMb} MiB for the Java heap.");
-        var java = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == server.JavaRuntimeId, cancellationToken)
-            ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
-        var probed = await javaDiscovery.ProbeAsync(java.Path, java.IsCustom, cancellationToken);
-        var required = server.RequiredJavaMajor > 0 ? server.RequiredJavaMajor : MinecraftJavaVersion.Required(server.Version);
-        if (probed.Major < required) throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{(server.Kind == ServerKind.Velocity ? "Velocity" : "Minecraft")} {server.Version} requires Java {required} or newer.");
-        if (server.Kind == ServerKind.Forge && required == 8 && probed.Major != 8)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
-        var instance = paths.Instance(id);
-        var launchTarget = ResolveLaunchTarget(instance, server.LaunchTarget);
-        if (!File.Exists(launchTarget)) throw new PanelException(409, "OPERATION_FAILED", "The server launch target is missing.");
+        var (javaPath, _, instance) = await ValidateJavaLaunchAsync(db, server, cancellationToken);
         await _memoryAdmission.WaitAsync(cancellationToken);
         try
         {
             EnsurePortAvailable(server.Port);
-            var startInfo = BuildStartInfo(server, java.Path, instance);
-            ServerLifecycle.BeginStart(server, recovery);
-            await db.SaveChangesAsync(cancellationToken); await PublishStateAsync(server, cancellationToken);
-            RuntimeServerSnapshot snapshot;
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                // A dispatched launch continues in the runtime even if its caller cancels.
-                // Keep the server lock until its reply so an immediate stop can drain it.
-                snapshot = await persistentRuntime.StartAsync(new RuntimeLaunchRequest(id, java.Path, paths.Instance(id), startInfo.ArgumentList.ToList(), server.MemoryMb, options.Value.GracefulStopSeconds, CrashRecovery: server.CrashRecovery, GamePort: server.Port), lifetime.ApplicationStopping);
-            }
-            catch
-            {
-                ServerLifecycle.StartFailed(server);
-                await db.SaveChangesAsync(CancellationToken.None); await PublishStateAsync(server, CancellationToken.None);
-                throw;
-            }
-            ServerLifecycle.AcceptRuntimeStart(server, snapshot);
-            await db.SaveChangesAsync(cancellationToken); await PublishStateAsync(server, cancellationToken);
-            _runtimeStates[id] = snapshot.State;
+            var startInfo = BuildStartInfo(server, javaPath, instance);
+            var launch = new RuntimeLaunchRequest(id, javaPath, instance, startInfo.ArgumentList.ToList(), server.MemoryMb, options.Value.GracefulStopSeconds, CrashRecovery: server.CrashRecovery, GamePort: server.Port);
+            await DispatchPersistentStartAsync(db, server, launch, recovery, cancellationToken);
         }
         finally { _memoryAdmission.Release(); }
     }
@@ -235,28 +206,56 @@ public sealed class ProcessSupervisor(
                 throw new PanelException(409, "MEMORY_LIMIT_EXCEEDED", "Starting Gate would exceed the host memory allocation limit.");
             EnsurePortAvailable(server.Port);
             server.MemoryMb = server.InitialMemoryMb = server.MemoryLimitMb = launch.MemoryLimitMb;
-            ServerLifecycle.BeginStart(server, recovery);
-            await db.SaveChangesAsync(cancellationToken);
-            await PublishStateAsync(server, cancellationToken);
-            RuntimeServerSnapshot snapshot;
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                snapshot = await persistentRuntime.StartAsync(launch, lifetime.ApplicationStopping);
-            }
-            catch
-            {
-                ServerLifecycle.StartFailed(server);
-                await db.SaveChangesAsync(CancellationToken.None);
-                await PublishStateAsync(server, CancellationToken.None);
-                throw;
-            }
-            ServerLifecycle.AcceptRuntimeStart(server, snapshot);
-            await db.SaveChangesAsync(cancellationToken);
-            await PublishStateAsync(server, cancellationToken);
-            _runtimeStates[server.Id] = snapshot.State;
+            await DispatchPersistentStartAsync(db, server, launch, recovery, cancellationToken);
         }
         finally { _memoryAdmission.Release(); }
+    }
+
+    private async Task DispatchPersistentStartAsync(
+        StateDbContext db, ServerEntity server, RuntimeLaunchRequest launch, bool recovery, CancellationToken cancellationToken)
+    {
+        ServerLifecycle.BeginStart(server, recovery);
+        await db.SaveChangesAsync(cancellationToken);
+        await PublishStateAsync(server, cancellationToken);
+        RuntimeServerSnapshot snapshot;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // A dispatched launch continues in the runtime even if its caller cancels.
+            // Keep the server lock until its reply so an immediate stop can drain it.
+            snapshot = await persistentRuntime.StartAsync(launch, lifetime.ApplicationStopping);
+        }
+        catch
+        {
+            ServerLifecycle.StartFailed(server);
+            await db.SaveChangesAsync(CancellationToken.None);
+            await PublishStateAsync(server, CancellationToken.None);
+            throw;
+        }
+        ServerLifecycle.AcceptRuntimeStart(server, snapshot);
+        await db.SaveChangesAsync(cancellationToken);
+        await PublishStateAsync(server, cancellationToken);
+        _runtimeStates[server.Id] = snapshot.State;
+    }
+
+    private async Task<(string JavaPath, int Major, string Instance)> ValidateJavaLaunchAsync(
+        StateDbContext db, ServerEntity server, CancellationToken cancellationToken)
+    {
+        if (server.MemoryMb < PanelOptions.MinimumServerMemoryMb)
+            throw new PanelException(409, "MEMORY_LIMIT_TOO_LOW", "The configured server memory is below the supported minimum.",
+                $"Select at least {PanelOptions.MinimumServerMemoryMb} MiB for the Java heap.");
+        var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == server.JavaRuntimeId, cancellationToken)
+            ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+        var probed = await javaDiscovery.ProbeAsync(runtime.Path, runtime.IsCustom, cancellationToken);
+        var required = server.RequiredJavaMajor > 0 ? server.RequiredJavaMajor : MinecraftJavaVersion.Required(server.Version);
+        if (probed.Major < required)
+            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{(server.Kind == ServerKind.Velocity ? "Velocity" : "Minecraft")} {server.Version} requires Java {required} or newer.");
+        if (server.Kind == ServerKind.Forge && required == 8 && probed.Major != 8)
+            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
+        var instance = paths.Instance(server.Id);
+        var launchTarget = ResolveLaunchTarget(instance, server.LaunchTarget);
+        if (!File.Exists(launchTarget)) throw new PanelException(409, "OPERATION_FAILED", "The server launch target is missing.");
+        return (runtime.Path, probed.Major, instance);
     }
 
     private async Task StopPersistentAsync(Guid id, CancellationToken cancellationToken)
@@ -465,20 +464,7 @@ public sealed class ProcessSupervisor(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         ServerLifecycle.RequireStartable(server, _processes.ContainsKey(id));
-        if (server.MemoryMb < PanelOptions.MinimumServerMemoryMb)
-            throw new PanelException(409, "MEMORY_LIMIT_TOO_LOW", "The configured server memory is below the supported minimum.",
-                $"Select at least {PanelOptions.MinimumServerMemoryMb} MiB for the Java heap.");
-        var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == server.JavaRuntimeId, cancellationToken)
-            ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
-        var probed = await javaDiscovery.ProbeAsync(runtime.Path, runtime.IsCustom, cancellationToken);
-        var required = server.RequiredJavaMajor > 0 ? server.RequiredJavaMajor : MinecraftJavaVersion.Required(server.Version);
-        if (probed.Major < required)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{(server.Kind == ServerKind.Velocity ? "Velocity" : "Minecraft")} {server.Version} requires Java {required} or newer.");
-        if (server.Kind == ServerKind.Forge && required == 8 && probed.Major != 8)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
-        var instance = paths.Instance(id);
-        var launchTarget = ResolveLaunchTarget(instance, server.LaunchTarget);
-        if (!File.Exists(launchTarget)) throw new PanelException(409, "OPERATION_FAILED", "The server launch target is missing.");
+        var (javaPath, javaMajor, instance) = await ValidateJavaLaunchAsync(db, server, cancellationToken);
         await _memoryAdmission.WaitAsync(cancellationToken);
         Process process;
         ManagedProcess managedProcess;
@@ -487,7 +473,7 @@ public sealed class ProcessSupervisor(
         {
             EnsurePortAvailable(server.Port);
             workload = cgroups.Create(id, null);
-            var start = cgroups.Wrap(BuildStartInfo(server, runtime.Path, instance), workload);
+            var start = cgroups.Wrap(BuildStartInfo(server, javaPath, instance), workload);
             ServerLifecycle.BeginStart(server, recovery);
             await db.SaveChangesAsync(cancellationToken);
             await PublishStateAsync(server, cancellationToken);
@@ -522,7 +508,7 @@ public sealed class ProcessSupervisor(
             throw;
         }
         finally { _memoryAdmission.Release(); }
-        try { await console.AppendAsync(id, "system", $"Started Java process {process.Id} using Java {probed.Major}.", cancellationToken); }
+        try { await console.AppendAsync(id, "system", $"Started Java process {process.Id} using Java {javaMajor}.", cancellationToken); }
         catch (Exception exception) { logger.LogWarning(exception, "Could not persist start message for {ServerId}", id); }
         await PublishStateAsync(server, cancellationToken);
         return new StartAttempt(readinessCursor, managedProcess);
@@ -654,28 +640,9 @@ public sealed class ProcessSupervisor(
         try
         {
             if (managed.Process.HasExited) return new(0, 0, 0, 0, 0, 0, 0, 0, managed.Cgroup?.MemoryEnforced == true, 0);
-            lock (managed.MetricsLock)
-            {
-                managed.Process.Refresh();
-                var now = DateTimeOffset.UtcNow;
-                var cpu = managed.Process.TotalProcessorTime;
-                var elapsedMs = (now - managed.LastMetricAt).TotalMilliseconds;
-                var cpuPercent = elapsedMs <= 0 ? managed.LastCpuPercent : Math.Clamp((cpu - managed.LastCpuTime).TotalMilliseconds / elapsedMs / Environment.ProcessorCount * 100, 0, 100);
-                managed.LastMetricAt = now; managed.LastCpuTime = cpu; managed.LastCpuPercent = cpuPercent;
-                var memory = cgroups.Read(managed.Cgroup);
-                return new(cpuPercent,
-                    (memory?.WorkingSetBytes ?? managed.Process.WorkingSet64) / 1024d / 1024d,
-                    (memory?.PeakBytes ?? managed.Process.PeakWorkingSet64) / 1024d / 1024d,
-                    (memory?.SwapBytes ?? 0) / 1024d / 1024d,
-                    (memory?.AnonymousBytes ?? 0) / 1024d / 1024d,
-                    (memory?.FileBytes ?? 0) / 1024d / 1024d,
-                    (memory?.KernelBytes ?? 0) / 1024d / 1024d,
-                    (memory?.SocketBytes ?? 0) / 1024d / 1024d,
-                    managed.Cgroup?.MemoryEnforced == true,
-                    Math.Max(0, (long)(now - managed.StartedAt).TotalSeconds));
-            }
         }
-        catch { return new(0, 0, 0, 0, 0, 0, 0, 0, managed.Cgroup?.MemoryEnforced == true, Math.Max(0, (long)(DateTimeOffset.UtcNow - managed.StartedAt).TotalSeconds)); }
+        catch { }
+        return managed.Metrics.Sample(managed.Process, managed.Cgroup, cgroups).Metrics;
     }
 
     public bool IsRunning(Guid id) => persistentRuntime.Enabled ? persistentRuntime.IsRunning(id) : _processes.ContainsKey(id);
@@ -828,10 +795,15 @@ public sealed class ProcessSupervisor(
             start.ArgumentList.Add(server.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         else start.ArgumentList.Add("nogui");
+        ClearJavaInjection(start);
+        return start;
+    }
+
+    internal static void ClearJavaInjection(ProcessStartInfo start)
+    {
         start.Environment.Remove("JAVA_TOOL_OPTIONS"); start.Environment.Remove("_JAVA_OPTIONS"); start.Environment.Remove("JDK_JAVA_OPTIONS");
         foreach (var key in start.Environment.Keys.Where(x => x.StartsWith("MCPANEL_", StringComparison.OrdinalIgnoreCase) || x.StartsWith("ASPNETCORE_", StringComparison.OrdinalIgnoreCase)).ToArray())
             start.Environment.Remove(key);
-        return start;
     }
 
     internal static string ResolveLaunchTarget(string instance, string relative)
@@ -845,12 +817,17 @@ public sealed class ProcessSupervisor(
         return target;
     }
 
+    internal static async Task WriteProcessInputAsync(Process process, SemaphoreSlim inputLock, string command, CancellationToken cancellationToken)
+    {
+        await inputLock.WaitAsync(cancellationToken);
+        try { await process.StandardInput.WriteLineAsync(command.AsMemory(), cancellationToken); await process.StandardInput.FlushAsync(cancellationToken); }
+        finally { inputLock.Release(); }
+    }
+
     private static async Task WriteCommandInternalAsync(ManagedProcess managed, string command, CancellationToken cancellationToken)
     {
-        await managed.InputLock.WaitAsync(cancellationToken);
-        try { await managed.Process.StandardInput.WriteLineAsync(command.AsMemory(), cancellationToken); await managed.Process.StandardInput.FlushAsync(cancellationToken); }
+        try { await WriteProcessInputAsync(managed.Process, managed.InputLock, command, cancellationToken); }
         catch (Exception exception) when (exception is IOException or InvalidOperationException) { throw PanelProblems.Conflict("SERVER_NOT_RUNNING", "The server console is no longer available.", exception.Message); }
-        finally { managed.InputLock.Release(); }
     }
 
     internal static void EnsurePortAvailable(int port)
@@ -876,11 +853,49 @@ public sealed class ProcessSupervisor(
         public long InitialOomKillCount { get; } = initialOomKillCount;
         public TaskCompletionSource<int> Exit { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public SemaphoreSlim InputLock { get; } = new(1, 1);
-        public object MetricsLock { get; } = new();
-        public DateTimeOffset LastMetricAt { get; set; } = startedAt;
-        public TimeSpan LastCpuTime { get; set; } = process.TotalProcessorTime;
-        public double LastCpuPercent { get; set; }
+        public ProcessMetricSampler Metrics { get; } = new(startedAt, process.TotalProcessorTime);
         public bool StopRequested => Volatile.Read(ref _stopRequested) != 0;
         public void RequestStop() => Interlocked.Exchange(ref _stopRequested, 1);
+    }
+}
+
+internal sealed class ProcessMetricSampler(DateTimeOffset startedAt, TimeSpan initialCpuTime)
+{
+    private readonly object _lock = new();
+    private readonly DateTimeOffset _startedAt = startedAt;
+    private DateTimeOffset _lastAt = startedAt;
+    private TimeSpan _lastCpu = initialCpuTime;
+    private double _lastCpuPercent;
+
+    public (DateTimeOffset Now, ServerRuntimeMetrics Metrics) Sample(Process process, CgroupWorkload? cgroup, CgroupMemoryService cgroups)
+    {
+        try
+        {
+            lock (_lock)
+            {
+                process.Refresh();
+                var now = DateTimeOffset.UtcNow;
+                var cpu = process.TotalProcessorTime;
+                var elapsedMs = (now - _lastAt).TotalMilliseconds;
+                var cpuPercent = elapsedMs <= 0 ? _lastCpuPercent : Math.Clamp((cpu - _lastCpu).TotalMilliseconds / elapsedMs / Environment.ProcessorCount * 100, 0, 100);
+                _lastAt = now; _lastCpu = cpu; _lastCpuPercent = cpuPercent;
+                var memory = cgroups.Read(cgroup);
+                return (now, new(cpuPercent,
+                    (memory?.WorkingSetBytes ?? process.WorkingSet64) / 1024d / 1024d,
+                    (memory?.PeakBytes ?? process.PeakWorkingSet64) / 1024d / 1024d,
+                    (memory?.SwapBytes ?? 0) / 1024d / 1024d,
+                    (memory?.AnonymousBytes ?? 0) / 1024d / 1024d,
+                    (memory?.FileBytes ?? 0) / 1024d / 1024d,
+                    (memory?.KernelBytes ?? 0) / 1024d / 1024d,
+                    (memory?.SocketBytes ?? 0) / 1024d / 1024d,
+                    cgroup?.MemoryEnforced == true,
+                    Math.Max(0, (long)(now - _startedAt).TotalSeconds)));
+            }
+        }
+        catch
+        {
+            var now = DateTimeOffset.UtcNow;
+            return (now, new(0, 0, 0, 0, 0, 0, 0, 0, cgroup?.MemoryEnforced == true, Math.Max(0, (long)(now - _startedAt).TotalSeconds)));
+        }
     }
 }

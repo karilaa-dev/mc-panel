@@ -12,8 +12,8 @@ export MCPANEL_ROOT_TEST_SOURCE="$test_repo_root/mcpanel.sh"
 export MCPANEL_ROOT_TEST_LOG="$test_root/handoff.log"
 # shellcheck disable=SC1091
 source "$test_repo_root/mcpanel.sh"
-
-fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# shellcheck disable=SC1091
+source "$test_repo_root/tests/mcpanel-test-lib.sh"
 
 # Exercise a root-only host with no sudo command in PATH.
 mkdir -p "$test_root/bin"
@@ -35,11 +35,8 @@ test_commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 test_rid="$(detect_rid)"
 test_release="$test_root/releases/main"
 test_artifact="$test_root/artifact"
-mkdir -p "$test_release" "$test_artifact/wwwroot"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$test_artifact/McPanel.Api"
-chmod 0755 "$test_artifact/McPanel.Api"
-printf '<!doctype html>\n' > "$test_artifact/wwwroot/index.html"
-printf 'schema=1\nrelease=main\ncommit=%s\nrid=%s\n' "$test_commit" "$test_rid" > "$test_artifact/.mcpanel-release"
+mkdir -p "$test_release"
+write_artifact "$test_artifact" main "$test_commit" "$test_rid"
 
 # Load the real manager in each child. Intercept only the final system mutation
 # and interactive prompts, so tests cannot install services or alter host data.
@@ -77,8 +74,7 @@ chmod 0755 "$test_release/mcpanel-$test_commit.sh"
 tar -czf "$test_release/mcpanel-$test_commit-$test_rid.tar.gz" -C "$test_artifact" .
 test_script_sha="$(sha256sum "$test_release/mcpanel-$test_commit.sh")"
 test_archive_sha="$(sha256sum "$test_release/mcpanel-$test_commit-$test_rid.tar.gz")"
-printf 'schema=1\ncommit=%s\nscript_sha256=%s\nlinux_x64_sha256=%s\nlinux_arm64_sha256=%s\n' \
-  "$test_commit" "${test_script_sha%% *}" "${test_archive_sha%% *}" "${test_archive_sha%% *}" > "$test_release/release-manifest.txt"
+write_release_manifest "$test_release/release-manifest.txt" "$test_commit" "${test_script_sha%% *}" "${test_archive_sha%% *}" "${test_archive_sha%% *}"
 
 bash -s -- --install-dir "$test_root/install" --config-dir "$test_root/config" \
   --data-dir "$test_root/data" --listen-address 0.0.0.0 --port 6050 < "$test_repo_root/install" >/dev/null

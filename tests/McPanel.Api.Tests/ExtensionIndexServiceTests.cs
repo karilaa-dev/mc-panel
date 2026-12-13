@@ -1110,18 +1110,10 @@ public sealed class ExtensionIndexServiceTests : IDisposable
         return fixture;
     }
 
-    private static async Task WaitUntilAsync(Func<bool> condition)
-    {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
-        while (!condition())
-        {
-            if (DateTimeOffset.UtcNow > deadline) throw new TimeoutException("The condition was not met.");
-            await Task.Delay(25);
-        }
-    }
+    private static Task WaitUntilAsync(Func<bool> condition) => TestSupport.WaitUntilAsync(condition);
 
     private sealed record Fixture(
-        Guid ServerId, PanelOptions Options, PanelPaths Paths, StateFactory State, ConsoleFactory Console,
+        Guid ServerId, PanelOptions Options, PanelPaths Paths, TestDbFactory<StateDbContext> State, TestDbFactory<ConsoleDbContext> Console,
         ModrinthHandler Handler, ValidatedDownloadClient Downloads, ManualClock Clock,
         ExtensionIndexService Index, ModMetadataService Metadata, ModrinthService Modrinth)
     {
@@ -1131,30 +1123,8 @@ public sealed class ExtensionIndexServiceTests : IDisposable
 
     private async Task<Fixture> CreateAsync(ServerKind kind, string version = "1.21.1")
     {
-        var options = new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, "data"),
-            ConfigDirectory = Path.Combine(_root, "config")
-        };
-        var paths = new PanelPaths(options);
-        paths.EnsureCreated();
-        var state = new StateFactory(new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(options.DataDirectory, "state.db")};Cache=Shared").Options);
-        var console = new ConsoleFactory(new DbContextOptionsBuilder<ConsoleDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(options.DataDirectory, "console.db")};Cache=Shared").Options);
-        var serverId = Guid.NewGuid();
-        await using (var db = await state.CreateDbContextAsync())
-        {
-            await db.Database.EnsureCreatedAsync();
-            db.Servers.Add(new ServerEntity
-            {
-                Id = serverId, Name = "Updates", Kind = kind, Version = version, JavaRuntimeId = "java",
-                EulaAcceptedAt = DateTimeOffset.UtcNow, State = ServerState.Stopped
-            });
-            await db.SaveChangesAsync();
-        }
-        await using (var db = await console.CreateDbContextAsync()) await db.Database.EnsureCreatedAsync();
-        Directory.CreateDirectory(paths.Instance(serverId));
+        var (options, paths) = TestSupport.CreatePaths(_root);
+        var (state, console, serverId) = await TestSupport.CreateServerDatabasesAsync(paths, kind, version, "Updates");
         var handler = new ModrinthHandler();
         var downloads = new ValidatedDownloadClient(new StubHttpClientFactory(handler));
         var clock = new ManualClock();
@@ -1164,38 +1134,18 @@ public sealed class ExtensionIndexServiceTests : IDisposable
             new ModrinthService(downloads, paths, state, index));
     }
 
-    private static async Task<(OperationQueue Queue, ModrinthModInstallerService Installer)> InstallerAsync(
+    private static Task<(OperationQueue Queue, ModrinthModInstallerService Installer)> InstallerAsync(
         Fixture fixture, AsyncKeyedLock? serverLock = null, IHostApplicationLifetime? lifetime = null)
     {
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSignalR();
-        var provider = services.BuildServiceProvider();
-        var queue = new OperationQueue(
-            provider, fixture.State, provider.GetRequiredService<IHubContext<PanelHub>>(),
-            new SessionAudience(), lifetime ?? new TestApplicationLifetime(), NullLogger<OperationQueue>.Instance);
-        var console = new ConsoleService(
-            fixture.Console, fixture.State, provider.GetRequiredService<IHubContext<PanelHub>>(),
-            new SessionAudience(), Options.Create(fixture.Options), NullLogger<ConsoleService>.Instance);
-        await Task.CompletedTask;
-        return (queue, new ModrinthModInstallerService(
+        var (_, queue, console) = TestSupport.CreateQueueAndConsole(fixture.State, fixture.Console, fixture.Options, lifetime);
+        return Task.FromResult((queue, new ModrinthModInstallerService(
             fixture.Paths, fixture.Modrinth, fixture.Downloads, queue, serverLock ?? new AsyncKeyedLock(), fixture.State,
-            new StoppedProcessStatus(), console, fixture.Metadata, null, fixture.Index));
+            new FixedProcessStatus(), console, fixture.Metadata, null, fixture.Index)));
     }
 
-    private static async Task<JobDto> WaitForJobAsync(OperationQueue queue, Guid jobId)
-    {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            var job = await queue.GetAsync(jobId, CancellationToken.None);
-            if (job is not null && OperationQueue.IsTerminal(job.State)) return job;
-            await Task.Delay(25);
-        }
-        throw new TimeoutException("The Modrinth job did not finish.");
-    }
+    private static Task<JobDto> WaitForJobAsync(OperationQueue queue, Guid jobId) => TestSupport.WaitForJobAsync(queue, jobId);
 
-    private static string Sha512(byte[] bytes) => Convert.ToHexString(SHA512.HashData(bytes)).ToLowerInvariant();
+    private static string Sha512(byte[] bytes) => TestArchives.Sha512Hex(bytes);
 
     private static string[] Strings(JsonElement value, string property) =>
         value.GetProperty(property).EnumerateArray().Select(x => x.GetString()!).ToArray();
@@ -1277,47 +1227,5 @@ public sealed class ExtensionIndexServiceTests : IDisposable
         }
     }
 
-    private sealed class ManualClock : TimeProvider
-    {
-        public DateTimeOffset Now { get; set; } = DateTimeOffset.FromUnixTimeMilliseconds(
-            DateTimeOffset.Parse("2026-11-29T08:00:00Z").ToUnixTimeMilliseconds());
-        public override DateTimeOffset GetUtcNow() => Now;
-    }
-
-    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
-    }
-
-    private sealed class StateFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-        public Task<StateDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) => Task.FromResult(CreateDbContext());
-    }
-
-    private sealed class ConsoleFactory(DbContextOptions<ConsoleDbContext> options) : IDbContextFactory<ConsoleDbContext>
-    {
-        public ConsoleDbContext CreateDbContext() => new(options);
-        public Task<ConsoleDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) => Task.FromResult(CreateDbContext());
-    }
-
-    private sealed class StoppedProcessStatus : IServerProcessStatus
-    {
-        public bool IsRunning(Guid id) => false;
-    }
-
-    private sealed class TestApplicationLifetime : IHostApplicationLifetime
-    {
-        private readonly CancellationTokenSource _stopping = new();
-        public CancellationToken ApplicationStarted => CancellationToken.None;
-        public CancellationToken ApplicationStopping => _stopping.Token;
-        public CancellationToken ApplicationStopped => CancellationToken.None;
-        public void StopApplication() => _stopping.Cancel();
-    }
-
-    public void Dispose()
-    {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
-    }
+    public void Dispose() => TestSupport.CleanupDirectory(_root);
 }

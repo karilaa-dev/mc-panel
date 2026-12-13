@@ -1,13 +1,13 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { type QueryClient } from "@tanstack/react-query"
+import { fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { api, ApiError } from "@/lib/api"
 import type { ModFileDto, ServerKind } from "@/lib/contracts"
 import { ModsPage, PluginsPage } from "@/pages/mods-page"
 import { toast } from "@/lib/toast"
 import * as updateJobs from "@/lib/extension-update-jobs"
+import { createTestQueryClient, makeCatalog, makeServer, renderRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/api")>()
@@ -46,42 +46,18 @@ const files: ModFileDto[] = [
   { fileName: "broken.jar", size: 12, metadataFormat: null, status: "Invalid", message: "Archive is malformed.", license: null, mods: [] },
 ]
 
-function renderPage(kind: ServerKind = "Fabric", client = new QueryClient({ defaultOptions: { queries: { retry: false } } }), state: "Stopped" | "Running" = "Stopped") {
-  mockedApi.server.mockResolvedValue({
-    id: "server-1", name: "Test", kind, version: "1.21.8", state, port: 25565,
-    memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0,
-    uptimeSeconds: 0, restartRequired: false, startOnBoot: false,
+function renderPage(kind: ServerKind = "Fabric", client: QueryClient = createTestQueryClient(), state: "Stopped" | "Running" = "Stopped") {
+  mockedApi.server.mockResolvedValue(makeServer({ name: "Test", kind, state }))
+  return renderRoute("/servers/server-1/mods", "/servers/:serverId/mods", <ModsPage />, {
+    client, extraRoutes: [{ path: "/servers/:serverId", element: <h1>Overview</h1> }],
   })
-  const view = render(
-    <MemoryRouter initialEntries={["/servers/server-1/mods"]}>
-      <QueryClientProvider client={client}>
-        <Routes>
-          <Route path="/servers/:serverId/mods" element={<ModsPage />} />
-          <Route path="/servers/:serverId" element={<h1>Overview</h1>} />
-        </Routes>
-      </QueryClientProvider>
-    </MemoryRouter>,
-  )
-  return { ...view, client }
 }
 
 function renderPluginsPage(kind: ServerKind = "Paper") {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  mockedApi.server.mockResolvedValue({
-    id: "server-1", name: "Paper", kind, version: kind === "Velocity" ? "3.4.0" : "1.21.8", state: "Stopped", port: 25565,
-    memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0,
-    uptimeSeconds: 0, restartRequired: false, startOnBoot: false,
+  mockedApi.server.mockResolvedValue(makeServer({ name: "Paper", kind, version: kind === "Velocity" ? "3.4.0" : "1.21.8" }))
+  return renderRoute("/servers/server-1/plugins", "/servers/:serverId/plugins", <PluginsPage />, {
+    extraRoutes: [{ path: "/servers/:serverId", element: <h1>Overview</h1> }],
   })
-  return render(
-    <MemoryRouter initialEntries={["/servers/server-1/plugins"]}>
-      <QueryClientProvider client={client}>
-        <Routes>
-          <Route path="/servers/:serverId/plugins" element={<PluginsPage />} />
-          <Route path="/servers/:serverId" element={<h1>Overview</h1>} />
-        </Routes>
-      </QueryClientProvider>
-    </MemoryRouter>,
-  )
 }
 
 describe("ModsPage", () => {
@@ -93,11 +69,7 @@ describe("ModsPage", () => {
       license: null, message: null,
       mods: [{ id: "ExamplePlugin", name: "Example Plugin", version: "3.0", description: "Paper plugin", authors: ["Ada"] }],
     }])
-    mockedApi.catalog.mockResolvedValue({
-      vanilla: ["1.21.8"], paper: ["1.21.8", "1.21.7"], fabric: ["1.21.8"], forge: ["1.21.8"],
-      neoForge: ["1.21.8"], paperBuilds: {}, fabricLoaders: [], fabricInstallers: [],
-      forgeBuilds: {}, neoForgeBuilds: {}, fetchedAt: new Date().toISOString(),
-    })
+    mockedApi.catalog.mockResolvedValue(makeCatalog())
     mockedApi.modrinthSearch.mockResolvedValue({
       projects: [{
         id: "project-1", slug: "example", title: "Example Project", description: "A compatible mod",
@@ -813,7 +785,7 @@ describe("ModsPage", () => {
   })
 
   it("keeps updates in flight disabled when the page is left and opened again", async () => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const client = createTestQueryClient()
     mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"), withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0")])
     let reply!: (value: ReturnType<typeof admitted>) => void
     mockedApi.applyExtensionUpdates.mockReturnValue(new Promise((resolve) => { reply = resolve }))

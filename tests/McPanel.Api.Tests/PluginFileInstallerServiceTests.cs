@@ -261,35 +261,12 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
 
     private async Task<Fixture> CreateAsync(ServerKind kind, ServerState state = ServerState.Stopped, bool running = false)
     {
-        var suffix = Guid.NewGuid().ToString("N");
-        var options = new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, suffix, "data"),
-            ConfigDirectory = Path.Combine(_root, suffix, "config")
-        };
-        var paths = new PanelPaths(options);
-        paths.EnsureCreated();
-        var state_ = new Factory<StateDbContext>(new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(options.DataDirectory, "state.db")}").Options, o => new StateDbContext(o));
-        var consoleFactory = new Factory<ConsoleDbContext>(new DbContextOptionsBuilder<ConsoleDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(options.DataDirectory, "console.db")}").Options, o => new ConsoleDbContext(o));
-        var serverId = Guid.NewGuid();
-        await using (var db = await state_.CreateDbContextAsync())
-        {
-            await db.Database.EnsureCreatedAsync();
-            db.Servers.Add(new ServerEntity
-            {
-                Id = serverId, Name = "Plugins", Kind = kind, Version = kind == ServerKind.Velocity ? "3.4.0" : "1.21.1",
-                JavaRuntimeId = "java", EulaAcceptedAt = DateTimeOffset.UtcNow, State = state
-            });
-            await db.SaveChangesAsync();
-        }
-        await using (var db = await consoleFactory.CreateDbContextAsync()) await db.Database.EnsureCreatedAsync();
+        var (options, paths) = TestSupport.CreatePaths(Path.Combine(_root, Guid.NewGuid().ToString("N")));
+        var (stateFactory, consoleFactory, serverId) = await TestSupport.CreateServerDatabasesAsync(
+            paths, kind, kind == ServerKind.Velocity ? "3.4.0" : "1.21.1", "Plugins", state, sharedCache: false);
         var root = paths.Instance(serverId);
-        Directory.CreateDirectory(root);
         if (kind == ServerKind.Velocity)
             await File.WriteAllTextAsync(Path.Combine(root, "velocity.toml"), "config-version = \"2.7\"\n");
-
         if (_provider is null)
         {
             var services = new ServiceCollection();
@@ -297,58 +274,27 @@ public sealed class PluginFileInstallerServiceTests : IDisposable
             services.AddSignalR();
             _provider = services.BuildServiceProvider();
         }
-        var console = new ConsoleService(consoleFactory, state_, _provider.GetRequiredService<IHubContext<PanelHub>>(),
+        var console = new ConsoleService(consoleFactory, stateFactory, _provider.GetRequiredService<IHubContext<PanelHub>>(),
             new SessionAudience(), Options.Create(options), NullLogger<ConsoleService>.Instance);
-        var metadata = new ModMetadataService(paths, state_, Options.Create(options));
-        var installer = new PluginFileInstallerService(paths, new SafePathResolver(), Options.Create(options), state_,
+        var metadata = new ModMetadataService(paths, stateFactory, Options.Create(options));
+        var installer = new PluginFileInstallerService(paths, new SafePathResolver(), Options.Create(options), stateFactory,
             new AsyncKeyedLock(), new FixedProcessStatus(running), metadata, console);
-        return new Fixture(installer, metadata, state_, consoleFactory, serverId, root);
+        return new Fixture(installer, metadata, stateFactory, consoleFactory, serverId, root);
     }
 
-    private static FormFile FormFile(string name, params (string Path, string Content)[] entries)
-    {
-        var buffer = new MemoryStream();
-        using (var archive = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
-            foreach (var item in entries)
-            {
-                using var writer = new StreamWriter(archive.CreateEntry(item.Path).Open());
-                writer.Write(item.Content);
-            }
-        buffer.Position = 0;
-        return new FormFile(buffer, 0, buffer.Length, "file", name);
-    }
+    private static FormFile FormFile(string name, params (string Path, string Content)[] entries) =>
+        TestArchives.CreateFormFile(name, entries);
 
-    private static void CreateJar(string path, params (string Path, string Content)[] entries)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
-        foreach (var item in entries)
-        {
-            using var writer = new StreamWriter(archive.CreateEntry(item.Path).Open());
-            writer.Write(item.Content);
-        }
-    }
+    private static void CreateJar(string path, params (string Path, string Content)[] entries) =>
+        TestArchives.WriteTextZip(path, entries);
 
     private sealed record Fixture(
         PluginFileInstallerService Installer, ModMetadataService Metadata, IDbContextFactory<StateDbContext> State, IDbContextFactory<ConsoleDbContext> ConsoleDb,
         Guid ServerId, string Root);
 
-    private sealed class Factory<T>(DbContextOptions<T> options, Func<DbContextOptions<T>, T> create) : IDbContextFactory<T>
-        where T : DbContext
-    {
-        public T CreateDbContext() => create(options);
-        public Task<T> CreateDbContextAsync(CancellationToken cancellationToken = default) => Task.FromResult(CreateDbContext());
-    }
-
-    private sealed class FixedProcessStatus(bool running) : IServerProcessStatus
-    {
-        public bool IsRunning(Guid id) => running;
-    }
-
     public void Dispose()
     {
         _provider?.Dispose();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
+        TestSupport.CleanupDirectory(_root);
     }
 }

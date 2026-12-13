@@ -1,29 +1,25 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { render, screen, waitFor } from "@testing-library/react"
+import type { QueryClient } from "@tanstack/react-query"
+import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
-import type { ServerSummaryDto, VelocityConfigurationDto } from "@/lib/contracts"
+import type { VelocityConfigurationDto } from "@/lib/contracts"
 import { VelocityBackendsPage } from "@/pages/velocity-backends-page"
+import { createTestQueryClient, makeServer, renderRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({ api: { velocity: vi.fn(), servers: vi.fn(), saveVelocity: vi.fn(), revealVelocitySecret: vi.fn(), generateVelocitySecret: vi.fn() } }))
 const mockedApi = vi.mocked(api)
-const base = { state: "Stopped", memoryMb: 1024, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0, restartRequired: false, startOnBoot: false } as const
-const proxy: ServerSummaryDto = { ...base, id: "proxy-1", name: "Edge", kind: "Velocity", version: "3.5.1", port: 25565 }
-const gate: ServerSummaryDto = { ...base, id: "gate-1", name: "Other Gate", kind: "Gate", version: "0.71.1", port: 25570 }
-const lobby: ServerSummaryDto = { ...base, id: "server-1", name: "Survival World", kind: "Paper", version: "1.21.8", port: 25566 }
+const proxy = makeServer({ id: "proxy-1", name: "Edge", kind: "Velocity", version: "3.5.1", memoryMb: 1024 })
+const gate = makeServer({ id: "gate-1", name: "Other Gate", kind: "Gate", version: "0.71.1", port: 25570, memoryMb: 1024 })
+const lobby = makeServer({ id: "server-1", name: "Survival World", port: 25566, memoryMb: 1024 })
 const config: VelocityConfigurationDto = {
   serverId: "proxy-1", revision: "rev-1", port: 25565, servers: [], try: [], forcedHosts: [],
   forwardingMode: "NONE", onlineMode: true, hasForwardingSecret: true, restartRequired: false,
   warnings: ["Add at least one backend so players have a server to join."],
 }
 
-function renderPage(client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
-  return render(<MemoryRouter initialEntries={["/servers/proxy-1/velocity"]}><QueryClientProvider client={client}>
-    <Routes><Route path="/servers/:serverId/velocity" element={<VelocityBackendsPage />} /></Routes>
-  </QueryClientProvider></MemoryRouter>)
-}
+const renderPage = (client?: QueryClient) =>
+  renderRoute("/servers/proxy-1/velocity", "/servers/:serverId/velocity", <VelocityBackendsPage />, { client })
 
 describe("VelocityBackendsPage", () => {
   beforeEach(() => {
@@ -34,7 +30,7 @@ describe("VelocityBackendsPage", () => {
   })
 
   it("refreshes the server and dashboard restart state after generating a secret", async () => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const client = createTestQueryClient()
     client.setQueryData(["server", proxy.id], proxy)
     mockedApi.velocity.mockResolvedValue({ ...config, hasForwardingSecret: false })
     mockedApi.generateVelocitySecret.mockResolvedValue({ secret: "test-fixture" })
@@ -76,7 +72,7 @@ describe("VelocityBackendsPage", () => {
   })
 
   it("keeps unsaved edits through a failed refresh and retry", async () => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const client = createTestQueryClient()
     const user = userEvent.setup()
     renderPage(client)
     const port = await screen.findByRole("spinbutton", { name: "Listener port" })
@@ -94,7 +90,7 @@ describe("VelocityBackendsPage", () => {
   })
 
   it("keeps a saved revision when an earlier refresh finishes late", async () => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const client = createTestQueryClient()
     const key = ["velocity", config.serverId]
     const user = userEvent.setup()
     renderPage(client)
@@ -116,7 +112,7 @@ describe("VelocityBackendsPage", () => {
   })
 
   it("retains a draft until the operator reloads another writer’s changes", async () => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const client = createTestQueryClient()
     const user = userEvent.setup()
     renderPage(client)
     const port = await screen.findByRole("spinbutton", { name: "Listener port" })

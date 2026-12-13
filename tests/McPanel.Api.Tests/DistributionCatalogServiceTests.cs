@@ -17,7 +17,7 @@ public sealed class DistributionCatalogServiceTests
     public async Task Vanilla_install_plan_uses_metadata_or_the_version_java_requirement(string version, int? javaMajor, int expected)
     {
         using var handler = new MojangHandler(version, javaMajor);
-        var catalog = new DistributionCatalogService(new ValidatedDownloadClient(new ClientFactory(handler)),
+        var catalog = new DistributionCatalogService(new ValidatedDownloadClient(new StubHttpClientFactory(handler)),
             NullLogger<DistributionCatalogService>.Instance);
 
         var plan = await catalog.ResolveAsync(ServerKind.Vanilla, version, null, null, null, false, default);
@@ -28,11 +28,6 @@ public sealed class DistributionCatalogServiceTests
         Assert.Equal("https://piston-data.mojang.com/server.jar", plan.Artifact.Url.ToString());
         Assert.Equal("sha1", plan.Artifact.HashAlgorithm);
         Assert.Equal(new string('a', 40), plan.Artifact.Hash);
-    }
-
-    private sealed class ClientFactory(HttpMessageHandler handler) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
     }
 
     private sealed class MojangHandler(string version, int? javaMajor) : HttpMessageHandler

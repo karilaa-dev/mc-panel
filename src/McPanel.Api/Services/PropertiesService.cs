@@ -283,7 +283,7 @@ public sealed class PropertiesService(
         return dto;
     }
 
-    private static async Task SaveWithAtomicPropertiesAsync(
+    private static Task SaveWithAtomicPropertiesAsync(
         StateDbContext db,
         string destination,
         string content,
@@ -291,39 +291,16 @@ public sealed class PropertiesService(
         CancellationToken requestCancellationToken)
     {
         var directory = Path.GetDirectoryName(destination)!;
-        Directory.CreateDirectory(directory);
         var nonce = Guid.NewGuid().ToString("N");
         var temporary = Path.Combine(directory, $".server.properties.{nonce}.tmp");
         var rollback = Path.Combine(directory, $".server.properties.{nonce}.rollback");
-        var activated = false;
-        var committed = false;
-        try
-        {
-            await File.WriteAllTextAsync(temporary, content, new UTF8Encoding(false), requestCancellationToken);
-            requestCancellationToken.ThrowIfCancellationRequested();
-            if (destinationExisted) File.Replace(temporary, destination, rollback);
-            else File.Move(temporary, destination);
-            activated = true;
-
+        return DurableFile.ReplaceWithCommitAsync(
+            destination, temporary, rollback, destinationExisted,
+            "The prior server.properties rollback file is missing.",
+            token => File.WriteAllTextAsync(temporary, content, new UTF8Encoding(false), token),
             // The live file is now activated. Finish the matching DB update even if the HTTP request disconnects.
-            await db.SaveChangesAsync(CancellationToken.None);
-            committed = true;
-        }
-        finally
-        {
-            if (activated && !committed)
-            {
-                if (destinationExisted)
-                {
-                    if (!File.Exists(rollback)) throw new IOException("The prior server.properties rollback file is missing.");
-                    if (File.Exists(destination)) File.Replace(rollback, destination, null);
-                    else File.Move(rollback, destination);
-                }
-                else if (File.Exists(destination)) File.Delete(destination);
-            }
-            if (File.Exists(temporary)) File.Delete(temporary);
-            if (File.Exists(rollback)) File.Delete(rollback);
-        }
+            () => db.SaveChangesAsync(CancellationToken.None),
+            requestCancellationToken);
     }
 
     private static int Integer(PropertiesDocument d, string key, int fallback) => int.TryParse(d.Get(key), out var value) ? value : fallback;

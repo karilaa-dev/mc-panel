@@ -1,6 +1,21 @@
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query"
+import { useMemo } from "react"
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { api } from "@/lib/api"
+import { normalizeExcludedPaths } from "@/lib/backup-exclusions"
 import { toast } from "@/lib/toast"
+
+export function useBackupSettings(serverId: string, enabled = true) {
+  const query = useQuery({
+    queryKey: ["backup-settings", serverId],
+    queryFn: () => api.backupSettings(serverId),
+    enabled,
+  })
+  const excludedPaths = useMemo(
+    () => normalizeExcludedPaths(query.data?.excludedPaths ?? []),
+    [query.data?.excludedPaths],
+  )
+  return { query, excludedPaths }
+}
 
 export function useSaveBackupSettings(serverId: string, options?: { onSaved?: () => void; onError?: (error: Error) => void }) {
   const queryClient = useQueryClient()

@@ -445,12 +445,8 @@ public sealed class ModpackService(
         return string.Join('/', parts);
     }
 
-    private static async Task<string> Sha512Async(string path, CancellationToken cancellationToken)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 128 * 1024,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        return Convert.ToHexString(await SHA512.HashDataAsync(stream, cancellationToken)).ToLowerInvariant();
-    }
+    private static Task<string> Sha512Async(string path, CancellationToken cancellationToken) =>
+        ArchiveIO.Sha512Async(path, cancellationToken);
 
     private void AddToInstallSize(ref long total, long size)
     {

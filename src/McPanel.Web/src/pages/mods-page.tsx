@@ -4,6 +4,7 @@ import { useIsMutating, useMutation, useMutationState, useQuery, useQueryClient,
 import { Badge, Banner, Button, LinkButton, Table, Tabs, cn } from "@cloudflare/kumo"
 import { AlertTriangleFilledIcon, ArrowUpIcon, CubeIcon, FolderIcon, ListCheckIcon, PackageIcon, RefreshIcon, UploadIcon } from "@/components/icons"
 import { ApiError, api, isReplacePrompt } from "@/lib/api"
+import { formatBytes as fileSize, formatDate as dateTime } from "@/lib/format"
 import type { ExtensionReplacementDto, ExtensionUpdateSeenDto, ExtensionUpdatesDto, JobDto, ModFileDto, ModParseStatus, ServerKind, ServerSummaryDto } from "@/lib/contracts"
 import {
   applyUpdatesKey, previewUpdateReplacements, trackUpdateJobs, unobservedMessage,
@@ -26,12 +27,6 @@ import { DetailList, Section } from "@/components/section"
 const moddedKinds = new Set<ServerKind>(["Fabric", "Forge", "NeoForge"])
 type ExtensionKind = "mod" | "plugin"
 
-function fileSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
-}
-
 function StatusBadge({ status }: { status: ModParseStatus }) {
   if (status === "Invalid") return <Badge variant="error">{status}</Badge>
   if (status === "Parsed") return <Badge variant="success">{status}</Badge>
@@ -50,10 +45,6 @@ function primaryVersion(file: ModFileDto) {
 
 /** The query the sidebar indicator and the inventory share. */
 const extensionUpdatesKey = (serverId: string) => ["extension-updates", serverId] as const
-
-function dateTime(value: string) {
-  return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
-}
 
 /** What the panel knows about this file on Modrinth, in words. */
 function modrinthSummary(file: ModFileDto) {

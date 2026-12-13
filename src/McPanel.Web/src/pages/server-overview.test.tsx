@@ -1,11 +1,10 @@
 import userEvent from "@testing-library/user-event"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { act, render, screen, waitFor } from "@testing-library/react"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
+import { act, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
 import { ServerOverviewPage } from "@/pages/core-pages"
+import { makeServer, renderRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({
   api: {
@@ -21,38 +20,11 @@ vi.mock("@/lib/api", () => ({
 
 const mockedApi = vi.mocked(api)
 
-function server(state: ServerState): ServerSummaryDto {
-  return {
-    id: "server-1",
-    name: "Test server",
-    kind: "Paper",
-    version: "1.21.8",
-    state,
-    port: 25565,
-    memoryMb: 2048,
-    playerCount: 0,
-    maxPlayers: 20,
-    cpuPercent: 0,
-    memoryUsedMb: 0,
-    uptimeSeconds: 0,
-    restartRequired: false,
-    startOnBoot: false,
-  }
-}
+const server = (state: ServerState) => makeServer({ state })
 
 function renderPage(state: ServerState, changes: Partial<ServerSummaryDto> = {}) {
-  mockedApi.server.mockResolvedValue({ ...server(state), ...changes })
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const view = render(
-    <MemoryRouter initialEntries={["/servers/server-1"]}>
-      <QueryClientProvider client={client}>
-        <Routes>
-          <Route path="/servers/:serverId" element={<ServerOverviewPage />} />
-        </Routes>
-      </QueryClientProvider>
-    </MemoryRouter>,
-  )
-  return { ...view, client }
+  mockedApi.server.mockResolvedValue(makeServer({ state, ...changes }))
+  return renderRoute("/servers/server-1", "/servers/:serverId", <ServerOverviewPage />)
 }
 
 describe("ServerOverviewPage lifecycle controls", () => {

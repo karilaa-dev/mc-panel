@@ -25,37 +25,9 @@ public sealed class ModrinthModInstallerServiceTests : IDisposable
     [Fact]
     public async Task Selected_required_dependencies_are_verified_and_installed_with_the_mod()
     {
-        var options = new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, "data"),
-            ConfigDirectory = Path.Combine(_root, "config")
-        };
-        var paths = new PanelPaths(options);
-        paths.EnsureCreated();
-        var stateOptions = new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(options.DataDirectory, "state.db")};Cache=Shared").Options;
-        var consoleOptions = new DbContextOptionsBuilder<ConsoleDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(options.DataDirectory, "console.db")};Cache=Shared").Options;
-        var stateFactory = new StateFactory(stateOptions);
-        var consoleFactory = new ConsoleFactory(consoleOptions);
-        var serverId = Guid.NewGuid();
-        await using (var db = await stateFactory.CreateDbContextAsync())
-        {
-            await db.Database.EnsureCreatedAsync();
-            db.Servers.Add(new ServerEntity
-            {
-                Id = serverId,
-                Name = "Dependency install",
-                Kind = ServerKind.Fabric,
-                Version = "1.21.1",
-                JavaRuntimeId = "java",
-                EulaAcceptedAt = DateTimeOffset.UtcNow,
-                State = ServerState.Stopped
-            });
-            await db.SaveChangesAsync();
-        }
-        await using (var db = await consoleFactory.CreateDbContextAsync())
-            await db.Database.EnsureCreatedAsync();
+        var (options, paths) = TestSupport.CreatePaths(_root);
+        var (stateFactory, consoleFactory, serverId) = await TestSupport.CreateServerDatabasesAsync(
+            paths, ServerKind.Fabric, "1.21.1", "Dependency install");
 
         var mainBytes = Encoding.UTF8.GetBytes("verified main mod");
         var dependencyBytes = Encoding.UTF8.GetBytes("verified dependency");
@@ -66,21 +38,11 @@ public sealed class ModrinthModInstallerServiceTests : IDisposable
         var downloads = new ValidatedDownloadClient(new StubHttpClientFactory(handler));
         var modrinth = new ModrinthService(downloads, paths, stateFactory);
 
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSignalR();
-        await using var provider = services.BuildServiceProvider();
-        var audience = new SessionAudience();
-        var lifetime = new TestApplicationLifetime();
-        var queue = new OperationQueue(
-            provider, stateFactory, provider.GetRequiredService<IHubContext<PanelHub>>(),
-            audience, lifetime, NullLogger<OperationQueue>.Instance);
-        var console = new ConsoleService(
-            consoleFactory, stateFactory, provider.GetRequiredService<IHubContext<PanelHub>>(),
-            audience, Options.Create(options), NullLogger<ConsoleService>.Instance);
+        var (provider, queue, console) = TestSupport.CreateQueueAndConsole(stateFactory, consoleFactory, options);
+        await using var _ = provider;
         var installer = new ModrinthModInstallerService(
             paths, modrinth, downloads, queue, new AsyncKeyedLock(), stateFactory,
-            new StoppedProcessStatus(), console, new ModMetadataService(paths, stateFactory, Options.Create(options)));
+            new FixedProcessStatus(), console, new ModMetadataService(paths, stateFactory, Options.Create(options)));
 
         await queue.StartAsync(CancellationToken.None);
         try
@@ -135,17 +97,7 @@ public sealed class ModrinthModInstallerServiceTests : IDisposable
         }
     }
 
-    private static async Task<JobDto> WaitForJobAsync(OperationQueue queue, Guid jobId)
-    {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            var job = await queue.GetAsync(jobId, CancellationToken.None);
-            if (job?.State is JobState.Completed or JobState.Failed) return job;
-            await Task.Delay(25);
-        }
-        throw new TimeoutException("The Modrinth install job did not finish.");
-    }
+    private static Task<JobDto> WaitForJobAsync(OperationQueue queue, Guid jobId) => TestSupport.WaitForJobAsync(queue, jobId, 10);
 
     private static string VersionJson(
         string versionId,
@@ -239,43 +191,5 @@ public sealed class ModrinthModInstallerServiceTests : IDisposable
         }
     }
 
-    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
-    }
-
-    private sealed class StateFactory(DbContextOptions<StateDbContext> options)
-        : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-        public Task<StateDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) =>
-            Task.FromResult(CreateDbContext());
-    }
-
-    private sealed class ConsoleFactory(DbContextOptions<ConsoleDbContext> options)
-        : IDbContextFactory<ConsoleDbContext>
-    {
-        public ConsoleDbContext CreateDbContext() => new(options);
-        public Task<ConsoleDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) =>
-            Task.FromResult(CreateDbContext());
-    }
-
-    private sealed class StoppedProcessStatus : IServerProcessStatus
-    {
-        public bool IsRunning(Guid id) => false;
-    }
-
-    private sealed class TestApplicationLifetime : IHostApplicationLifetime
-    {
-        private readonly CancellationTokenSource _stopping = new();
-        public CancellationToken ApplicationStarted => CancellationToken.None;
-        public CancellationToken ApplicationStopping => _stopping.Token;
-        public CancellationToken ApplicationStopped => CancellationToken.None;
-        public void StopApplication() => _stopping.Cancel();
-    }
-
-    public void Dispose()
-    {
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
-    }
+    public void Dispose() => TestSupport.CleanupDirectory(_root);
 }

@@ -232,10 +232,10 @@ public sealed class SoftwareActivationService(
                 var cleanup = Path.Combine(Path.GetDirectoryName(_rollback)!,
                     $"software-committed-cleanup-{Guid.NewGuid():N}");
                 Directory.Move(_rollback, cleanup);
-                ServerImportService.FlushJournalDirectory(Path.GetDirectoryName(_rollback)!);
+                DurableFile.FlushDirectory(Path.GetDirectoryName(_rollback)!);
                 _phase = ActivationPhase.Committed;
                 Directory.Delete(cleanup, true);
-                ServerImportService.FlushJournalDirectory(Path.GetDirectoryName(_rollback)!);
+                DurableFile.FlushDirectory(Path.GetDirectoryName(_rollback)!);
                 return;
             }
             _phase = ActivationPhase.Committed;
@@ -330,20 +330,10 @@ public sealed class SoftwareActivationService(
             }
         }
 
-        private void WriteManifest()
-        {
-            Directory.CreateDirectory(_rollback);
-            var temporary = ManifestPath + ".tmp";
-            using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                JsonSerializer.Serialize(stream,
-                    new ActivationManifest(ManifestVersion, ServerId, IsCommitRecorded, _originalMetadata,
-                        _files, _createdDirectories), JsonOptions);
-                stream.Flush(true);
-            }
-            File.Move(temporary, ManifestPath, true);
-            ServerImportService.FlushJournalDirectory(_rollback);
-        }
+        private void WriteManifest() => DurableFile.WriteJournal(
+            ManifestPath,
+            new ActivationManifest(ManifestVersion, ServerId, IsCommitRecorded, _originalMetadata, _files, _createdDirectories),
+            JsonOptions, overwrite: true, uniqueTemp: false);
 
         private static string NormalizeRelative(string relative) =>
             relative.Replace(Path.DirectorySeparatorChar, '/').Replace(Path.AltDirectorySeparatorChar, '/');

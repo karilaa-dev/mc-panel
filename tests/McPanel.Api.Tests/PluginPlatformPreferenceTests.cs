@@ -593,7 +593,7 @@ public sealed class PluginPlatformPreferenceTests : IDisposable
     }
 
     private sealed record Fixture(
-        Guid ServerId, PanelOptions Options, PanelPaths Paths, StateFactory State, ConsoleFactory Console,
+        Guid ServerId, PanelOptions Options, PanelPaths Paths, TestDbFactory<StateDbContext> State, TestDbFactory<ConsoleDbContext> Console,
         Handler Handler, ValidatedDownloadClient Downloads, ExtensionIndexService Index, ModMetadataService Metadata,
         ModrinthService Modrinth)
     {
@@ -602,29 +602,8 @@ public sealed class PluginPlatformPreferenceTests : IDisposable
 
     private async Task<Fixture> CreateAsync()
     {
-        var options = new PanelOptions
-        {
-            DataDirectory = Path.Combine(_root, "data"),
-            ConfigDirectory = Path.Combine(_root, "config")
-        };
-        var paths = new PanelPaths(options);
-        paths.EnsureCreated();
-        var state = new StateFactory(new DbContextOptionsBuilder<StateDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(options.DataDirectory, "state.db")};Cache=Shared").Options);
-        var console = new ConsoleFactory(new DbContextOptionsBuilder<ConsoleDbContext>()
-            .UseSqlite($"Data Source={Path.Combine(options.DataDirectory, "console.db")};Cache=Shared").Options);
-        var serverId = Guid.NewGuid();
-        await using (var db = await state.CreateDbContextAsync())
-        {
-            await db.Database.EnsureCreatedAsync();
-            db.Servers.Add(new ServerEntity
-            {
-                Id = serverId, Name = "Paper", Kind = ServerKind.Paper, Version = "1.21.1", JavaRuntimeId = "java",
-                EulaAcceptedAt = DateTimeOffset.UtcNow, State = ServerState.Stopped
-            });
-            await db.SaveChangesAsync();
-        }
-        await using (var db = await console.CreateDbContextAsync()) await db.Database.EnsureCreatedAsync();
+        var (options, paths) = TestSupport.CreatePaths(_root);
+        var (state, console, serverId) = await TestSupport.CreateServerDatabasesAsync(paths, ServerKind.Paper, "1.21.1", "Paper");
         Directory.CreateDirectory(Path.Combine(paths.Instance(serverId), "plugins"));
         var handler = new Handler();
         var downloads = new ValidatedDownloadClient(new StubHttpClientFactory(handler));
@@ -636,43 +615,17 @@ public sealed class PluginPlatformPreferenceTests : IDisposable
 
     private static (OperationQueue Queue, ModrinthModInstallerService Installer) Installer(Fixture fixture)
     {
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSignalR();
-        var provider = services.BuildServiceProvider();
-        var queue = new OperationQueue(
-            provider, fixture.State, provider.GetRequiredService<IHubContext<PanelHub>>(),
-            new SessionAudience(), new TestApplicationLifetime(), NullLogger<OperationQueue>.Instance);
-        var console = new ConsoleService(
-            fixture.Console, fixture.State, provider.GetRequiredService<IHubContext<PanelHub>>(),
-            new SessionAudience(), Options.Create(fixture.Options), NullLogger<ConsoleService>.Instance);
+        var (_, queue, console) = TestSupport.CreateQueueAndConsole(fixture.State, fixture.Console, fixture.Options);
         return (queue, new ModrinthModInstallerService(
             fixture.Paths, fixture.Modrinth, fixture.Downloads, queue, new AsyncKeyedLock(), fixture.State,
-            new StoppedProcessStatus(), console, fixture.Metadata, null, fixture.Index));
+            new FixedProcessStatus(), console, fixture.Metadata, null, fixture.Index));
     }
 
-    private static async Task<JobDto> WaitForJobAsync(OperationQueue queue, Guid jobId)
-    {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            var job = await queue.GetAsync(jobId, CancellationToken.None);
-            if (job is not null && OperationQueue.IsTerminal(job.State)) return job;
-            await Task.Delay(25);
-        }
-        throw new TimeoutException("The Modrinth job did not finish.");
-    }
+    private static Task<JobDto> WaitForJobAsync(OperationQueue queue, Guid jobId) => TestSupport.WaitForJobAsync(queue, jobId);
 
-    private static byte[] Jar(string pluginYml)
-    {
-        using var buffer = new MemoryStream();
-        using (var archive = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
-        using (var writer = new StreamWriter(archive.CreateEntry("plugin.yml").Open()))
-            writer.Write(pluginYml);
-        return buffer.ToArray();
-    }
+    private static byte[] Jar(string pluginYml) => TestArchives.CreateTextZipBytes(("plugin.yml", pluginYml));
 
-    private static string Sha512(byte[] bytes) => Convert.ToHexString(SHA512.HashData(bytes)).ToLowerInvariant();
+    private static string Sha512(byte[] bytes) => TestArchives.Sha512Hex(bytes);
 
     private static string Version(string id, string number, string fileName, byte[] bytes, string published, params string[] loaders) => $$"""
         {
@@ -764,40 +717,5 @@ public sealed class PluginPlatformPreferenceTests : IDisposable
         return query is null ? null : JsonSerializer.Deserialize<string[]>(query)?.SingleOrDefault();
     }
 
-    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
-    }
-
-    private sealed class StateFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
-        public Task<StateDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) => Task.FromResult(CreateDbContext());
-    }
-
-    private sealed class ConsoleFactory(DbContextOptions<ConsoleDbContext> options) : IDbContextFactory<ConsoleDbContext>
-    {
-        public ConsoleDbContext CreateDbContext() => new(options);
-        public Task<ConsoleDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) => Task.FromResult(CreateDbContext());
-    }
-
-    private sealed class StoppedProcessStatus : IServerProcessStatus
-    {
-        public bool IsRunning(Guid id) => false;
-    }
-
-    private sealed class TestApplicationLifetime : IHostApplicationLifetime
-    {
-        private readonly CancellationTokenSource _stopping = new();
-        public CancellationToken ApplicationStarted => CancellationToken.None;
-        public CancellationToken ApplicationStopping => _stopping.Token;
-        public CancellationToken ApplicationStopped => CancellationToken.None;
-        public void StopApplication() => _stopping.Cancel();
-    }
-
-    public void Dispose()
-    {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
-    }
+    public void Dispose() => TestSupport.CleanupDirectory(_root);
 }

@@ -5,13 +5,14 @@ import { Badge, Banner, Button, Checkbox, Input, InputArea, Label, Select, Tabs 
 import { AlertCircleFilledIcon, AlertTriangleFilledIcon, ChevronDownIcon, CopyIcon, InfoCircleFilledIcon, KeyIcon, RefreshIcon, SparklesIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import { toast } from "@/lib/toast"
-import type {
-  GateClassicConfigurationDto,
-  GateConfigurationWriteDto,
-  GateForwardingMode,
-  GateMode,
-  GateStatusDto,
-  ServerSummaryDto,
+import {
+  gateWriteDraft,
+  type GateClassicConfigurationDto,
+  type GateConfigurationWriteDto,
+  type GateForwardingMode,
+  type GateMode,
+  type GateStatusDto,
+  type ServerSummaryDto,
 } from "@/lib/contracts"
 import { FieldLabel, SegmentedControl, SwitchField } from "@/components/controls"
 import { ErrorBanner, SectionSkeleton } from "@/components/feedback"
@@ -21,28 +22,92 @@ import { MotdEditor } from "@/components/motd-editor"
 import { Page } from "@/components/page"
 import { Section } from "@/components/section"
 
+type KeysOf<V> = { [K in keyof GateClassicConfigurationDto]-?: GateClassicConfigurationDto[K] extends V ? K : never }[keyof GateClassicConfigurationDto]
+type Option = { value: string; label: string }
+
+type ClassicField =
+  | { kind: "bool"; key: KeysOf<boolean>; id: string; label: string; description: string }
+  | { kind: "text"; key: KeysOf<string | null | undefined>; id: string; label: string; description: string; placeholder?: string; nullable?: boolean }
+  | { kind: "number"; key: KeysOf<number>; id: string; label: string; description: string; min?: number; max?: number; step?: number }
+  | { kind: "select"; key: KeysOf<string>; label: string; description: string; options: readonly Option[] }
+  | { kind: "lines"; key: KeysOf<string[]>; id: string; label: string; description: string; rows: number; hint: string }
+  | { kind: "textarea"; key: KeysOf<string>; id: string; label: string; description: string; rows: number; mono?: boolean; hint?: string }
+
 const classicTabs = ["players", "status", "compatibility", "network"]
+const forwardingKinds: GateForwardingMode[] = ["Velocity", "BungeeGuard", "Legacy", "None"]
+const viaModes: readonly Option[] = [{ value: "subprocess", label: "Subprocess" }, { value: "embedded", label: "Embedded" }]
+const managedEngines: readonly Option[] = [{ value: "geyserlite", label: "Geyserlite" }, { value: "java", label: "Java Geyser Standalone" }]
+
+const authDetailFields: readonly ClassicField[] = [
+  { kind: "text", key: "sessionServerUrl", id: "gate-session-server", label: "Session server URL", description: "Optional absolute HTTP(S) hasJoined endpoint for a Mojang-compatible authentication service. Leave empty to use Gate’s default.", placeholder: "Default Mojang session server", nullable: true },
+  { kind: "bool", key: "onlineModeKickExistingPlayers", id: "gate-kick-existing", label: "Kick duplicate existing players", description: "Allow a newly authenticated premium account to replace an existing connection using the same player name." },
+  { kind: "bool", key: "shouldPreventClientProxyConnections", id: "gate-prevent-client-proxies", label: "Prevent client proxy connections", description: "Send the connecting player IP to Mojang during authentication for proxy-prevention checks. This can reject users connecting through privacy services." },
+]
+
+const playerCommandFields: readonly ClassicField[] = [
+  { kind: "bool", key: "bungeePluginChannelEnabled", id: "gate-bungee-channel", label: "Bungee plugin channel", description: "Expose BungeeCord-compatible plugin messaging to backends. Disable this when backend servers are not fully trusted." },
+  { kind: "bool", key: "builtinCommands", id: "gate-builtins", label: "Built-in commands", description: "Enable Gate’s built-in proxy commands, including server switching in Classic mode." },
+  { kind: "bool", key: "requireBuiltinCommandPermissions", id: "gate-command-permissions", label: "Require command permissions", description: "Require explicit permission checks before players can use Gate’s built-in commands." },
+  { kind: "bool", key: "announceProxyCommands", id: "gate-announce-commands", label: "Announce proxy commands", description: "Declare Gate’s proxy commands to Minecraft 1.13+ clients so they appear in command suggestions." },
+]
+
+const viaOverridePairs: ReadonlyArray<readonly ClassicField[]> = [
+  [
+    { kind: "text", key: "viaBind", id: "gate-via-bind", label: "Internal bind", description: "Internal host and port used by ViaLite subprocess mode. Port 0 lets the operating system select an available loopback port.", placeholder: "127.0.0.1:0", nullable: true },
+    { kind: "text", key: "viaVersion", id: "gate-via-version", label: "Artifact version", description: "Pin a specific ViaLite artifact version. Leave empty to use the latest compatible version selected by Gate.", placeholder: "Latest compatible", nullable: true },
+  ],
+  [
+    { kind: "text", key: "viaLibraryPath", id: "gate-via-library", label: "Library override", description: "Load ViaLite from this local shared-library path instead of Gate’s managed artifact.", placeholder: "/opt/vialite/libvialite.so", nullable: true },
+    { kind: "text", key: "viaBinaryPath", id: "gate-via-binary", label: "Binary override", description: "Run ViaLite from this local executable path instead of Gate’s managed artifact.", placeholder: "/opt/vialite/vialite", nullable: true },
+  ],
+]
+
+const bedrockCoreFields: readonly ClassicField[] = [
+  { kind: "text", key: "bedrockGeyserListenAddress", id: "gate-geyser-listen", label: "Geyser listen address", description: "Host and port where Gate expects the Geyser connection. This must be reachable from the Gate process.", placeholder: "localhost:25567" },
+  { kind: "text", key: "bedrockUsernameFormat", id: "gate-bedrock-username", label: "Username format", description: "Template used to distinguish Bedrock player names. It must include %s, which Gate replaces with the original username.", placeholder: "_%s" },
+  { kind: "text", key: "bedrockFloodgateKeyPath", id: "gate-floodgate-key", label: "Floodgate key path", description: "Path to this Gate instance’s Floodgate public key, relative to the instance unless an absolute path is supplied.", placeholder: "floodgate.pem" },
+]
+
+const geyserliteOverridePairs: ReadonlyArray<readonly ClassicField[]> = [
+  [
+    { kind: "text", key: "bedrockManagedLibraryPath", id: "gate-geyserlite-library", label: "Geyserlite library override", description: "Load Geyserlite from this local shared-library path instead of Gate’s managed artifact.", placeholder: "Optional shared library", nullable: true },
+    { kind: "text", key: "bedrockManagedBinaryPath", id: "gate-geyserlite-binary", label: "Geyserlite binary override", description: "Run Geyserlite from this local executable path instead of Gate’s managed artifact.", placeholder: "Optional executable", nullable: true },
+  ],
+  [
+    { kind: "text", key: "bedrockManagedMirror", id: "gate-geyserlite-mirror", label: "Geyserlite mirror", description: "Optional alternate release mirror used for managed Geyserlite artifacts.", placeholder: "Optional release mirror", nullable: true },
+    { kind: "text", key: "bedrockManagedVersion", id: "gate-geyserlite-version", label: "Geyserlite version", description: "Pin a specific Geyserlite artifact version. Leave empty to use Gate’s latest compatible version.", placeholder: "Latest compatible", nullable: true },
+  ],
+]
+
+const timeoutFields: readonly ClassicField[] = [
+  { kind: "text", key: "connectionTimeout", id: "gate-connect-timeout", label: "Connection timeout", description: "Maximum time Gate waits while opening a backend connection. Use a Go-style duration such as 5s or 500ms.", placeholder: "5s" },
+  { kind: "text", key: "readTimeout", id: "gate-read-timeout", label: "Read timeout", description: "Maximum idle read time for a network connection before Gate considers it unresponsive. Use a Go-style duration such as 30s.", placeholder: "30s" },
+]
+
+const packetRateFields: readonly ClassicField[] = [
+  { kind: "text", key: "packetLimiterInterval", id: "gate-packet-window", label: "Packet window", description: "Time window used to measure each player connection’s packet and byte rate.", placeholder: "7s" },
+  { kind: "number", key: "packetsPerSecond", id: "gate-packet-rate", label: "Packets per second", description: "Maximum average packets per second per connection. Use zero or a negative value to disable this limiter." },
+  { kind: "number", key: "bytesPerSecond", id: "gate-byte-rate", label: "Bytes per second", description: "Maximum average bytes per second per connection. Use zero or a negative value to disable this limiter." },
+]
+
+const compressionFields: readonly ClassicField[] = [
+  { kind: "number", key: "compressionThreshold", id: "gate-compression-threshold", label: "Compression threshold", description: "Compress Java packets at or above this size in bytes. Use -1 to disable packet compression.", min: -1 },
+  { kind: "number", key: "compressionLevel", id: "gate-compression-level", label: "Compression level", description: "Zlib compression level from 0 to 9. Use -1 to let Gate’s compression library choose its default.", min: -1, max: 9 },
+]
+
+const diagnosticFields: readonly ClassicField[] = [
+  { kind: "bool", key: "debug", id: "gate-debug", label: "Debug logging", description: "Write detailed troubleshooting information to the Gate console. This substantially increases log volume." },
+  { kind: "bool", key: "logPingRequests", id: "gate-log-pings", label: "Log ping requests", description: "Write every multiplayer server-list ping to Gate’s log. This can create substantial log volume on public servers." },
+  { kind: "textarea", key: "shutdownReason", id: "gate-shutdown-reason", label: "Shutdown reason", description: "Message sent to connected players when this Gate instance shuts down or restarts.", rows: 3 },
+]
 
 export function GateProxyPage() {
   const { serverId = "" } = useParams()
   const [tab, setTab] = useState("general")
-  const gate = useQuery({
-    queryKey: ["gate", serverId],
-    queryFn: () => api.gate(serverId),
-    refetchInterval: 5_000,
-  })
-  const server = useQuery({
-    queryKey: ["server", serverId],
-    queryFn: () => api.server(serverId),
-    refetchInterval: 5_000,
-  })
+  const gate = useQuery({ queryKey: ["gate", serverId], queryFn: () => api.gate(serverId), refetchInterval: 5_000 })
+  const server = useQuery({ queryKey: ["server", serverId], queryFn: () => api.server(serverId), refetchInterval: 5_000 })
   if (gate.isLoading || server.isLoading)
-    return (
-      <Page title="Gate settings" size="narrow">
-        <SectionSkeleton rows={4} />
-        <SectionSkeleton rows={3} />
-      </Page>
-    )
+    return <Page title="Gate settings" size="narrow"><SectionSkeleton rows={4} /><SectionSkeleton rows={3} /></Page>
   if (!gate.data || !server.data)
     return (
       <Page title="Gate settings" size="narrow">
@@ -53,53 +118,15 @@ export function GateProxyPage() {
         />
       </Page>
     )
-  return (
-    <GateSettings
-      key={gate.data.configuration.revision}
-      gate={gate.data}
-      server={server.data}
-      tab={tab}
-      setTab={setTab}
-    />
-  )
+  return <GateSettings key={gate.data.configuration.revision} gate={gate.data} server={server.data} tab={tab} setTab={setTab} />
 }
 
-function GateSettings({
-  gate,
-  server,
-  tab,
-  setTab,
-}: {
-  gate: GateStatusDto
-  server: ServerSummaryDto
-  tab: string
-  setTab: (value: string) => void
-}) {
+function GateSettings({ gate, server, tab, setTab }: { gate: GateStatusDto; server: ServerSummaryDto; tab: string; setTab: (value: string) => void }) {
   const queryClient = useQueryClient()
   const [selectedVersion, setSelectedVersion] = useState("")
-  const versions = useQuery({
-    queryKey: ["gate-versions"],
-    queryFn: api.gateVersions,
-  })
-  const targetVersion = versions.data?.includes(selectedVersion)
-    ? selectedVersion
-    : (versions.data?.[0] ?? "")
-  const [form, setForm] = useState<GateConfigurationWriteDto>({
-    expectedRevision: gate.configuration.revision,
-    memoryMb: gate.configuration.memoryMb ?? server.memoryMb,
-    mode: gate.configuration.mode,
-    defaultServerId: gate.configuration.defaultServerId ?? null,
-    defaultExternalBackendId:
-      gate.configuration.defaultExternalBackendId ?? null,
-    backendServerIds: gate.configuration.backendServerIds,
-    backendHostnames: gate.configuration.backendHostnames,
-    externalBackends: gate.configuration.externalBackends ?? [],
-    classicForwardingMode: gate.configuration.classicForwardingMode,
-    listenerPort: gate.configuration.listenerPort,
-    startOnBoot: gate.configuration.startOnBoot,
-    crashRecovery: gate.configuration.crashRecovery,
-    classic: gate.configuration.classic,
-  })
+  const versions = useQuery({ queryKey: ["gate-versions"], queryFn: api.gateVersions })
+  const targetVersion = versions.data?.includes(selectedVersion) ? selectedVersion : (versions.data?.[0] ?? "")
+  const [form, setForm] = useState<GateConfigurationWriteDto>(() => gateWriteDraft(gate, { memoryMb: server.memoryMb }))
   const save = useMutation({
     mutationFn: () => api.saveGate(server.id, form),
     onSuccess: (value) => {
@@ -112,49 +139,20 @@ function GateSettings({
   })
   const update = useMutation({
     mutationFn: () => api.updateGate(server.id, true, targetVersion),
-    onSuccess: (job) =>
-      toast("Gate version change queued", {
-        description: `Follow job ${job.id.slice(0, 8)} in Activity.`,
-      }),
+    onSuccess: (job) => toast("Gate version change queued", { description: `Follow job ${job.id.slice(0, 8)} in Activity.` }),
     onError: (error) => toast.error(error.message),
   })
-  const activeConnections = Math.max(
-    gate.runtime.activeConnections,
-    gate.runtime.onlinePlayers
-  )
-  const setValue = <K extends keyof GateConfigurationWriteDto>(
-    key: K,
-    value: GateConfigurationWriteDto[K]
-  ) => setForm((current) => ({ ...current, [key]: value }))
-  const setClassic = <K extends keyof GateClassicConfigurationDto>(
-    key: K,
-    value: GateClassicConfigurationDto[K]
-  ) =>
-    setForm((current) => ({
-      ...current,
-      classic: { ...current.classic, [key]: value },
-    }))
-  const applyPhase = gate.configuration.lastApplyError ? "failed"
-    : gate.configuration.configurationDirty ? "pending" : "applied"
+  const activeConnections = Math.max(gate.runtime.activeConnections, gate.runtime.onlinePlayers)
+  const setValue = <K extends keyof GateConfigurationWriteDto>(key: K, value: GateConfigurationWriteDto[K]) =>
+    setForm((current) => ({ ...current, [key]: value }))
+  const setClassic: SetClassic = (key, value) =>
+    setForm((current) => ({ ...current, classic: { ...current.classic, [key]: value } }))
+  const applyPhase = gate.configuration.lastApplyError ? "failed" : gate.configuration.configurationDirty ? "pending" : "applied"
 
-  function setMode(mode: GateMode) {
-    setValue("mode", mode)
-    if (mode === "Lite") setTab("general")
-  }
-
-  const minimumMemoryMb =
-    form.mode === "Lite"
-      ? 256
-      : 256 +
-        (form.classic.viaEnabled ? 512 : 0) +
-        (form.classic.bedrockEnabled && form.classic.bedrockManagedEnabled
-          ? 768
-          : 0)
-  const memoryValid =
-    Number.isInteger(form.memoryMb) &&
-    form.memoryMb! >= minimumMemoryMb &&
-    form.memoryMb! <= 1_048_576 &&
-    form.memoryMb! % 64 === 0
+  const minimumMemoryMb = form.mode === "Lite"
+    ? 256
+    : 256 + (form.classic.viaEnabled ? 512 : 0) + (form.classic.bedrockEnabled && form.classic.bedrockManagedEnabled ? 768 : 0)
+  const memoryValid = Number.isInteger(form.memoryMb) && form.memoryMb! >= minimumMemoryMb && form.memoryMb! <= 1_048_576 && form.memoryMb! % 64 === 0
   const activeTab = form.mode === "Lite" && classicTabs.includes(tab) ? "general" : tab
   const tabs = [
     { value: "general", label: "General" },
@@ -166,6 +164,7 @@ function GateSettings({
     ] : []),
     { value: "maintenance", label: "Maintenance" },
   ]
+  const featureProps: GateFeatureProps = { serverId: server.id, serverName: server.name, gate, form, setValue, setClassic }
 
   return (
     <Page
@@ -205,10 +204,12 @@ function GateSettings({
             <div className="flex flex-col gap-5">
               <div className="flex flex-col gap-2">
                 <Label>Proxy mode</Label>
-                <SegmentedControl aria-label="Proxy mode" value={form.mode} onValueChange={(values) => values[0] && setMode(values[0] as GateMode)} options={[
-                  { value: "Lite", label: "Lite" },
-                  { value: "Classic", label: "Classic" },
-                ]} />
+                <SegmentedControl aria-label="Proxy mode" value={form.mode} onValueChange={(values) => {
+                  const next = values[0] as GateMode | undefined
+                  if (!next) return
+                  setValue("mode", next)
+                  if (next === "Lite") setTab("general")
+                }} options={[{ value: "Lite", label: "Lite" }, { value: "Classic", label: "Classic" }]} />
                 <p className="text-sm text-kumo-subtle">Lite routes players transparently to backends. Classic adds player authentication, server switching, a custom server list, and cross-play.</p>
               </div>
               <Input
@@ -240,33 +241,16 @@ function GateSettings({
                 error={memoryValid ? undefined : `Enter at least ${minimumMemoryMb} MiB in steps of 64 MiB.`}
                 description={`Total RAM for Gate and its child processes. Minimum for the selected components: ${minimumMemoryMb} MiB. Stop Gate to change this limit.`}
               />
-              <BooleanField
-                id="gate-start-on-boot"
-                label="Start on boot"
-                description="Start this Gate server automatically when the host boots."
-                value={Boolean(form.startOnBoot)}
-                onChange={(value) => setValue("startOnBoot", value)}
-              />
-              <BooleanField
-                id="gate-crash-recovery"
-                label="Crash recovery"
-                description="Restart Gate automatically if it crashes."
-                value={Boolean(form.crashRecovery)}
-                onChange={(value) => setValue("crashRecovery", value)}
-              />
+              <SwitchField id="gate-start-on-boot" label="Start on boot" tooltip="Start this Gate server automatically when the host boots." checked={Boolean(form.startOnBoot)} onCheckedChange={(value) => setValue("startOnBoot", value)} />
+              <SwitchField id="gate-crash-recovery" label="Crash recovery" tooltip="Restart Gate automatically if it crashes." checked={Boolean(form.crashRecovery)} onCheckedChange={(value) => setValue("crashRecovery", value)} />
             </div>
           </Section>
           <GateBackendChecks serverId={server.id} form={form} />
         </>}
-        <GateFeatureSettings
-          tab={activeTab}
-          serverId={server.id}
-          serverName={server.name}
-          gate={gate}
-          form={form}
-          setValue={setValue}
-          setClassic={setClassic}
-        />
+        {activeTab === "players" && <div className="flex flex-col gap-6"><PlayerSettings {...featureProps} /></div>}
+        {activeTab === "status" && <div className="flex flex-col gap-6"><ServerListSettings {...featureProps} /></div>}
+        {activeTab === "compatibility" && <div className="flex flex-col gap-6"><CompatibilitySettings {...featureProps} /></div>}
+        {activeTab === "network" && <div className="flex flex-col gap-6"><NetworkSettings {...featureProps} /></div>}
         {activeTab === "maintenance" && <>
           <Section title="Gate version" description={`Installed version: ${gate.installation.version ?? server.version}. Choose a stable release to upgrade or downgrade.`}>
             <div className="flex flex-col gap-4">
@@ -291,628 +275,161 @@ function GateSettings({
               />
             </div>
           </Section>
-          {form.mode === "Classic" && <GateDiagnostics classic={form.classic} setClassic={setClassic} />}
+          {form.mode === "Classic" && (
+            <Section title="Logs and shutdown" description="Choose what Gate logs and what players see when it stops.">
+              <ClassicFields fields={diagnosticFields} classic={form.classic} setClassic={setClassic} />
+            </Section>
+          )}
         </>}
       </div>
     </Page>
   )
 }
 
+type SetClassic = <K extends keyof GateClassicConfigurationDto>(key: K, value: GateClassicConfigurationDto[K]) => void
 type GateFeatureProps = {
-  tab?: string
   serverId: string
   serverName: string
   gate: GateStatusDto
   form: GateConfigurationWriteDto
-  setValue: <K extends keyof GateConfigurationWriteDto>(
-    key: K,
-    value: GateConfigurationWriteDto[K]
-  ) => void
-  setClassic: <K extends keyof GateClassicConfigurationDto>(
-    key: K,
-    value: GateClassicConfigurationDto[K]
-  ) => void
+  setValue: <K extends keyof GateConfigurationWriteDto>(key: K, value: GateConfigurationWriteDto[K]) => void
+  setClassic: SetClassic
 }
 
-function GateFeatureSettings({ tab, ...props }: GateFeatureProps) {
-  return (
-    <>
-      {tab === "players" && <div className="flex flex-col gap-6">
-        <PlayerSettings {...props} />
-      </div>}
-      {tab === "status" && <div className="flex flex-col gap-6">
-        <ServerListSettings {...props} />
-      </div>}
-      {tab === "compatibility" && <div className="flex flex-col gap-6">
-        <CompatibilitySettings {...props} />
-      </div>}
-      {tab === "network" && <div className="flex flex-col gap-6">
-        <NetworkSettings {...props} />
-      </div>}
-    </>
-  )
-}
-
-function PlayerSettings({
-  serverId,
-  gate,
-  form,
-  setValue,
-  setClassic,
-}: GateFeatureProps) {
-  const classic = form.classic
-  const forwardingKinds: GateForwardingMode[] = [
-    "Velocity",
-    "BungeeGuard",
-    "Legacy",
-    "None",
-  ]
+function PlayerSettings({ serverId, gate, form, setValue, setClassic }: GateFeatureProps) {
+  const { classic } = form
   return (
     <>
       <Section title="Forwarding and authentication" description="Choose how Gate authenticates players and securely forwards their identity to backends.">
-          <div className="flex flex-col gap-5">
-            <div className="flex flex-col gap-2">
-              <SettingLabel
-                label="Forwarding mode"
-                description="Velocity is recommended for compatible networks. BungeeGuard uses its own shared secret, Legacy has weaker identity guarantees, and None does not forward Java player identity."
-              />
-              <SegmentedControl
-                aria-label="Forwarding mode"
-                value={form.classicForwardingMode}
-                onValueChange={(values) => values[0] && setValue("classicForwardingMode", values[0] as GateForwardingMode)}
-                options={forwardingKinds.map((kind) => ({ value: kind, label: kind }))}
-              />
-            </div>
-            <SecretControls
-              serverId={serverId}
-              kind={
-                form.classicForwardingMode === "BungeeGuard"
-                  ? "bungeeguard"
-                  : "velocity"
-              }
-              enabled={
-                form.classicForwardingMode === "Velocity" ||
-                form.classicForwardingMode === "BungeeGuard"
-              }
-              hasSecret={
-                form.classicForwardingMode === "BungeeGuard"
-                  ? gate.configuration.hasBungeeGuardSecret
-                  : gate.configuration.hasVelocitySecret
-              }
-            />
-            <BooleanField
-              id="gate-online-mode"
-              label="Online mode"
-              description="Authenticate Java players with Mojang before they enter the proxy. Keep this enabled for public premium servers."
-              value={classic.onlineMode}
-              onChange={(value) => setClassic("onlineMode", value)}
-            />
-            <BooleanField
-              id="gate-key-auth"
-              label="Force key authentication"
-              description="Enforce the player public-key security standard introduced in Minecraft 1.19."
-              value={classic.forceKeyAuthentication}
-              onChange={(value) => setClassic("forceKeyAuthentication", value)}
+        <div className="flex flex-col gap-5">
+          <div className="flex flex-col gap-2">
+            <FieldLabel label="Forwarding mode" help="Velocity is recommended for compatible networks. BungeeGuard uses its own shared secret, Legacy has weaker identity guarantees, and None does not forward Java player identity." />
+            <SegmentedControl
+              aria-label="Forwarding mode"
+              value={form.classicForwardingMode}
+              onValueChange={(values) => values[0] && setValue("classicForwardingMode", values[0] as GateForwardingMode)}
+              options={forwardingKinds.map((kind) => ({ value: kind, label: kind }))}
             />
           </div>
-        </Section>
-      <AdvancedSettings
-        title="Authentication details"
-        description="Duplicate logins, session services, and client proxy checks."
-      >
-        <div className="flex flex-col gap-5">
-          <TextField
-            id="gate-session-server"
-            label="Session server URL"
-            description="Optional absolute HTTP(S) hasJoined endpoint for a Mojang-compatible authentication service. Leave empty to use Gate’s default."
-            value={classic.sessionServerUrl ?? ""}
-            placeholder="Default Mojang session server"
-            onChange={(value) => setClassic("sessionServerUrl", value || null)}
+          <SecretControls
+            serverId={serverId}
+            kind={form.classicForwardingMode === "BungeeGuard" ? "bungeeguard" : "velocity"}
+            enabled={form.classicForwardingMode === "Velocity" || form.classicForwardingMode === "BungeeGuard"}
+            hasSecret={form.classicForwardingMode === "BungeeGuard" ? gate.configuration.hasBungeeGuardSecret : gate.configuration.hasVelocitySecret}
           />
-          <BooleanField
-            id="gate-kick-existing"
-            label="Kick duplicate existing players"
-            description="Allow a newly authenticated premium account to replace an existing connection using the same player name."
-            value={classic.onlineModeKickExistingPlayers}
-            onChange={(value) =>
-              setClassic("onlineModeKickExistingPlayers", value)
-            }
-          />
-          <BooleanField
-            id="gate-prevent-client-proxies"
-            label="Prevent client proxy connections"
-            description="Send the connecting player IP to Mojang during authentication for proxy-prevention checks. This can reject users connecting through privacy services."
-            value={classic.shouldPreventClientProxyConnections}
-            onChange={(value) =>
-              setClassic("shouldPreventClientProxyConnections", value)
-            }
-          />
+          <ClassicFields fields={[
+            { kind: "bool", key: "onlineMode", id: "gate-online-mode", label: "Online mode", description: "Authenticate Java players with Mojang before they enter the proxy. Keep this enabled for public premium servers." },
+            { kind: "bool", key: "forceKeyAuthentication", id: "gate-key-auth", label: "Force key authentication", description: "Enforce the player public-key security standard introduced in Minecraft 1.19." },
+          ]} classic={classic} setClassic={setClassic} />
         </div>
+      </Section>
+      <AdvancedSettings title="Authentication details" description="Duplicate logins, session services, and client proxy checks.">
+        <ClassicFields fields={authDetailFields} classic={classic} setClassic={setClassic} />
       </AdvancedSettings>
       <Section title="Player commands" description="Control server switching, command permissions, and backend plugin messages.">
-          <div className="flex flex-col gap-5">
-            <BooleanField
-              id="gate-bungee-channel"
-              label="Bungee plugin channel"
-              description="Expose BungeeCord-compatible plugin messaging to backends. Disable this when backend servers are not fully trusted."
-              value={classic.bungeePluginChannelEnabled}
-              onChange={(value) =>
-                setClassic("bungeePluginChannelEnabled", value)
-              }
-            />
-            <BooleanField
-              id="gate-builtins"
-              label="Built-in commands"
-              description="Enable Gate’s built-in proxy commands, including server switching in Classic mode."
-              value={classic.builtinCommands}
-              onChange={(value) => setClassic("builtinCommands", value)}
-            />
-            <BooleanField
-              id="gate-command-permissions"
-              label="Require command permissions"
-              description="Require explicit permission checks before players can use Gate’s built-in commands."
-              value={classic.requireBuiltinCommandPermissions}
-              onChange={(value) =>
-                setClassic("requireBuiltinCommandPermissions", value)
-              }
-            />
-            <BooleanField
-              id="gate-announce-commands"
-              label="Announce proxy commands"
-              description="Declare Gate’s proxy commands to Minecraft 1.13+ clients so they appear in command suggestions."
-              value={classic.announceProxyCommands}
-              onChange={(value) => setClassic("announceProxyCommands", value)}
-            />
-          </div>
-        </Section>
+        <ClassicFields fields={playerCommandFields} classic={classic} setClassic={setClassic} />
+      </Section>
       <GateBackendChecks serverId={serverId} form={form} />
     </>
   )
 }
 
-function ServerListSettings({
-  serverName,
-  form,
-  setClassic,
-}: GateFeatureProps) {
-  const classic = form.classic
+function ServerListSettings({ serverName, form, setClassic }: GateFeatureProps) {
+  const { classic } = form
   return (
     <>
       <Section title="Server list appearance" description="Choose what Java players see in their multiplayer server list.">
-          <div className="flex flex-col gap-5">
-            <MotdEditor
-              value={classic.motd}
-              serverName={serverName}
-              onChange={(value) => setClassic("motd", value)}
-            />
-            <div className="grid gap-4 @xl/section:grid-cols-2">
-              <NumberField
-                id="gate-show-max"
-                label="Displayed maximum players"
-                description="The capacity advertised in the multiplayer list. This is cosmetic and does not enforce a player limit."
-                value={classic.showMaxPlayers}
-                min={0}
-                onChange={(value) => setClassic("showMaxPlayers", value)}
-              />
-              <TextField
-                id="gate-favicon"
-                label="Favicon path or data URL"
-                description="A 64×64 server-list image, supplied as a local path or PNG data URL. Leave empty to use Gate’s built-in icon."
-                value={classic.favicon ?? ""}
-                placeholder="server-icon.png or data:image/png;base64,…"
-                onChange={(value) => setClassic("favicon", value || null)}
-              />
-            </div>
-            <div className="grid gap-4 @xl/section:grid-cols-2">
-              <BooleanField
-                id="gate-announce-forge"
-                label="Announce Forge compatibility"
-                description="Present Gate as Forge/FML-compatible in Java server-list status responses."
-                value={classic.announceForge}
-                onChange={(value) => setClassic("announceForge", value)}
-              />
-            </div>
+        <div className="flex flex-col gap-5">
+          <MotdEditor value={classic.motd} serverName={serverName} onChange={(value) => setClassic("motd", value)} />
+          <ClassicFields className="grid gap-4 @xl/section:grid-cols-2" fields={[
+            { kind: "number", key: "showMaxPlayers", id: "gate-show-max", label: "Displayed maximum players", description: "The capacity advertised in the multiplayer list. This is cosmetic and does not enforce a player limit.", min: 0 },
+            { kind: "text", key: "favicon", id: "gate-favicon", label: "Favicon path or data URL", description: "A 64×64 server-list image, supplied as a local path or PNG data URL. Leave empty to use Gate’s built-in icon.", placeholder: "server-icon.png or data:image/png;base64,…", nullable: true },
+          ]} classic={classic} setClassic={setClassic} />
+          <div className="grid gap-4 @xl/section:grid-cols-2">
+            <ClassicFieldItem field={{ kind: "bool", key: "announceForge", id: "gate-announce-forge", label: "Announce Forge compatibility", description: "Present Gate as Forge/FML-compatible in Java server-list status responses." }} classic={classic} setClassic={setClassic} />
           </div>
-        </Section>
+        </div>
+      </Section>
       <Section title="Query service" description="Share server status with external lists and monitoring tools over UDP.">
-          <div className="flex flex-col gap-5">
-            <BooleanField
-              id="gate-query-enabled"
-              label="Enable GameSpy query"
-              description="Answer Minecraft GameSpy 4 status queries over UDP for external server-list and monitoring tools."
-              value={classic.queryEnabled}
-              onChange={(value) => setClassic("queryEnabled", value)}
-            />
-            {classic.queryEnabled && (
-              <BooleanField
-                id="gate-query-plugins"
-                label="Show plugins in query"
-                description="Include the proxy’s plugin information in query responses. Disable this to expose less implementation detail."
-                value={classic.queryShowPlugins}
-                onChange={(value) => setClassic("queryShowPlugins", value)}
-              />
-            )}
-            {classic.queryEnabled && (
-              <NumberField
-                id="gate-query-port"
-                label="Query UDP port"
-                description="The local UDP port used by the GameSpy query listener. Ensure the host firewall allows it if external tools need access."
-                value={classic.queryPort}
-                min={1}
-                max={65535}
-                onChange={(value) => setClassic("queryPort", value)}
-              />
-            )}
-          </div>
-        </Section>
+        <ClassicFields fields={[
+          { kind: "bool", key: "queryEnabled", id: "gate-query-enabled", label: "Enable GameSpy query", description: "Answer Minecraft GameSpy 4 status queries over UDP for external server-list and monitoring tools." },
+          ...(classic.queryEnabled ? [
+            { kind: "bool", key: "queryShowPlugins", id: "gate-query-plugins", label: "Show plugins in query", description: "Include the proxy’s plugin information in query responses. Disable this to expose less implementation detail." },
+            { kind: "number", key: "queryPort", id: "gate-query-port", label: "Query UDP port", description: "The local UDP port used by the GameSpy query listener. Ensure the host firewall allows it if external tools need access.", min: 1, max: 65535 },
+          ] as const : []),
+        ]} classic={classic} setClassic={setClassic} />
+      </Section>
     </>
   )
 }
 
 function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
-  const classic = form.classic
-  const viaModes = [
-    { value: "subprocess", label: "Subprocess" },
-    { value: "embedded", label: "Embedded" },
-  ] as const
-  const managedEngines = [
-    { value: "geyserlite", label: "Geyserlite" },
-    { value: "java", label: "Java Geyser Standalone" },
-  ] as const
+  const { classic } = form
   return (
     <>
       <Section title="Java versions" description="Let Java clients join backends running a different supported Minecraft version.">
-          <div className="flex flex-col gap-5">
-            
-            <BooleanField
-              id="gate-via-enabled"
-              label="Via protocol translation"
-              description="Start ViaLite so Java clients and backends on different supported protocol versions can communicate. A Gate restart is required after changing this."
-              value={classic.viaEnabled}
-              onChange={(value) => setClassic("viaEnabled", value)}
-            />
-            {classic.viaEnabled && (
-              <SelectField
-                label="Via mode"
-                description="Subprocess is the recommended mode and supports dynamically registered backends. Embedded loads ViaLite into the Gate process."
-                value={classic.viaMode}
-                options={viaModes}
-                onChange={(value) => setClassic("viaMode", value)}
-              />
-            )}
-          </div>
-        </Section>
+        <ClassicFields fields={[
+          { kind: "bool", key: "viaEnabled", id: "gate-via-enabled", label: "Via protocol translation", description: "Start ViaLite so Java clients and backends on different supported protocol versions can communicate. A Gate restart is required after changing this." },
+          ...(classic.viaEnabled ? [{ kind: "select", key: "viaMode", label: "Via mode", description: "Subprocess is the recommended mode and supports dynamically registered backends. Embedded loads ViaLite into the Gate process.", options: viaModes } as const] : []),
+        ]} classic={classic} setClassic={setClassic} />
+      </Section>
       {classic.viaEnabled && (
-        <AdvancedSettings
-          title="Via overrides"
-          description="Custom artifacts, downloads, and the internal listener."
-        >
+        <AdvancedSettings title="Via overrides" description="Custom artifacts, downloads, and the internal listener.">
           <div className="flex flex-col gap-5">
-            <div className="grid gap-4 @xl/section:grid-cols-2">
-              <TextField
-                id="gate-via-bind"
-                label="Internal bind"
-                description="Internal host and port used by ViaLite subprocess mode. Port 0 lets the operating system select an available loopback port."
-                value={classic.viaBind ?? ""}
-                placeholder="127.0.0.1:0"
-                onChange={(value) => setClassic("viaBind", value || null)}
-              />
-              <TextField
-                id="gate-via-version"
-                label="Artifact version"
-                description="Pin a specific ViaLite artifact version. Leave empty to use the latest compatible version selected by Gate."
-                value={classic.viaVersion ?? ""}
-                placeholder="Latest compatible"
-                onChange={(value) => setClassic("viaVersion", value || null)}
-              />
-            </div>
-            <div className="grid gap-4 @xl/section:grid-cols-2">
-              <TextField
-                id="gate-via-library"
-                label="Library override"
-                description="Load ViaLite from this local shared-library path instead of Gate’s managed artifact."
-                value={classic.viaLibraryPath ?? ""}
-                placeholder="/opt/vialite/libvialite.so"
-                onChange={(value) =>
-                  setClassic("viaLibraryPath", value || null)
-                }
-              />
-              <TextField
-                id="gate-via-binary"
-                label="Binary override"
-                description="Run ViaLite from this local executable path instead of Gate’s managed artifact."
-                value={classic.viaBinaryPath ?? ""}
-                placeholder="/opt/vialite/vialite"
-                onChange={(value) => setClassic("viaBinaryPath", value || null)}
-              />
-            </div>
-            <TextField
-              id="gate-via-mirror"
-              label="Artifact mirror"
-              description="Optional alternate release mirror used to discover and download managed ViaLite artifacts."
-              value={classic.viaMirror ?? ""}
-              placeholder="Optional release mirror"
-              onChange={(value) => setClassic("viaMirror", value || null)}
-            />
-            <BooleanField
-              id="gate-via-offline"
-              label="Via offline mode"
-              description="Disable ViaLite artifact lookups and downloads. Any configured library or binary must already exist locally."
-              value={classic.viaOffline}
-              onChange={(value) => setClassic("viaOffline", value)}
-            />
+            {viaOverridePairs.map((pair, index) => <ClassicFields key={index} className="grid gap-4 @xl/section:grid-cols-2" fields={pair} classic={classic} setClassic={setClassic} />)}
+            <ClassicFields fields={[
+              { kind: "text", key: "viaMirror", id: "gate-via-mirror", label: "Artifact mirror", description: "Optional alternate release mirror used to discover and download managed ViaLite artifacts.", placeholder: "Optional release mirror", nullable: true },
+              { kind: "bool", key: "viaOffline", id: "gate-via-offline", label: "Via offline mode", description: "Disable ViaLite artifact lookups and downloads. Any configured library or binary must already exist locally." },
+            ]} classic={classic} setClassic={setClassic} />
           </div>
         </AdvancedSettings>
       )}
       <Section title="Bedrock cross-play" description="Let Bedrock Edition players join through Geyser and Floodgate.">
-          <div className="flex flex-col gap-5">
-            
-            <BooleanField
-              id="gate-bedrock-enabled"
-              label="Bedrock cross-play"
-              description="Run or connect Geyser and Floodgate so Bedrock Edition players can join this Classic Java proxy."
-              value={classic.bedrockEnabled}
-              onChange={(value) => setClassic("bedrockEnabled", value)}
-            />
-            {classic.bedrockEnabled && (
-              <BooleanField
-                id="gate-managed-geyser"
-                label="Manage Geyser"
-                description="Let Gate start, stop, and supervise the selected Geyser implementation instead of connecting to one managed separately."
-                value={classic.bedrockManagedEnabled}
-                onChange={(value) => setClassic("bedrockManagedEnabled", value)}
-              />
-            )}
-            {classic.bedrockEnabled && classic.bedrockManagedEnabled && (
-              <>
-                <SelectField
-                  label="Managed engine"
-                  description="Geyserlite is Gate’s native managed integration. Java Geyser Standalone downloads and runs the official standalone JAR."
-                  value={classic.bedrockManagedEngine}
-                  options={managedEngines}
-                  onChange={(value) =>
-                    setClassic("bedrockManagedEngine", value)
-                  }
-                />
-                {classic.bedrockManagedEngine === "geyserlite" && (
-                  <SelectField
-                    label="Geyserlite mode"
-                    description="Subprocess isolates Geyserlite in a child process. Embedded loads its library directly into Gate."
-                    value={classic.bedrockManagedMode}
-                    options={viaModes}
-                    onChange={(value) =>
-                      setClassic("bedrockManagedMode", value)
-                    }
-                  />
-                )}
-              </>
-            )}
-            {classic.bedrockEnabled && (
-              <>
-                
-                <div className="grid gap-4 @3xl/section:grid-cols-3">
-                  <TextField
-                    id="gate-geyser-listen"
-                    label="Geyser listen address"
-                    description="Host and port where Gate expects the Geyser connection. This must be reachable from the Gate process."
-                    value={classic.bedrockGeyserListenAddress}
-                    placeholder="localhost:25567"
-                    onChange={(value) =>
-                      setClassic("bedrockGeyserListenAddress", value)
-                    }
-                  />
-                  <TextField
-                    id="gate-bedrock-username"
-                    label="Username format"
-                    description="Template used to distinguish Bedrock player names. It must include %s, which Gate replaces with the original username."
-                    value={classic.bedrockUsernameFormat}
-                    placeholder="_%s"
-                    onChange={(value) =>
-                      setClassic("bedrockUsernameFormat", value)
-                    }
-                  />
-                  <TextField
-                    id="gate-floodgate-key"
-                    label="Floodgate key path"
-                    description="Path to this Gate instance’s Floodgate public key, relative to the instance unless an absolute path is supplied."
-                    value={classic.bedrockFloodgateKeyPath}
-                    placeholder="floodgate.pem"
-                    onChange={(value) =>
-                      setClassic("bedrockFloodgateKeyPath", value)
-                    }
-                  />
-                </div>
-              </>
-            )}
-          </div>
-        </Section>
+        <div className="flex flex-col gap-5">
+          <ClassicFields fields={[
+            { kind: "bool", key: "bedrockEnabled", id: "gate-bedrock-enabled", label: "Bedrock cross-play", description: "Run or connect Geyser and Floodgate so Bedrock Edition players can join this Classic Java proxy." },
+            ...(classic.bedrockEnabled ? [{ kind: "bool", key: "bedrockManagedEnabled", id: "gate-managed-geyser", label: "Manage Geyser", description: "Let Gate start, stop, and supervise the selected Geyser implementation instead of connecting to one managed separately." } as const] : []),
+            ...(classic.bedrockEnabled && classic.bedrockManagedEnabled ? [
+              { kind: "select", key: "bedrockManagedEngine", label: "Managed engine", description: "Geyserlite is Gate’s native managed integration. Java Geyser Standalone downloads and runs the official standalone JAR.", options: managedEngines } as const,
+              ...(classic.bedrockManagedEngine === "geyserlite" ? [{ kind: "select", key: "bedrockManagedMode", label: "Geyserlite mode", description: "Subprocess isolates Geyserlite in a child process. Embedded loads its library directly into Gate.", options: viaModes } as const] : []),
+            ] : []),
+          ]} classic={classic} setClassic={setClassic} />
+          {classic.bedrockEnabled && <ClassicFields className="grid gap-4 @3xl/section:grid-cols-3" fields={bedrockCoreFields} classic={classic} setClassic={setClassic} />}
+        </div>
+      </Section>
       {classic.bedrockEnabled && (
-        <AdvancedSettings
-          title="Bedrock overrides"
-          description="Managed artifacts, Geyser configuration, and backend identity forwarding."
-        >
+        <AdvancedSettings title="Bedrock overrides" description="Managed artifacts, Geyser configuration, and backend identity forwarding.">
           <div className="flex flex-col gap-5">
-            {classic.bedrockManagedEnabled &&
-              (classic.bedrockManagedEngine === "java" ? (
-                <>
-                  <TextField
-                    id="gate-geyser-jar"
-                    label="Geyser Standalone JAR URL"
-                    description="HTTPS address used to download the managed Geyser Standalone JAR."
-                    value={classic.bedrockManagedJarUrl ?? ""}
-                    onChange={(value) =>
-                      setClassic("bedrockManagedJarUrl", value || null)
-                    }
-                  />
-                  <div className="grid gap-4 @xl/section:grid-cols-2">
-                    <TextField
-                      id="gate-geyser-data"
-                      label="Geyser data directory"
-                      description="Working data directory for the managed Java Geyser process."
-                      value={classic.bedrockManagedDataDirectory}
-                      placeholder=".geyser"
-                      onChange={(value) =>
-                        setClassic("bedrockManagedDataDirectory", value)
-                      }
-                    />
-                    <TextField
-                      id="gate-geyser-java"
-                      label="Java executable"
-                      description="Java executable used to start Geyser Standalone. A command name uses the runtime PATH; an absolute path pins a specific Java installation."
-                      value={classic.bedrockManagedJavaPath}
-                      placeholder="java"
-                      onChange={(value) =>
-                        setClassic("bedrockManagedJavaPath", value)
-                      }
-                    />
-                  </div>
-                  <BooleanField
-                    id="gate-geyser-update"
-                    label="Automatically update Geyser"
-                    description="Allow Gate to replace the managed Geyser Standalone JAR when an update is available."
-                    value={classic.bedrockManagedAutoUpdate}
-                    onChange={(value) =>
-                      setClassic("bedrockManagedAutoUpdate", value)
-                    }
-                  />
-                </>
-              ) : (
-                <>
-                  <div className="grid gap-4 @xl/section:grid-cols-2">
-                    <TextField
-                      id="gate-geyserlite-library"
-                      label="Geyserlite library override"
-                      description="Load Geyserlite from this local shared-library path instead of Gate’s managed artifact."
-                      value={classic.bedrockManagedLibraryPath ?? ""}
-                      placeholder="Optional shared library"
-                      onChange={(value) =>
-                        setClassic("bedrockManagedLibraryPath", value || null)
-                      }
-                    />
-                    <TextField
-                      id="gate-geyserlite-binary"
-                      label="Geyserlite binary override"
-                      description="Run Geyserlite from this local executable path instead of Gate’s managed artifact."
-                      value={classic.bedrockManagedBinaryPath ?? ""}
-                      placeholder="Optional executable"
-                      onChange={(value) =>
-                        setClassic("bedrockManagedBinaryPath", value || null)
-                      }
-                    />
-                  </div>
-                  <div className="grid gap-4 @xl/section:grid-cols-2">
-                    <TextField
-                      id="gate-geyserlite-mirror"
-                      label="Geyserlite mirror"
-                      description="Optional alternate release mirror used for managed Geyserlite artifacts."
-                      value={classic.bedrockManagedMirror ?? ""}
-                      placeholder="Optional release mirror"
-                      onChange={(value) =>
-                        setClassic("bedrockManagedMirror", value || null)
-                      }
-                    />
-                    <TextField
-                      id="gate-geyserlite-version"
-                      label="Geyserlite version"
-                      description="Pin a specific Geyserlite artifact version. Leave empty to use Gate’s latest compatible version."
-                      value={classic.bedrockManagedVersion ?? ""}
-                      placeholder="Latest compatible"
-                      onChange={(value) =>
-                        setClassic("bedrockManagedVersion", value || null)
-                      }
-                    />
-                  </div>
-                  <BooleanField
-                    id="gate-geyserlite-offline"
-                    label="Geyserlite offline mode"
-                    description="Disable Geyserlite artifact lookups and downloads. Configured files must already exist locally."
-                    value={classic.bedrockManagedOffline}
-                    onChange={(value) =>
-                      setClassic("bedrockManagedOffline", value)
-                    }
-                  />
-                </>
-              ))}
-            <div className="flex flex-col gap-2">
-              <SettingLabel
-                htmlFor="gate-geyser-args"
-                label="Extra managed process arguments"
-                description="Arguments appended to the managed Geyser process exactly as separate values, without shell interpretation."
-              />
-              <InputArea
-                id="gate-geyser-args"
-                className="font-mono text-sm"
-                rows={3}
-                value={classic.bedrockManagedExtraArguments.join("\n")}
-                onChange={(event) =>
-                  setClassic(
-                    "bedrockManagedExtraArguments",
-                    event.target.value.split(/\r?\n/)
-                  )
-                }
-              />
-              <p className="text-sm text-kumo-subtle">One argument per line.</p>
-            </div>
-            <div className="flex flex-col gap-2">
-              <SettingLabel
-                htmlFor="gate-geyser-overrides"
-                label="Geyser config overrides"
-                description="JSON object merged into Gate’s generated Geyser configuration. Values here override generated defaults and should be used only for options not exposed above."
-              />
-              <InputArea
-                id="gate-geyser-overrides"
-                className="font-mono text-sm"
-                rows={7}
-                value={classic.bedrockConfigOverridesJson}
-                onChange={(event) =>
-                  setClassic("bedrockConfigOverridesJson", event.target.value)
-                }
-              />
-              <p className="text-sm text-kumo-subtle">
-                For example: {`{"bedrock":{"port":19132}}`}
-              </p>
-            </div>
-            <BooleanField
-              id="gate-backend-floodgate"
-              label="Forward Floodgate identity to backends"
-              description="Forward Floodgate identity to selected backends sharing this Gate instance’s Floodgate key. This requires Velocity or None forwarding."
-              value={classic.bedrockBackendFloodgateEnabled}
-              onChange={(value) =>
-                setClassic("bedrockBackendFloodgateEnabled", value)
-              }
-            />
+            {classic.bedrockManagedEnabled && (classic.bedrockManagedEngine === "java" ? <>
+              <ClassicFieldItem field={{ kind: "text", key: "bedrockManagedJarUrl", id: "gate-geyser-jar", label: "Geyser Standalone JAR URL", description: "HTTPS address used to download the managed Geyser Standalone JAR.", nullable: true }} classic={classic} setClassic={setClassic} />
+              <ClassicFields className="grid gap-4 @xl/section:grid-cols-2" fields={[
+                { kind: "text", key: "bedrockManagedDataDirectory", id: "gate-geyser-data", label: "Geyser data directory", description: "Working data directory for the managed Java Geyser process.", placeholder: ".geyser" },
+                { kind: "text", key: "bedrockManagedJavaPath", id: "gate-geyser-java", label: "Java executable", description: "Java executable used to start Geyser Standalone. A command name uses the runtime PATH; an absolute path pins a specific Java installation.", placeholder: "java" },
+              ]} classic={classic} setClassic={setClassic} />
+              <ClassicFieldItem field={{ kind: "bool", key: "bedrockManagedAutoUpdate", id: "gate-geyser-update", label: "Automatically update Geyser", description: "Allow Gate to replace the managed Geyser Standalone JAR when an update is available." }} classic={classic} setClassic={setClassic} />
+            </> : <>
+              {geyserliteOverridePairs.map((pair, index) => <ClassicFields key={index} className="grid gap-4 @xl/section:grid-cols-2" fields={pair} classic={classic} setClassic={setClassic} />)}
+              <ClassicFieldItem field={{ kind: "bool", key: "bedrockManagedOffline", id: "gate-geyserlite-offline", label: "Geyserlite offline mode", description: "Disable Geyserlite artifact lookups and downloads. Configured files must already exist locally." }} classic={classic} setClassic={setClassic} />
+            </>)}
+            <ClassicFields fields={[
+              { kind: "lines", key: "bedrockManagedExtraArguments", id: "gate-geyser-args", label: "Extra managed process arguments", description: "Arguments appended to the managed Geyser process exactly as separate values, without shell interpretation.", rows: 3, hint: "One argument per line." },
+              { kind: "textarea", key: "bedrockConfigOverridesJson", id: "gate-geyser-overrides", label: "Geyser config overrides", description: "JSON object merged into Gate’s generated Geyser configuration. Values here override generated defaults and should be used only for options not exposed above.", rows: 7, mono: true, hint: 'For example: {"bedrock":{"port":19132}}' },
+              { kind: "bool", key: "bedrockBackendFloodgateEnabled", id: "gate-backend-floodgate", label: "Forward Floodgate identity to backends", description: "Forward Floodgate identity to selected backends sharing this Gate instance’s Floodgate key. This requires Velocity or None forwarding." },
+            ]} classic={classic} setClassic={setClassic} />
             {classic.bedrockBackendFloodgateEnabled && (
               <div className="flex flex-col gap-2">
-                <SettingLabel
-                  label="Floodgate-aware backends"
-                  description="Only checked backends receive Floodgate identity. Each must be configured with the same Floodgate key."
-                />
+                <FieldLabel label="Floodgate-aware backends" help="Only checked backends receive Floodgate identity. Each must be configured with the same Floodgate key." />
                 <div className="grid gap-2 @xl/section:grid-cols-2">
                   {gate.routes.map((route) => {
-                                        const checked =
-                      classic.bedrockBackendFloodgateServerIds.includes(
-                        route.serverId
-                      )
+                    const checked = classic.bedrockBackendFloodgateServerIds.includes(route.serverId)
                     return (
                       <label key={route.serverId} className="flex cursor-pointer items-start gap-3 rounded-lg p-3 ring ring-kumo-hairline hover:bg-kumo-tint">
                         <Checkbox
                           className="mt-0.5"
                           checked={checked}
-                          onCheckedChange={(value) =>
-                            setClassic(
-                              "bedrockBackendFloodgateServerIds",
-                              value
-                                ? [
-                                    ...new Set([
-                                      ...classic.bedrockBackendFloodgateServerIds,
-                                      route.serverId,
-                                    ]),
-                                  ]
-                                : classic.bedrockBackendFloodgateServerIds.filter(
-                                    (item) => item !== route.serverId
-                                  )
-                            )
-                          }
+                          onCheckedChange={(value) => setClassic("bedrockBackendFloodgateServerIds", value
+                            ? [...new Set([...classic.bedrockBackendFloodgateServerIds, route.serverId])]
+                            : classic.bedrockBackendFloodgateServerIds.filter((item) => item !== route.serverId))}
                         />
                         <span className="flex min-w-0 flex-col">
                           <span className="text-sm font-medium text-kumo-default">{route.serverName}</span>
@@ -922,11 +439,7 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                     )
                   })}
                 </div>
-                {gate.routes.length === 0 && (
-                  <p className="text-sm text-kumo-subtle">
-                    Add backends before enabling backend Floodgate forwarding.
-                  </p>
-                )}
+                {gate.routes.length === 0 && <p className="text-sm text-kumo-subtle">Add backends before enabling backend Floodgate forwarding.</p>}
               </div>
             )}
           </div>
@@ -937,248 +450,46 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
 }
 
 function NetworkSettings({ form, setClassic }: GateFeatureProps) {
-  const classic = form.classic
+  const { classic } = form
   return (
     <>
       <Section title="Connections and failover" description="Control backend connection timeouts, transfers, and recovery after a disconnect.">
-          <div className="flex flex-col gap-5">
-            <BooleanField
-              id="gate-failover"
-              label="Fail over after unexpected disconnect"
-              description="Try the configured default backend when the player’s current backend disconnects unexpectedly."
-              value={classic.failoverOnUnexpectedServerDisconnect}
-              onChange={(value) =>
-                setClassic("failoverOnUnexpectedServerDisconnect", value)
-              }
-            />
-            <div className="grid gap-4 @xl/section:grid-cols-2">
-              <TextField
-                id="gate-connect-timeout"
-                label="Connection timeout"
-                description="Maximum time Gate waits while opening a backend connection. Use a Go-style duration such as 5s or 500ms."
-                value={classic.connectionTimeout}
-                placeholder="5s"
-                onChange={(value) => setClassic("connectionTimeout", value)}
-              />
-              <TextField
-                id="gate-read-timeout"
-                label="Read timeout"
-                description="Maximum idle read time for a network connection before Gate considers it unresponsive. Use a Go-style duration such as 30s."
-                value={classic.readTimeout}
-                placeholder="30s"
-                onChange={(value) => setClassic("readTimeout", value)}
-              />
-            </div>
-            <BooleanField
-              id="gate-accept-transfers"
-              label="Accept transfer packets"
-              description="Allow Minecraft 1.20.5+ clients to be transferred to this Gate instance by another server."
-              value={classic.acceptTransfers}
-              onChange={(value) => setClassic("acceptTransfers", value)}
-            />
-          </div>
-        </Section>
-      <Section title="Traffic limits" description="Limit connections, logins, and packet traffic.">
-          <div className="flex flex-col gap-5">
-            
-            <div className="grid gap-4 @3xl/section:grid-cols-2">
-              <QuotaFields
-                prefix="connections"
-                title="Connection quota"
-                description="Rate-limit new TCP connections per IP block before login begins."
-                enabled={classic.connectionsQuotaEnabled}
-                ops={classic.connectionsQuotaOps}
-                burst={classic.connectionsQuotaBurst}
-                maxEntries={classic.connectionsQuotaMaxEntries}
-                onEnabled={(value) =>
-                  setClassic("connectionsQuotaEnabled", value)
-                }
-                onOps={(value) => setClassic("connectionsQuotaOps", value)}
-                onBurst={(value) => setClassic("connectionsQuotaBurst", value)}
-                onMaxEntries={(value) =>
-                  setClassic("connectionsQuotaMaxEntries", value)
-                }
-              />
-              <QuotaFields
-                prefix="logins"
-                title="Login quota"
-                description="Rate-limit completed login attempts per IP block to reduce automated abuse."
-                enabled={classic.loginsQuotaEnabled}
-                ops={classic.loginsQuotaOps}
-                burst={classic.loginsQuotaBurst}
-                maxEntries={classic.loginsQuotaMaxEntries}
-                onEnabled={(value) => setClassic("loginsQuotaEnabled", value)}
-                onOps={(value) => setClassic("loginsQuotaOps", value)}
-                onBurst={(value) => setClassic("loginsQuotaBurst", value)}
-                onMaxEntries={(value) =>
-                  setClassic("loginsQuotaMaxEntries", value)
-                }
-              />
-            </div>
-            <div className="grid gap-4 @3xl/section:grid-cols-3">
-              <TextField
-                id="gate-packet-window"
-                label="Packet window"
-                description="Time window used to measure each player connection’s packet and byte rate."
-                value={classic.packetLimiterInterval}
-                placeholder="7s"
-                onChange={(value) => setClassic("packetLimiterInterval", value)}
-              />
-              <NumberField
-                id="gate-packet-rate"
-                label="Packets per second"
-                description="Maximum average packets per second per connection. Use zero or a negative value to disable this limiter."
-                value={classic.packetsPerSecond}
-                onChange={(value) => setClassic("packetsPerSecond", value)}
-              />
-              <NumberField
-                id="gate-byte-rate"
-                label="Bytes per second"
-                description="Maximum average bytes per second per connection. Use zero or a negative value to disable this limiter."
-                value={classic.bytesPerSecond}
-                onChange={(value) => setClassic("bytesPerSecond", value)}
-              />
-            </div>
-          </div>
-        </Section>
-      <Section title="PROXY protocol" description="Preserve client addresses through trusted load balancers or send PROXY headers to backends.">
-          <div className="flex flex-col gap-5">
-            <BooleanField
-              id="gate-proxy-protocol"
-              label="Accept PROXY protocol"
-              description="Require a valid PROXY header on incoming player connections. Enable only when all traffic reaches Gate through a compatible trusted proxy."
-              value={classic.proxyProtocol}
-              onChange={(value) => setClassic("proxyProtocol", value)}
-            />
-            <BooleanField
-              id="gate-proxy-backend"
-              label="Send PROXY protocol to backends"
-              description="Prepend a PROXY header when Gate opens a backend connection. Every selected backend must support it."
-              value={classic.proxyProtocolBackend}
-              onChange={(value) => setClassic("proxyProtocolBackend", value)}
-            />
-            {classic.proxyProtocol && (
-              <div className="flex flex-col gap-2">
-                <SettingLabel
-                  htmlFor="gate-trusted-proxies"
-                  label="Trusted upstreams"
-                  description="IP addresses or CIDR blocks allowed to assert a client address. Never trust all public addresses unless direct access to Gate is blocked."
-                />
-                <InputArea
-                  id="gate-trusted-proxies"
-                  className="font-mono text-sm"
-                  rows={6}
-                  value={classic.proxyProtocolTrustedProxies.join("\n")}
-                  onChange={(event) =>
-                    setClassic(
-                      "proxyProtocolTrustedProxies",
-                      event.target.value.split(/\r?\n/)
-                    )
-                  }
-                />
-                <p className="text-sm text-kumo-subtle">
-                  One IP address or CIDR block per line.
-                </p>
-              </div>
-            )}
-          </div>
-        </Section>
-      <AdvancedSettings
-        title="Packet compression"
-        description="Tune compression to balance CPU use and bandwidth."
-      >
         <div className="flex flex-col gap-5">
-          
-          <div className="grid gap-4 @xl/section:grid-cols-2">
-            <NumberField
-              id="gate-compression-threshold"
-              label="Compression threshold"
-              description="Compress Java packets at or above this size in bytes. Use -1 to disable packet compression."
-              value={classic.compressionThreshold}
-              min={-1}
-              onChange={(value) => setClassic("compressionThreshold", value)}
-            />
-            <NumberField
-              id="gate-compression-level"
-              label="Compression level"
-              description="Zlib compression level from 0 to 9. Use -1 to let Gate’s compression library choose its default."
-              value={classic.compressionLevel}
-              min={-1}
-              max={9}
-              onChange={(value) => setClassic("compressionLevel", value)}
-            />
-          </div>
+          <ClassicFieldItem field={{ kind: "bool", key: "failoverOnUnexpectedServerDisconnect", id: "gate-failover", label: "Fail over after unexpected disconnect", description: "Try the configured default backend when the player’s current backend disconnects unexpectedly." }} classic={classic} setClassic={setClassic} />
+          <ClassicFields className="grid gap-4 @xl/section:grid-cols-2" fields={timeoutFields} classic={classic} setClassic={setClassic} />
+          <ClassicFieldItem field={{ kind: "bool", key: "acceptTransfers", id: "gate-accept-transfers", label: "Accept transfer packets", description: "Allow Minecraft 1.20.5+ clients to be transferred to this Gate instance by another server." }} classic={classic} setClassic={setClassic} />
         </div>
+      </Section>
+      <Section title="Traffic limits" description="Limit connections, logins, and packet traffic.">
+        <div className="flex flex-col gap-5">
+          <div className="grid gap-4 @3xl/section:grid-cols-2">
+            <QuotaFields prefix="connections" title="Connection quota" description="Rate-limit new TCP connections per IP block before login begins." classic={classic} setClassic={setClassic} />
+            <QuotaFields prefix="logins" title="Login quota" description="Rate-limit completed login attempts per IP block to reduce automated abuse." classic={classic} setClassic={setClassic} />
+          </div>
+          <ClassicFields className="grid gap-4 @3xl/section:grid-cols-3" fields={packetRateFields} classic={classic} setClassic={setClassic} />
+        </div>
+      </Section>
+      <Section title="PROXY protocol" description="Preserve client addresses through trusted load balancers or send PROXY headers to backends.">
+        <ClassicFields fields={[
+          { kind: "bool", key: "proxyProtocol", id: "gate-proxy-protocol", label: "Accept PROXY protocol", description: "Require a valid PROXY header on incoming player connections. Enable only when all traffic reaches Gate through a compatible trusted proxy." },
+          { kind: "bool", key: "proxyProtocolBackend", id: "gate-proxy-backend", label: "Send PROXY protocol to backends", description: "Prepend a PROXY header when Gate opens a backend connection. Every selected backend must support it." },
+          ...(classic.proxyProtocol ? [{ kind: "lines", key: "proxyProtocolTrustedProxies", id: "gate-trusted-proxies", label: "Trusted upstreams", description: "IP addresses or CIDR blocks allowed to assert a client address. Never trust all public addresses unless direct access to Gate is blocked.", rows: 6, hint: "One IP address or CIDR block per line." } as const] : []),
+        ]} classic={classic} setClassic={setClassic} />
+      </Section>
+      <AdvancedSettings title="Packet compression" description="Tune compression to balance CPU use and bandwidth.">
+        <ClassicFields className="grid gap-4 @xl/section:grid-cols-2" fields={compressionFields} classic={classic} setClassic={setClassic} />
       </AdvancedSettings>
     </>
   )
 }
 
-function GateDiagnostics({
-  classic,
-  setClassic,
-}: {
-  classic: GateClassicConfigurationDto
-  setClassic: GateFeatureProps["setClassic"]
-}) {
-  return (
-    <Section title="Logs and shutdown" description="Choose what Gate logs and what players see when it stops.">
-        <div className="flex flex-col gap-5">
-          <BooleanField
-            id="gate-debug"
-            label="Debug logging"
-            description="Write detailed troubleshooting information to the Gate console. This substantially increases log volume."
-            value={classic.debug}
-            onChange={(value) => setClassic("debug", value)}
-          />
-          <BooleanField
-            id="gate-log-pings"
-            label="Log ping requests"
-            description="Write every multiplayer server-list ping to Gate’s log. This can create substantial log volume on public servers."
-            value={classic.logPingRequests}
-            onChange={(value) => setClassic("logPingRequests", value)}
-          />
-          <div className="flex flex-col gap-2">
-            <SettingLabel
-              htmlFor="gate-shutdown-reason"
-              label="Shutdown reason"
-              description="Message sent to connected players when this Gate instance shuts down or restarts."
-            />
-            <InputArea
-              id="gate-shutdown-reason"
-              rows={3}
-              value={classic.shutdownReason}
-              onChange={(event) =>
-                setClassic("shutdownReason", event.target.value)
-              }
-            />
-          </div>
-        </div>
-      </Section>
-  )
-}
-
-function AdvancedSettings({
-  title,
-  description,
-  children,
-}: {
-  title: string
-  description: string
-  children: ReactNode
-}) {
+function AdvancedSettings({ title, description, children }: { title: string; description: string; children: ReactNode }) {
   const [open, setOpen] = useState(false)
   return (
     <Section
       title={title}
       description={description}
-      actions={<Button
-        size="sm"
-        variant="ghost"
-        aria-expanded={open}
-        aria-label={`${open ? "Hide" : "Show"} ${title.toLowerCase()}`}
-        onClick={() => setOpen(!open)}
-      >
+      actions={<Button size="sm" variant="ghost" aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} ${title.toLowerCase()}`} onClick={() => setOpen(!open)}>
         <ChevronDownIcon size={16} className={open ? "rotate-180 transition-transform" : "transition-transform"} />
         {open ? "Hide options" : "Show options"}
       </Button>}
@@ -1189,207 +500,78 @@ function AdvancedSettings({
   )
 }
 
-function SettingLabel({
-  htmlFor,
-  label,
-  description,
-}: {
-  htmlFor?: string
-  label: string
-  description: string
+function ClassicFields({ fields, classic, setClassic, className = "flex flex-col gap-5" }: {
+  fields: readonly ClassicField[]; classic: GateClassicConfigurationDto; setClassic: SetClassic; className?: string
 }) {
-  return <FieldLabel htmlFor={htmlFor} label={label} help={description} />
+  return <div className={className}>{fields.map((field) => <ClassicFieldItem key={field.key} field={field} classic={classic} setClassic={setClassic} />)}</div>
 }
 
-function BooleanField({
-  id,
-  label,
-  description,
-  value,
-  onChange,
-}: {
-  id: string
-  label: string
-  description: string
-  value: boolean
-  onChange: (value: boolean) => void
-}) {
-  return <SwitchField id={id} label={label} tooltip={description} checked={value} onCheckedChange={onChange} />
+function ClassicFieldItem({ field, classic, setClassic }: { field: ClassicField; classic: GateClassicConfigurationDto; setClassic: SetClassic }) {
+  switch (field.kind) {
+    case "bool":
+      return <SwitchField id={field.id} label={field.label} tooltip={field.description} checked={classic[field.key]} onCheckedChange={(value) => setClassic(field.key, value)} />
+    case "text":
+      return (
+        <div className="flex flex-col gap-2">
+          <FieldLabel htmlFor={field.id} label={field.label} help={field.description} />
+          <Input id={field.id} aria-label={field.label} value={classic[field.key] ?? ""} placeholder={field.placeholder} onChange={(event) => setClassic(field.key, (field.nullable ? event.target.value || null : event.target.value) as never)} />
+        </div>
+      )
+    case "number":
+      return (
+        <div className="flex flex-col gap-2">
+          <FieldLabel htmlFor={field.id} label={field.label} help={field.description} />
+          <Input id={field.id} aria-label={field.label} type="number" value={classic[field.key]} min={field.min} max={field.max} step={field.step} onChange={(event) => setClassic(field.key, Number(event.target.value))} />
+        </div>
+      )
+    case "select":
+      return (
+        <div className="flex flex-col gap-2">
+          <FieldLabel label={field.label} help={field.description} />
+          <Select aria-label={field.label} className="w-full" items={field.options.map((option) => ({ ...option }))} value={classic[field.key]} onValueChange={(nextValue) => nextValue && setClassic(field.key, nextValue as string)} />
+        </div>
+      )
+    case "lines":
+      return (
+        <div className="flex flex-col gap-2">
+          <FieldLabel htmlFor={field.id} label={field.label} help={field.description} />
+          <InputArea id={field.id} className="font-mono text-sm" rows={field.rows} value={classic[field.key].join("\n")} onChange={(event) => setClassic(field.key, event.target.value.split(/\r?\n/))} />
+          <p className="text-sm text-kumo-subtle">{field.hint}</p>
+        </div>
+      )
+    case "textarea":
+      return (
+        <div className="flex flex-col gap-2">
+          <FieldLabel htmlFor={field.id} label={field.label} help={field.description} />
+          <InputArea id={field.id} className={field.mono ? "font-mono text-sm" : undefined} rows={field.rows} value={classic[field.key]} onChange={(event) => setClassic(field.key, event.target.value)} />
+          {field.hint && <p className="text-sm text-kumo-subtle">{field.hint}</p>}
+        </div>
+      )
+  }
 }
 
-function NumberField({
-  id,
-  label,
-  description,
-  value,
-  min,
-  max,
-  step,
-  onChange,
-}: {
-  id: string
-  label: string
-  description: string
-  value: number
-  min?: number
-  max?: number
-  step?: number
-  onChange: (value: number) => void
+function QuotaFields({ prefix, title, description, classic, setClassic }: {
+  prefix: "connections" | "logins"; title: string; description: string; classic: GateClassicConfigurationDto; setClassic: SetClassic
 }) {
-  return (
-    <div className="flex flex-col gap-2">
-      <SettingLabel htmlFor={id} label={label} description={description} />
-      <Input
-        id={id}
-        aria-label={label}
-        type="number"
-        value={value}
-        min={min}
-        max={max}
-        step={step}
-        onChange={(event) => onChange(Number(event.target.value))}
-      />
-    </div>
-  )
-}
-
-function TextField({
-  id,
-  label,
-  description,
-  value,
-  placeholder,
-  onChange,
-}: {
-  id: string
-  label: string
-  description: string
-  value: string
-  placeholder?: string
-  onChange: (value: string) => void
-}) {
-  return (
-    <div className="flex flex-col gap-2">
-      <SettingLabel htmlFor={id} label={label} description={description} />
-      <Input
-        id={id}
-        aria-label={label}
-        value={value}
-        placeholder={placeholder}
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </div>
-  )
-}
-
-function SelectField<T extends string>({
-  label,
-  description,
-  value,
-  options,
-  onChange,
-}: {
-  label: string
-  description: string
-  value: T
-  options: ReadonlyArray<{ value: T; label: string }>
-  onChange: (value: T) => void
-}) {
-  return (
-    <div className="flex flex-col gap-2">
-      <SettingLabel label={label} description={description} />
-      <Select
-        aria-label={label}
-        className="w-full"
-        items={options.map((option) => ({ ...option }))}
-        value={value}
-        onValueChange={(nextValue) => nextValue && onChange(nextValue as T)}
-      />
-    </div>
-  )
-}
-
-function QuotaFields({
-  prefix,
-  title,
-  description,
-  enabled,
-  ops,
-  burst,
-  maxEntries,
-  onEnabled,
-  onOps,
-  onBurst,
-  onMaxEntries,
-}: {
-  prefix: string
-  title: string
-  description: string
-  enabled: boolean
-  ops: number
-  burst: number
-  maxEntries: number
-  onEnabled: (value: boolean) => void
-  onOps: (value: number) => void
-  onBurst: (value: number) => void
-  onMaxEntries: (value: number) => void
-}) {
+  const enabledKey = `${prefix}QuotaEnabled` as const
   return (
     <fieldset className="flex flex-col gap-4 rounded-lg p-4 ring ring-kumo-hairline">
       <legend className="px-1 text-base font-semibold text-kumo-default">{title}</legend>
       <div className="flex flex-col gap-4">
-        <BooleanField
-          id={`gate-${prefix}-quota`}
-          label="Enabled"
-          description={description}
-          value={enabled}
-          onChange={onEnabled}
-        />
-        {enabled && (
-          <div className="grid gap-4 @3xl/section:grid-cols-3">
-            <NumberField
-              id={`gate-${prefix}-ops`}
-              label="Operations / second"
-              description="Sustained number of operations permitted per second for each tracked IP block."
-              value={ops}
-              min={0.0001}
-              step={0.1}
-              onChange={onOps}
-            />
-            <NumberField
-              id={`gate-${prefix}-burst`}
-              label="Burst"
-              description="Short burst capacity allowed above the sustained rate before requests are limited."
-              value={burst}
-              min={1}
-              onChange={onBurst}
-            />
-            <NumberField
-              id={`gate-${prefix}-entries`}
-              label="Cached IP blocks"
-              description="Maximum number of IP blocks retained in the limiter cache."
-              value={maxEntries}
-              min={1}
-              onChange={onMaxEntries}
-            />
-          </div>
+        <ClassicFieldItem field={{ kind: "bool", key: enabledKey, id: `gate-${prefix}-quota`, label: "Enabled", description }} classic={classic} setClassic={setClassic} />
+        {classic[enabledKey] && (
+          <ClassicFields className="grid gap-4 @3xl/section:grid-cols-3" fields={[
+            { kind: "number", key: `${prefix}QuotaOps`, id: `gate-${prefix}-ops`, label: "Operations / second", description: "Sustained number of operations permitted per second for each tracked IP block.", min: 0.0001, step: 0.1 },
+            { kind: "number", key: `${prefix}QuotaBurst`, id: `gate-${prefix}-burst`, label: "Burst", description: "Short burst capacity allowed above the sustained rate before requests are limited.", min: 1 },
+            { kind: "number", key: `${prefix}QuotaMaxEntries`, id: `gate-${prefix}-entries`, label: "Cached IP blocks", description: "Maximum number of IP blocks retained in the limiter cache.", min: 1 },
+          ]} classic={classic} setClassic={setClassic} />
         )}
       </div>
     </fieldset>
   )
 }
 
-function SecretControls({
-  serverId,
-  kind,
-  enabled,
-  hasSecret,
-}: {
-  serverId: string
-  kind: "velocity" | "bungeeguard"
-  enabled: boolean
-  hasSecret: boolean
-}) {
+function SecretControls({ serverId, kind, enabled, hasSecret }: { serverId: string; kind: "velocity" | "bungeeguard"; enabled: boolean; hasSecret: boolean }) {
   const queryClient = useQueryClient()
   const [secret, setSecret] = useState<string>()
   const label = kind === "velocity" ? "Velocity" : "BungeeGuard"
@@ -1399,8 +581,7 @@ function SecretControls({
     onError: (error) => toast.error(error.message),
   })
   const generate = useMutation({
-    mutationFn: (confirmReplace: boolean) =>
-      api.generateGateSecret(serverId, kind, confirmReplace),
+    mutationFn: (confirmReplace: boolean) => api.generateGateSecret(serverId, kind, confirmReplace),
     onSuccess: (value) => {
       setSecret(value.secret)
       void queryClient.invalidateQueries({ queryKey: ["gate", serverId] })
@@ -1412,32 +593,16 @@ function SecretControls({
   const secretPresent = hasSecret || Boolean(secret)
   return (
     <div className="flex flex-col gap-3 rounded-lg bg-kumo-elevated p-4 ring ring-kumo-hairline">
-      <SettingLabel
-        label={`${label} secret`}
-        description={`Shared secret used to prove player identity to ${label}-configured backends. Keep it private and update every affected backend after rotating it.`}
-      />
+      <FieldLabel label={`${label} secret`} help={`Shared secret used to prove player identity to ${label}-configured backends. Keep it private and update every affected backend after rotating it.`} />
       <p className="-mt-1 text-sm text-kumo-subtle">
         {secretPresent
           ? "A secret is configured. Reveal it to copy into compatible backends, or generate a replacement."
           : "Generate a secret before starting Gate with this forwarding mode."}
       </p>
-      {secretPresent && (
-        <Input
-          aria-label={`${label} secret value`}
-          className="font-mono"
-          type={secret ? "text" : "password"}
-          readOnly
-          value={secret ?? "Secret is hidden"}
-        />
-      )}
+      {secretPresent && <Input aria-label={`${label} secret value`} className="font-mono" type={secret ? "text" : "password"} readOnly value={secret ?? "Secret is hidden"} />}
       <div className="flex flex-wrap gap-2">
         {secretPresent && <Button icon={KeyIcon} loading={reveal.isPending} onClick={() => reveal.mutate()}>Reveal</Button>}
-        {secretPresent && <Button icon={CopyIcon} disabled={!secret} onClick={() => {
-          if (secret) {
-            void navigator.clipboard.writeText(secret)
-            toast.success("Secret copied")
-          }
-        }}>Copy</Button>}
+        {secretPresent && <Button icon={CopyIcon} disabled={!secret} onClick={() => { if (secret) { void navigator.clipboard.writeText(secret); toast.success("Secret copied") } }}>Copy</Button>}
         {secretPresent
           ? <ConfirmDialog
             trigger={<Button icon={SparklesIcon}>Generate new secret</Button>}

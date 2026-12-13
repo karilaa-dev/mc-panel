@@ -79,13 +79,8 @@ public sealed class ExtensionReplacementTests : IDisposable
     private async Task<IReadOnlySet<Guid>> RecoverAsync()
     {
         await using var db = new StateDbContext(_state);
-        var permissions = new InstancePermissionService(_paths, new TestFactory(_state));
+        var permissions = new InstancePermissionService(_paths, new TestDbFactory<StateDbContext>(_state, static o => new StateDbContext(o)));
         return await ExtensionReplacement.RecoverInterruptedAsync(_paths, db, permissions, NullLogger.Instance, CancellationToken.None);
-    }
-
-    private sealed class TestFactory(DbContextOptions<StateDbContext> options) : IDbContextFactory<StateDbContext>
-    {
-        public StateDbContext CreateDbContext() => new(options);
     }
 
     private async Task<ServerEntity> ServerAsync()
@@ -283,12 +278,7 @@ public sealed class ExtensionReplacementTests : IDisposable
         Assert.True(Directory.Exists(Journal));
     }
 
-    private static string Hash(string text) =>
-        Convert.ToHexString(SHA512.HashData(System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+    private static string Hash(string text) => TestArchives.Sha512Hex(text);
 
-    public void Dispose()
-    {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        if (Directory.Exists(_root)) Directory.Delete(_root, true);
-    }
+    public void Dispose() => TestSupport.CleanupDirectory(_root);
 }
