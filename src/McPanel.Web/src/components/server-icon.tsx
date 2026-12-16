@@ -81,6 +81,8 @@ function IconUploadControl({ label, pending, disabled = false, onUpload }: { lab
       onOpenChangeComplete={(open) => {
         if (!open) setDialog((current) => current.phase === "closing" ? { phase: "closed" } : current)
       }}
+      // The cropper measures the frame on mount, so only fade this dialog.
+      className="scale-none!"
       title="Crop panel icon"
       description="Drag the image to choose a square area, then adjust the zoom. The result is saved as a reusable 64×64 PNG."
       footer={<><ModalClose /><Button variant="primary" loading={pending} disabled={!croppedArea} onClick={() => void saveCrop()}>Save to library</Button></>}
