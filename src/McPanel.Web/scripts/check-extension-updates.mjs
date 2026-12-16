@@ -340,6 +340,8 @@ await withBrowser(async (browser) => {
 
     // Update all confirms the exact pairs first; Cancel and Escape write nothing.
     const updateAll = page.getByRole('button', { name: 'Update all', exact: true });
+    // Let Playwright scroll the button clear of the mobile navigation before measuring.
+    await updateAll.click({ trial: true });
     const updateAllBox = await updateAll.boundingBox();
     await updateAll.click();
     let confirm = page.getByRole('alertdialog', { name: 'Update 2 mods?' });

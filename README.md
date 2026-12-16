@@ -24,7 +24,8 @@ Java itself.
 - A 64-bit Java runtime supported by each Minecraft version you plan to run
 
 The default installer downloads a self-contained application from GitHub. The
-.NET 10 SDK and Node.js 22 or newer are needed only for source builds.
+.NET 10 SDK and Node.js are needed only for source builds. Use Node.js 26
+as in CI, or a supported 22.x (22.22.2+) or 24.x (24.15.0+) release.
 Install and update use APT to install missing native runtime dependencies,
 including ICU and OpenSSL, before changing the application or starting services.
 No package download is needed when those dependencies are already installed.

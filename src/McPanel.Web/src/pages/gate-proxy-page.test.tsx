@@ -42,7 +42,7 @@ describe("GateProxyPage", () => {
     renderPage()
     await user.click(await screen.findByRole("tab", { name: "Maintenance" }))
     await user.click(screen.getByRole("combobox", { name: "Gate release" }))
-    await user.click(screen.getByRole("option", { name: "0.72.6" }))
+    await user.click(await screen.findByRole("option", { name: "0.72.6" }))
     await user.click(screen.getByRole("button", { name: "Change Gate version" }))
     expect(await screen.findByRole("alertdialog")).toHaveTextContent("Install Gate 0.72.6?")
     await user.click(screen.getByRole("button", { name: "Queue version change" }))

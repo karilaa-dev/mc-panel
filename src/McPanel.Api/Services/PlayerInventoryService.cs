@@ -219,7 +219,8 @@ public sealed partial class PlayerInventoryService(
                 await uncompressed.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
             }
             var bytes = uncompressed.ToArray();
-            var file = new NbtFile();
+            // fNbt 2.1 otherwise silently replaces duplicate tags when loading player data.
+            var file = new NbtFile(new NbtOptions { ValidateOnRead = true, MaxAllocation = MaximumDecompressedBytes });
             file.LoadFromBuffer(bytes, 0, bytes.Length, NbtCompression.None);
             var inventory = RequiredList(file.RootTag, "Inventory");
             var ender = file.RootTag.Get("EnderItems") switch

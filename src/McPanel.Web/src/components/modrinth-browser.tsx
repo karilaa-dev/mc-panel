@@ -58,12 +58,12 @@ export function Pager({ offset, pageSize, shown, total, fetching, onChange }: {
 }) {
   return (
     <div className="flex items-center justify-between gap-3">
-      <Button disabled={offset === 0 || fetching} onClick={() => onChange(Math.max(0, offset - pageSize))}>Previous</Button>
+      <Button title={fetching ? "Loading results" : "Previous page"} disabled={offset === 0 || fetching} onClick={() => onChange(Math.max(0, offset - pageSize))}>Previous</Button>
       <p className="flex items-center gap-2 text-sm text-kumo-subtle tabular-nums" aria-live="polite">
         {fetching && <Loader size="sm" aria-label="Loading results" />}
         {total ? `${offset + 1}–${Math.min(offset + shown, total)} of ${total.toLocaleString()}` : "No results"}
       </p>
-      <Button disabled={fetching || offset + pageSize >= total} onClick={() => onChange(offset + pageSize)}>Next</Button>
+      <Button title={fetching ? "Loading results" : "Next page"} disabled={fetching || offset + pageSize >= total} onClick={() => onChange(offset + pageSize)}>Next</Button>
     </div>
   )
 }

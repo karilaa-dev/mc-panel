@@ -251,6 +251,20 @@ public sealed class PlayerInventoryServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Duplicate_tag_names_are_rejected_instead_of_losing_player_data()
+    {
+        // An unnamed compound containing two byte tags named "x".
+        await using (var target = File.Create(PlayerPath()))
+        await using (var gzip = new GZipStream(target, CompressionLevel.SmallestSize))
+            await gzip.WriteAsync(new byte[] { 10, 0, 0, 1, 0, 1, (byte)'x', 1, 1, 0, 1, (byte)'x', 2, 0 });
+
+        var exception = await Assert.ThrowsAsync<PanelException>(() =>
+            _service.GetAsync(_serverId, Uuid, CancellationToken.None));
+
+        Assert.Equal("PLAYER_DATA_INVALID", exception.Code);
+    }
+
+    [Fact]
     public async Task Gzip_bombs_are_rejected_at_the_decompressed_limit()
     {
         await using (var target = File.Create(PlayerPath()))

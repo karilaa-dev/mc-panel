@@ -340,8 +340,10 @@ describe("CreateServerPage", () => {
     await user.click(next)
 
     expect(screen.getByRole("button", { name: "Next" })).toBe(next)
-    expect(next).toBeDisabled()
+    expect(next).toHaveAttribute("aria-disabled", "true")
     expect(next).toHaveFocus()
+    await user.keyboard("{Enter}")
+    expect(mockedApi.modrinthSearch).toHaveBeenCalledTimes(2)
     expect(screen.getByText("First Pack")).toBeVisible()
   })
 

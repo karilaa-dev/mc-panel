@@ -5,7 +5,7 @@ import type { ConsoleEventDto } from "@/lib/contracts"
 const event = (stream: ConsoleEventDto["stream"], text: string): ConsoleEventDto => ({
   serverId: "server-1",
   sequence: 1,
-  timestamp: "2026-07-20T12:34:56Z",
+  timestamp: new Date(2026, 6, 20, 12, 34, 56).toISOString(),
   stream,
   level: "Info",
   text,
