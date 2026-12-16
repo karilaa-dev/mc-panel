@@ -64,6 +64,13 @@ internal sealed class TestApplicationLifetime : IHostApplicationLifetime
     public CancellationToken ApplicationStopping => _stopping.Token;
     public CancellationToken ApplicationStopped => CancellationToken.None;
     public void StopApplication() => _stopping.Cancel();
+
+    public async Task WaitForStoppingAsync()
+    {
+        var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = ApplicationStopping.Register(stopping.SetResult);
+        await stopping.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
 }
 
 internal sealed class ManualClock(DateTimeOffset? initial = null) : TimeProvider

@@ -271,7 +271,8 @@ public sealed class PersistentRuntimeTests : IAsyncLifetime
                 _paths.RuntimeSocket, "upgradeWhenIdle", null, CancellationToken.None);
 
             Assert.True(restarting);
-            Assert.True(lifetime.ApplicationStopping.IsCancellationRequested);
+            // The client can read the acknowledgement before the server calls StopApplication.
+            await lifetime.WaitForStoppingAsync();
         }
         finally
         {
@@ -337,9 +338,7 @@ public sealed class PersistentRuntimeTests : IAsyncLifetime
             Assert.False(restarting);
             Assert.False(lifetime.ApplicationStopping.IsCancellationRequested);
             await _engine.StopAsync(id, false, CancellationToken.None);
-            for (var attempt = 0; attempt < 100 && !lifetime.ApplicationStopping.IsCancellationRequested; attempt++)
-                await Task.Delay(10);
-            Assert.True(lifetime.ApplicationStopping.IsCancellationRequested);
+            await lifetime.WaitForStoppingAsync();
         }
         finally
         {
