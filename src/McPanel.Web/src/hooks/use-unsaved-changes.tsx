@@ -2,8 +2,9 @@ import { useEffect, useState } from "react"
 import { useBlocker } from "react-router-dom"
 import { ConfirmDialog } from "@/components/modal"
 
-export function useUnsavedChanges(dirty: boolean) {
-  const blocker = useBlocker(dirty)
+export function useUnsavedChanges(dirty: boolean, allowSamePage = false) {
+  const blocker = useBlocker(({currentLocation,nextLocation}) =>
+    dirty && (!allowSamePage || currentLocation.pathname !== nextLocation.pathname))
   const [pending, setPending] = useState<{ proceed: () => void }>()
   useEffect(() => {
     if (!dirty) return

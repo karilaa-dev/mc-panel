@@ -36,6 +36,45 @@ public sealed class SoftwareActivationServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Partial_loader_activation_restores_the_first_replacement_and_original_metadata_on_startup()
+    {
+        var (service, paths, options) = await CreateAsync(ServerState.Updating);
+        var serverId = await ServerIdAsync(options);
+        var instance = paths.Instance(serverId);
+        var stage = Path.Combine(paths.Staging, $"update-{serverId:N}-{Guid.NewGuid():N}");
+        var rollback = Path.Combine(paths.Staging, $"software-rollback-{serverId:N}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(stage, "libraries"));
+        await File.WriteAllTextAsync(Path.Combine(stage, "server.jar"), "new launcher");
+        await File.WriteAllTextAsync(Path.Combine(stage, "libraries", "dependency.jar"), "new dependency");
+        await File.WriteAllTextAsync(Path.Combine(instance, "server.jar"), "original launcher");
+        // A directory where the second file must go interrupts activation
+        // after the top-level launch JAR has already been replaced.
+        var blocked = Path.Combine(instance, "libraries", "dependency.jar");
+        Directory.CreateDirectory(blocked);
+        await File.WriteAllTextAsync(Path.Combine(blocked, "mine.txt"), "preserve me");
+
+        var activation = service.Begin(serverId, stage, rollback, await MetadataAsync(options));
+        var conflict = Assert.Throws<PanelException>(() => activation.Activate());
+        Assert.Equal("SOFTWARE_ACTIVATION_CONFLICT", conflict.Code);
+        Assert.Single(activation.ActivatedPaths);
+        Assert.Equal("new launcher", await File.ReadAllTextAsync(Path.Combine(instance, "server.jar")));
+
+        // Simulate the process disappearing before the exception handler runs.
+        await using (var db = new StateDbContext(options))
+            Assert.Empty(await service.RecoverInterruptedAsync(db, CancellationToken.None));
+
+        Assert.Equal("original launcher", await File.ReadAllTextAsync(Path.Combine(instance, "server.jar")));
+        Assert.Equal("preserve me", await File.ReadAllTextAsync(Path.Combine(blocked, "mine.txt")));
+        Assert.False(Directory.Exists(rollback));
+        await using var verification = new StateDbContext(options);
+        var restored = await verification.Servers.SingleAsync();
+        Assert.Equal(ServerState.Stopped, restored.State);
+        Assert.Equal("server.jar", restored.LaunchTarget);
+        Assert.Equal("1.21.7", restored.Version);
+        Assert.False(restored.RecoveryRequired);
+    }
+
+    [Fact]
     public async Task Startup_recovery_keeps_activated_files_after_metadata_commit()
     {
         var (service, paths, options) = await CreateAsync(ServerState.Updating);

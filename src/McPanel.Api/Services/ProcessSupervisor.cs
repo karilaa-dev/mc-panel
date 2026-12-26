@@ -16,7 +16,7 @@ namespace McPanel.Api.Services;
 public sealed record ServerRuntimeMetrics(
     double CpuPercent, double MemoryUsedMb, double MemoryPeakMb, double SwapUsedMb,
     double AnonymousMemoryMb, double FileMemoryMb, double KernelMemoryMb, double SocketMemoryMb,
-    bool MemoryEnforced, long UptimeSeconds);
+    bool MemoryEnforced, long UptimeSeconds, bool Available = true, DateTimeOffset? SampleTime = null);
 
 public interface IServerProcessStatus
 {
@@ -102,7 +102,7 @@ public sealed class ProcessSupervisor(
         await base.StartAsync(cancellationToken);
     }
 
-    public async Task<JobDto> QueueActionAsync(Guid id, string action, bool confirmKill, CancellationToken cancellationToken)
+    public async Task<JobDto> QueueActionAsync(Guid id, string action, bool confirmKill, CancellationToken cancellationToken, string? clientRequestId = null)
     {
         var normalized = action.ToLowerInvariant();
         if (normalized == "kill" && !confirmKill) throw PanelProblems.Validation("Emergency kill requires confirm=true.");
@@ -132,15 +132,27 @@ public sealed class ProcessSupervisor(
             await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
             var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
                 ?? throw PanelProblems.NotFound("Server");
+            var type = char.ToUpperInvariant(normalized[0]) + normalized[1..];
+            var input = System.Text.Json.JsonSerializer.Serialize(new { action = normalized });
+            if (clientRequestId is not null &&
+                await OperationQueue.ExistingRequestAsync(db, clientRequestId, type, id, input, cancellationToken) is { } existing)
+                return existing;
             if (await db.Jobs.AsNoTracking().Where(JobLifecycle.Active).AnyAsync(x => x.ServerId == id, cancellationToken))
                 throw PanelProblems.Conflict("SERVER_BUSY", "Another operation is already running for this server.");
             if (server.Kind == ServerKind.Gate && normalized is "start" or "restart")
                 await gate.ValidateStartConfigurationAsync(id, cancellationToken);
             if (normalized == "start") EnsurePortAvailable(server.Port);
-            job = OperationQueue.CreatePending(char.ToUpperInvariant(normalized[0]) + normalized[1..], id);
-            job.InputJson = System.Text.Json.JsonSerializer.Serialize(new { action = normalized });
+            job = OperationQueue.CreatePending(type, id, clientRequestId);
+            job.InputJson = input;
             db.Jobs.Add(job);
-            await db.SaveChangesAsync(cancellationToken);
+            try { await db.SaveChangesAsync(cancellationToken); }
+            catch (DbUpdateException) when (clientRequestId is not null)
+            {
+                // Another server may have claimed the key under a different instance lock.
+                if (await OperationQueue.ExistingRequestAsync(db, clientRequestId, type, id, input, cancellationToken) is { } claimed)
+                    return claimed;
+                throw;
+            }
         }
         // Queue backpressure must not prevent an emergency stop from canceling this committed job.
         return await operations.HandoffCommittedAsync(job, async (_, _, token) =>
@@ -247,11 +259,8 @@ public sealed class ProcessSupervisor(
         var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == server.JavaRuntimeId, cancellationToken)
             ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
         var probed = await javaDiscovery.ProbeAsync(runtime.Path, runtime.IsCustom, cancellationToken);
-        var required = server.RequiredJavaMajor > 0 ? server.RequiredJavaMajor : MinecraftJavaVersion.Required(server.Version);
-        if (probed.Major < required)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{(server.Kind == ServerKind.Velocity ? "Velocity" : "Minecraft")} {server.Version} requires Java {required} or newer.");
-        if (server.Kind == ServerKind.Forge && required == 8 && probed.Major != 8)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
+        var required = MinecraftJavaVersion.Required(server.Kind, server.Version, server.RequiredJavaMajor);
+        MinecraftJavaVersion.RequireCompatible(server.Kind, server.Version, required, probed.Major);
         var instance = paths.Instance(server.Id);
         var launchTarget = ResolveLaunchTarget(instance, server.LaunchTarget);
         if (!File.Exists(launchTarget)) throw new PanelException(409, "OPERATION_FAILED", "The server launch target is missing.");
@@ -268,6 +277,16 @@ public sealed class ProcessSupervisor(
             if (server.State == ServerState.Stopped) return;
             if (server.State == ServerState.Crashed)
             {
+                // The runtime can own a pending restart even when its process is gone.
+                // Cancel that restart before presenting a stable recovery target.
+                await persistentRuntime.RefreshAsync(cancellationToken);
+                if (persistentRuntime.Get(id) is not null)
+                {
+                    var stopped = await persistentRuntime.StopAsync(id, cancellationToken);
+                    if (stopped.State != RuntimeProcessState.Stopped)
+                        throw PanelProblems.Conflict("SERVER_BUSY", "The runtime has not confirmed a stop. Refresh before restoring.");
+                    _runtimeStates[id] = stopped.State;
+                }
                 server.State = ServerState.Stopped; server.CrashAttempts = 0; server.StartedAt = null; server.ProcessId = null;
                 await db.SaveChangesAsync(cancellationToken); await PublishStateAsync(server, cancellationToken); return;
             }
@@ -633,13 +652,15 @@ public sealed class ProcessSupervisor(
         if (persistentRuntime.Enabled)
         {
             var snapshot = persistentRuntime.Get(id);
-            return snapshot is null ? new(0, 0, 0, 0, 0, 0, 0, 0, false, 0) : new(snapshot.CpuPercent, snapshot.MemoryUsedMb, snapshot.MemoryPeakMb, snapshot.SwapUsedMb,
-                snapshot.AnonymousMemoryMb, snapshot.FileMemoryMb, snapshot.KernelMemoryMb, snapshot.SocketMemoryMb, snapshot.MemoryEnforced, snapshot.UptimeSeconds);
+            return snapshot is null ? new(0, 0, 0, 0, 0, 0, 0, 0, false, 0, Available: false) : new(snapshot.CpuPercent, snapshot.MemoryUsedMb, snapshot.MemoryPeakMb, snapshot.SwapUsedMb,
+                snapshot.AnonymousMemoryMb, snapshot.FileMemoryMb, snapshot.KernelMemoryMb, snapshot.SocketMemoryMb, snapshot.MemoryEnforced, snapshot.UptimeSeconds,
+                snapshot.MetricsAvailable && PersistentRuntimeClient.IsActive(snapshot.State) &&
+                DateTimeOffset.UtcNow - snapshot.UpdatedAt < TimeSpan.FromSeconds(15), snapshot.UpdatedAt);
         }
-        if (!_processes.TryGetValue(id, out var managed)) return new(0, 0, 0, 0, 0, 0, 0, 0, false, 0);
+        if (!_processes.TryGetValue(id, out var managed)) return new(0, 0, 0, 0, 0, 0, 0, 0, false, 0, Available: false);
         try
         {
-            if (managed.Process.HasExited) return new(0, 0, 0, 0, 0, 0, 0, 0, managed.Cgroup?.MemoryEnforced == true, 0);
+            if (managed.Process.HasExited) return new(0, 0, 0, 0, 0, 0, 0, 0, managed.Cgroup?.MemoryEnforced == true, 0, Available: false);
         }
         catch { }
         return managed.Metrics.Sample(managed.Process, managed.Cgroup, cgroups).Metrics;
@@ -889,13 +910,13 @@ internal sealed class ProcessMetricSampler(DateTimeOffset startedAt, TimeSpan in
                     (memory?.KernelBytes ?? 0) / 1024d / 1024d,
                     (memory?.SocketBytes ?? 0) / 1024d / 1024d,
                     cgroup?.MemoryEnforced == true,
-                    Math.Max(0, (long)(now - _startedAt).TotalSeconds)));
+                    Math.Max(0, (long)(now - _startedAt).TotalSeconds), SampleTime: now));
             }
         }
         catch
         {
             var now = DateTimeOffset.UtcNow;
-            return (now, new(0, 0, 0, 0, 0, 0, 0, 0, cgroup?.MemoryEnforced == true, Math.Max(0, (long)(now - _startedAt).TotalSeconds)));
+            return (now, new(0, 0, 0, 0, 0, 0, 0, 0, cgroup?.MemoryEnforced == true, Math.Max(0, (long)(now - _startedAt).TotalSeconds), Available: false, SampleTime: now));
         }
     }
 }

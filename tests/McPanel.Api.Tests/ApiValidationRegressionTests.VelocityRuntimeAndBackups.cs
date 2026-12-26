@@ -83,7 +83,7 @@ public sealed partial class ApiValidationRegressionTests
         {
             db.Servers.Add(new ServerEntity
             {
-                Id = paperId, Name = "Hourly Paper", Kind = ServerKind.Paper, Version = "1.20.4", State = ServerState.Stopped,
+                Id = paperId, Name = "Hourly Paper", CreatedAt = DateTimeOffset.UtcNow.AddHours(-2), Kind = ServerKind.Paper, Version = "1.20.4", State = ServerState.Stopped,
                 Port = SwitchedPort, MemoryMb = 512, InitialMemoryMb = 512, MemoryLimitMb = 512, JavaRuntimeId = JavaId
             });
             db.Jobs.Add(new JobEntity { Id = Guid.NewGuid(), Type = "Backup", ServerId = _serverId, State = JobState.Failed, Error = "Disk full" });
@@ -113,9 +113,9 @@ public sealed partial class ApiValidationRegressionTests
         Assert.Equal("ACTION_UNAVAILABLE", error.Code);
         await Assert.ThrowsAsync<McPanel.Api.Infrastructure.PanelException>(() => scheduler.UpdateAsync(_serverId, schedule.Id,
             request with { Actions = [new("InventoryBackup"), new("InventoryBackup")] }, default));
-        var run = typeof(SchedulerService).GetMethod("RunAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-
-        await (Task)run.Invoke(scheduler, [schedule.Id, CancellationToken.None])!;
+        await scheduler.RunNowAsync(_serverId,schedule.Id,default);
+        var pending=Assert.Single(await scheduler.ListAsync(_serverId,default));
+        await scheduler.RunAsync(schedule.Id,pending.Revision!,default);
 
         await using var state = await CreateStateAsync();
         var stored = await state.Schedules.AsNoTracking().SingleAsync(x => x.Id == schedule.Id);

@@ -133,6 +133,9 @@ internal static class TestArchives
 
 internal static class TestSupport
 {
+    // Import tests need a real executable, including on developer hosts with a user-managed JDK.
+    public static string JavaExecutable => Environment.GetEnvironmentVariable("JAVA_HOME") is {Length: > 0} home
+        ? Path.Combine(home,"bin",OperatingSystem.IsWindows()?"java.exe":"java") : "/usr/bin/java";
     public static (PanelOptions Options, PanelPaths Paths) CreatePaths(string root, Action<PanelOptions>? configure = null)
     {
         var options = new PanelOptions

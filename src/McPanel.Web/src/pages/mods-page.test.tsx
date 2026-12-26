@@ -21,9 +21,9 @@ vi.mock("@/lib/api", async (importOriginal) => {
   installModrinthMod: vi.fn(),
   installModrinthPlugin: vi.fn(),
   uploadPlugin: vi.fn(),
-  modpackChanges: vi.fn(),
+  modpackChanges: vi.fn(),modpackRepairPreview:vi.fn(),repairModpackFile:vi.fn(),
   job: vi.fn(),
-  extensionUpdates: vi.fn(),
+  extensionUpdates: vi.fn(),extensionBatch:vi.fn().mockResolvedValue({batch:null}),
   markExtensionUpdatesSeen: vi.fn(),
   checkExtensionUpdates: vi.fn(),
   applyExtensionUpdate: vi.fn(),
@@ -35,6 +35,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
 })
 
 const mockedApi = vi.mocked(api)
+afterEach(()=>sessionStorage.clear())
 const files: ModFileDto[] = [
   {
     fileName: "example.jar", size: 1536, metadataFormat: "fabric.mod.json", status: "Parsed", license: "MIT", message: null,
@@ -64,6 +65,7 @@ describe("ModsPage", () => {
   beforeEach(() => {
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1024 })
     mockedApi.mods.mockResolvedValue(files)
+    mockedApi.extensionBatch.mockResolvedValue({batch:null})
     mockedApi.plugins.mockResolvedValue([{
       fileName: "example-plugin.jar", size: 2048, metadataFormat: "paper-plugin.yml", status: "Parsed",
       license: null, message: null,
@@ -272,10 +274,43 @@ describe("ModsPage", () => {
     await user.click(screen.getByRole("button", { name: "Install mod" }))
     await waitFor(() => expect(mockedApi.previewModrinthInstall).toHaveBeenCalledWith("server-1", "mod", {
       projectId: "project-1", versionId: "version-1", selectedDependencyProjectIds: ["dependency-1"], reinstall: false,
-    }))
+    }, expect.any(AbortSignal)))
     await waitFor(() => expect(mockedApi.installModrinthMod).toHaveBeenCalledWith(
       "server-1", "project-1", "version-1", ["dependency-1"], false, undefined, [],
     ))
+  })
+
+  it("requires acknowledgment of an unresolved dependency and ties it to the exact plan",async()=>{
+    const user=userEvent.setup()
+    mockedApi.previewModrinthInstall.mockResolvedValue({replacements:[],plan:{
+      platform:"Fabric",gameVersion:"1.21.8",revision:"r1",restartRequired:true,needsOverride:true,
+      files:[{action:"Add",name:"Nested library",size:52},{action:"Skip",name:"External library",size:0,warning:"Install the library manually."}],
+    }})
+    renderPage()
+    await user.click(await screen.findByRole("tab",{name:"Browse Modrinth"}))
+    await user.click(await screen.findByRole("button",{name:"Choose Example Project"}))
+    expect(await screen.findByText("Install the library manually.")).toBeVisible()
+    expect(screen.getByText("Nested library")).toBeVisible()
+    const submit=screen.getByRole("button",{name:"Install mod"})
+    expect(submit).toBeDisabled()
+    await user.click(screen.getByRole("checkbox",{name:"Accept unmet requirements"}))
+    await user.click(submit)
+    await waitFor(()=>expect(mockedApi.installModrinthMod).toHaveBeenCalledWith("server-1","project-1","version-1",["dependency-1"],false,undefined,[],{planRevision:"r1",allowMissingRequirements:true}))
+  })
+
+  it("keeps the catalog search and gallery across tabs and resets to this server",async()=>{
+    const user=userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole("tab",{name:"Browse Modrinth"}))
+    await user.type(await screen.findByRole("textbox",{name:"Search Modrinth mods"}),"example")
+    await user.click(screen.getByRole("button",{name:"Search"}))
+    await user.click(screen.getByRole("button",{name:"Gallery view"}))
+    await user.click(screen.getByRole("tab",{name:/Installed/}))
+    await user.click(screen.getByRole("tab",{name:"Browse Modrinth"}))
+    expect(screen.getByRole("textbox",{name:"Search Modrinth mods"})).toHaveValue("example")
+    expect(document.querySelector('[data-modrinth-card="gallery"]')).not.toBeNull()
+    await user.click(screen.getByRole("button",{name:"Reset to server defaults"}))
+    expect(screen.getByRole("textbox",{name:"Search Modrinth mods"})).toHaveValue("")
   })
 
   it("defaults filters to the server and swaps between list and gallery views", async () => {
@@ -289,7 +324,7 @@ describe("ModsPage", () => {
       gameVersion: "1.21.8",
       loader: "fabric",
       limit: 20,
-    })
+    }, expect.any(AbortSignal))
     expect(screen.getByRole("combobox", { name: "Minecraft version" })).toHaveTextContent("1.21.8")
     expect(screen.getByRole("combobox", { name: "Loader" })).toHaveTextContent("Fabric")
     expect(document.querySelector('[data-slot="avatar"]')).toHaveClass("size-24", "rounded-xl")
@@ -322,7 +357,7 @@ describe("ModsPage", () => {
       gameVersion: "1.21.8",
       loader: "paper",
       limit: 20,
-    })
+    }, expect.any(AbortSignal))
     await user.click(screen.getByRole("button", { name: "Choose Example Plugin" }))
     await user.click(await screen.findByRole("button", { name: "Install plugin" }))
     await waitFor(() => expect(mockedApi.installModrinthPlugin).toHaveBeenCalledWith(
@@ -511,7 +546,37 @@ describe("ModsPage", () => {
     expect(await screen.findByText("config/example.cfg")).toBeVisible()
     expect(screen.getByText("mods/added.jar")).toBeVisible()
     expect(screen.getByText("1 modified")).toBeVisible()
-    expect(screen.getByText("1 added mods")).toBeVisible()
+    expect(screen.getByText("1 added mod")).toBeVisible()
+  })
+
+  it("filters a pack scan, follows the file and confirms only the reviewed original",async()=>{
+    const user=userEvent.setup()
+    const plan={path:"config/example.cfg",pack:"Pack",version:"1.0",ready:true,revision:"r123",originalBytes:10,currentBytes:12,backupSourceBytes:2400,peakBytes:8000,availableBytes:12500,source:"Original pack archive"}
+    mockedApi.modpackRepairPreview.mockResolvedValue(plan)
+    mockedApi.repairModpackFile.mockResolvedValue({id:"r-job",type:"ModpackRepair",progress:0,state:"Queued"})
+    mockedApi.job.mockResolvedValue({id:"r-job",type:"ModpackRepair",progress:100,state:"Completed",resultBackupId:"safety"})
+    renderPage()
+    await user.click(await screen.findByRole("tab",{name:"Changes"}))
+    await user.type(await screen.findByRole("searchbox",{name:"Search paths"}),"CONFIG")
+    expect(screen.queryByText("mods/added.jar")).not.toBeInTheDocument()
+    expect(screen.getByRole("link",{name:"Open in Files"})).toHaveAttribute("href","/servers/server-1/files?folder=config&filter=example.cfg")
+    await user.click(screen.getByRole("button",{name:"Clear filters"}))
+    expect(screen.getAllByRole("button",{name:/Review repair/})).toHaveLength(1)
+    await user.click(screen.getByRole("button",{name:/Review repair/}))
+    expect(await screen.findByText(/Original pack archive/)).toBeVisible()
+    expect(mockedApi.repairModpackFile).not.toHaveBeenCalled()
+    await user.click(screen.getByRole("button",{name:"Back up and repair"}))
+    expect(mockedApi.repairModpackFile).toHaveBeenCalledWith("server-1","config/example.cfg","r123")
+    expect(await screen.findByRole("link",{name:"Open pinned safety backup"})).toHaveAttribute("href","/servers/server-1/backups?backup=safety")
+    expect(screen.getByRole("link",{name:"View repair job"})).toHaveAttribute("href","/activity?job=r-job")
+    await waitFor(()=>expect(mockedApi.modpackChanges).toHaveBeenCalledTimes(2))
+  })
+  it("requires the server to stop before reviewing a pack repair",async()=>{
+    const user=userEvent.setup()
+    renderPage("Fabric",createTestQueryClient(),"Running")
+    await user.click(await screen.findByRole("tab",{name:"Changes"}))
+    expect(await screen.findByRole("button",{name:/Review repair/})).toBeDisabled()
+    expect(screen.getByText(/Repair needs a stopped server/)).toBeVisible()
   })
 
   it("offers to replace a different installed copy of an uploaded plugin, and Escape keeps it", async () => {
@@ -603,7 +668,7 @@ describe("ModsPage", () => {
     mockedApi.previewModrinthInstall.mockResolvedValueOnce({ replacements: [] }).mockResolvedValueOnce({ replacements: [conflict] })
     mockedApi.installModrinthPlugin.mockResolvedValueOnce({
       id: "plugin-job", type: "InstallPlugin", state: "Failed", progress: 100, serverId: "server-1",
-      error: "Example 1.0 (example-spigot.jar) is already installed and would be replaced by Example 1.1 (example-paper.jar). Confirm the replacement to continue.",
+      error:"Recheck installed files.",errorCode:"PLUGIN_ALREADY_INSTALLED",replacements:[conflict],
     })
     renderPluginsPage()
     await user.click(await screen.findByRole("tab", { name: "Browse Modrinth" }))
@@ -740,6 +805,36 @@ describe("ModsPage", () => {
     return await screen.findByRole("alertdialog", { name })
   }
 
+  it("filters, selects one update and submits the reviewed pair only",async()=>{
+    const user=userEvent.setup()
+    mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar","Sodium","1","2"),withUpdate("lithium.jar","Lithium","2","3")])
+    mockedApi.applyExtensionUpdates.mockImplementation(async(_id,_kind,updates)=>admitted(updates,{},"Completed"))
+    renderPage()
+    await user.type(await screen.findByRole("searchbox",{name:"Search installed files"}),"lith")
+    expect(screen.queryByText("Sodium")).not.toBeInTheDocument()
+    await user.click(screen.getByRole("checkbox",{name:"Select lithium.jar for update"}))
+    await user.click(screen.getByRole("button",{name:"Update selected (1)"}))
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button",{name:"Update selected"}))
+    await waitFor(()=>expect(mockedApi.applyExtensionUpdates.mock.calls[0]?.[2]).toEqual([pair("lithium.jar","Lithium","2","3")]))
+  })
+
+  it("loads a partial batch after a reload and retries only confirmed failures",async()=>{
+    const user=userEvent.setup()
+    const pairs=[pair("a.jar","Alpha","1","2"),pair("b.jar","Bravo","1","2"),pair("c.jar","Charlie","1","2")]
+    mockedApi.mods.mockResolvedValue([withUpdate("a.jar","Alpha","1","2"),withUpdate("b.jar","Bravo","1","2"),withUpdate("c.jar","Charlie","1","2")])
+    mockedApi.extensionBatch.mockResolvedValue({batch:{batchId:"prior",createdAt:new Date().toISOString(),
+      entries:pairs.map((pair,i)=>({...pair,jobId:String(i)})),jobs:[job("0","Completed"),job("1","Failed"),{...job("2","Failed"),state:"Interrupted"}],
+    }})
+    mockedApi.applyExtensionUpdates.mockImplementation(async(_id,_kind,updates)=>admitted(updates,{},"Completed"))
+    renderPage()
+    await user.click(await screen.findByRole("button",{name:"View batch report"}))
+    expect(await screen.findByRole("link",{name:"View job 2"})).toHaveAttribute("href","/activity?job=2")
+    await user.click(screen.getByRole("button",{name:"Done"}))
+    await user.click(await screen.findByRole("button",{name:"Retry 1 failed"}))
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button",{name:"Retry failed"}))
+    await waitFor(()=>expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledWith("server-1","mod",[pairs[1]],expect.any(String),"prior"))
+  })
+
   it("applies exactly the displayed pairs in one request, even when a refresh finds more or the confirm is pressed twice", async () => {
     const success = vi.spyOn(toast, "success")
     mockedApi.mods.mockResolvedValue([withUpdate("sodium.jar", "Sodium", "0.5.11", "0.6.13"), withUpdate("lithium.jar", "Lithium", "0.14.3", "0.15.0")])
@@ -765,7 +860,7 @@ describe("ModsPage", () => {
     expect(mockedApi.applyExtensionUpdates.mock.calls).toEqual([["server-1", "mod", [
       pair("sodium.jar", "Sodium", "0.5.11", "0.6.13"),
       pair("lithium.jar", "Lithium", "0.14.3", "0.15.0"),
-    ]]])
+    ],expect.any(String),undefined]])
     expect(mockedApi.applyExtensionUpdate).not.toHaveBeenCalled()
     success.mockRestore()
   })
@@ -878,7 +973,7 @@ describe("ModsPage", () => {
   })
   const confirmedLibrary = (installed: string, incoming = "lib-2.jar") =>
     [{ fileName: installed, sha512: `sha-${installed}`, incomingSha512: `sha-${incoming}` }]
-  const replacePrompt = "Library 1.0 (lib.jar) is already installed and would be replaced by Library 2.0 (lib-2.jar). Confirm the replacement to continue."
+  const changedLibrary=(id:string)=>({...job(id,"Failed","Library changed."),errorCode:"PROJECT_ALREADY_INSTALLED",replacements:[libraryReplacement("lib.jar")]})
 
   it("asks before Update all replaces other files, lists each under its update, and sends the confirmation only with it", async () => {
     const success = vi.spyOn(toast, "success")
@@ -911,7 +1006,7 @@ describe("ModsPage", () => {
     expect(mockedApi.applyExtensionUpdates.mock.calls).toEqual([["server-1", "mod", [
       { ...pair("sodium.jar", "Sodium", "0.5.11", "0.6.13"), replace: undefined },
       { ...pair("lithium.jar", "Lithium", "0.14.3", "0.15.0"), replace: confirmedLibrary("lib.jar") },
-    ]]])
+    ],expect.any(String),undefined]])
     success.mockRestore()
   })
 
@@ -944,7 +1039,7 @@ describe("ModsPage", () => {
       ({ replacements: update.fileName === "lithium.jar" && lithiumRuns > 0 ? [libraryReplacement("lib.jar")] : [] }))
     mockedApi.applyExtensionUpdates.mockImplementation(async (_id, _kind, updates) => admitted(updates))
     mockedApi.job.mockImplementation(async (id) => {
-      if (id === "job-lithium.jar" && lithiumRuns++ === 0) return job(id, "Failed", replacePrompt)
+      if (id === "job-lithium.jar" && lithiumRuns++ === 0) return changedLibrary(id)
       return job(id, "Completed")
     })
     renderPage()
@@ -969,7 +1064,7 @@ describe("ModsPage", () => {
     let runs = 0
     mockedApi.previewExtensionUpdate.mockImplementation(async () => ({ replacements: runs > 0 ? [libraryReplacement("lib.jar")] : [] }))
     mockedApi.applyExtensionUpdate.mockResolvedValue(job("update-job"))
-    mockedApi.job.mockImplementation(async (id) => runs++ === 0 ? job(id, "Failed", replacePrompt) : job(id, "Completed"))
+    mockedApi.job.mockImplementation(async (id) => runs++ === 0 ? changedLibrary(id) : job(id, "Completed"))
     renderPage()
     await screen.findByText("Sodium")
     fireEvent.click(screen.getByRole("button", { name: "Update Sodium to 0.6.13" }))
@@ -1018,7 +1113,7 @@ describe("ModsPage", () => {
     expect(within(dialog).getByRole("listitem")).toHaveTextContent("LuckPerms5.4.0")
     fireEvent.click(within(dialog).getByRole("button", { name: "Update all" }))
     await waitFor(() => expect(error).toHaveBeenCalledWith("No plugins were updated", { description: "1 not updated; see the list on this page." }))
-    expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledWith("server-1", "plugin", [pair("luckperms.jar", "LuckPerms", "5.4.0", "5.5.0")])
+    expect(mockedApi.applyExtensionUpdates).toHaveBeenCalledWith("server-1", "plugin", [pair("luckperms.jar", "LuckPerms", "5.4.0", "5.5.0")],expect.any(String),undefined)
     expect(screen.getByRole("list", { name: "plugins not updated" })).toHaveTextContent("LuckPerms: Plugins cannot be changed while the server is changing state.")
     error.mockRestore()
   })

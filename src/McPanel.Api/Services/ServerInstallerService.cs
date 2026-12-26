@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using McPanel.Api.Configuration;
 using McPanel.Api.Contracts;
@@ -21,6 +22,7 @@ public sealed partial class ServerInstallerService(
     AsyncKeyedLock keyedLock,
     GateProxyService gate,
     ILogger<ServerInstallerService> logger,
+    SoftwareActivationService activations,
     CustomJarService? customJars = null,
     InstancePermissionService? permissions = null)
 {
@@ -31,7 +33,7 @@ public sealed partial class ServerInstallerService(
         using var creationLock = clientRequestId is null
             ? null : await keyedLock.AcquireAsync(Guid.ParseExact(clientRequestId, "N"), cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        if (await ExistingCreateAsync(db, clientRequestId, cancellationToken) is { } existing) return existing;
+        if (await ExistingCreateAsync(db, clientRequestId, request, cancellationToken) is { } existing) return existing;
         if (request.Kind == ServerKind.CustomJar)
             await (customJars ?? throw new InvalidOperationException("Custom JAR service is unavailable."))
                 .InspectAsync(request.CustomJarImportToken!, cancellationToken);
@@ -97,7 +99,7 @@ public sealed partial class ServerInstallerService(
         using var creationLock = clientRequestId is null
             ? null : await keyedLock.AcquireAsync(Guid.ParseExact(clientRequestId, "N"), cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        if (await ExistingCreateAsync(db, clientRequestId, cancellationToken) is { } existing) return existing;
+        if (await ExistingCreateAsync(db, clientRequestId, request, cancellationToken) is { } existing) return existing;
         var inspection = await modpacks.InspectAsync(request.ImportToken, cancellationToken);
         ValidateCommon(request.Name, inspection.MinecraftVersion, request.JavaRuntimeId,
             request.MemoryMb, request.Port, request.EulaAccepted);
@@ -139,16 +141,19 @@ public sealed partial class ServerInstallerService(
         }
     }
 
-    public async Task<JobDto> QueueUpdateAsync(Guid id, CancellationToken cancellationToken)
+    public async Task<JobDto> QueueUpdateAsync(Guid id, CancellationToken cancellationToken, string? clientRequestId = null, string? revision = null)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var kind = await db.Servers.Where(x => x.Id == id).Select(x => (ServerKind?)x.Kind).SingleOrDefaultAsync(cancellationToken)
             ?? throw PanelProblems.NotFound("Server");
+        if (revision is not null && kind is ServerKind.Gate or ServerKind.CustomJar)
+            throw PanelProblems.Conflict("SOFTWARE_CHANGED", "The installed software changed. Review the update again.");
         return kind == ServerKind.Gate
-            ? await gate.QueueUpdateAsync(id, false, cancellationToken)
+            ? await gate.QueueUpdateAsync(id, false, cancellationToken, clientRequestId: clientRequestId)
             : kind == ServerKind.CustomJar
                 ? throw PanelProblems.Conflict("CUSTOM_JAR_UPDATE_UNSUPPORTED", "Change the Custom JAR server core from Runtime.")
-                : await operations.EnqueueAsync("Update", id, (_, jobId, token) => UpdateAsync(id, jobId, token), cancellationToken, inputJson: "{}");
+                : await operations.EnqueueAsync("Update", id, (_, jobId, token) => UpdateAsync(id, jobId, revision, token),
+                    cancellationToken, clientRequestId, inputJson: revision is null ? "{}" : JsonSerializer.Serialize(new { revision }));
     }
 
     public async Task<(ServerEntity Server, JobDto Job)> CreateGateAsync(
@@ -161,7 +166,7 @@ public sealed partial class ServerInstallerService(
         using var creationLock = clientRequestId is null
             ? null : await keyedLock.AcquireAsync(Guid.ParseExact(clientRequestId, "N"), cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        if (await ExistingCreateAsync(db, clientRequestId, cancellationToken) is { } existing) return existing;
+        if (await ExistingCreateAsync(db, clientRequestId, request, cancellationToken) is { } existing) return existing;
         if (await db.Servers.AnyAsync(x => x.Port == request.Port, cancellationToken))
             throw PanelProblems.Conflict("PORT_IN_USE", "The selected real listener port is already assigned to another server.");
         try { ProcessSupervisor.EnsurePortAvailable(request.Port); }
@@ -179,7 +184,7 @@ public sealed partial class ServerInstallerService(
             State = ServerState.Installing, EulaAcceptedAt = DateTimeOffset.UtcNow, LaunchTarget = "gate"
         };
         var pending = OperationQueue.CreatePending("GateInstall", entity.Id, clientRequestId);
-        pending.InputJson = System.Text.Json.JsonSerializer.Serialize(request with { Version = release.Version });
+        pending.InputJson = JsonSerializer.Serialize(request);
         db.Servers.Add(entity);
         db.GateSettings.Add(new GateSettingsEntity { ServerId = entity.Id });
         db.Jobs.Add(pending);
@@ -242,10 +247,7 @@ public sealed partial class ServerInstallerService(
 
     private static void EnsureJavaCompatible(ServerEntity server, int actualMajor, int requiredMajor)
     {
-        if (actualMajor < requiredMajor)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{SoftwareName(server)} requires Java {requiredMajor} or newer.");
-        if (server.Kind == ServerKind.Forge && requiredMajor == 8 && actualMajor != 8)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
+        MinecraftJavaVersion.RequireCompatible(server.Kind, server.Version, requiredMajor, actualMajor);
     }
 
     internal sealed record StagedOfficialDistribution(
@@ -330,15 +332,47 @@ public sealed partial class ServerInstallerService(
         Directory.Move(stage, destination);
     }
 
+    // Match the original intent before claiming any single-use inputs. Never compare against
+    // the mutable server record or resolve "latest" a second time for a retry.
+    internal static bool SameCreation(JobEntity job, object request)
+    {
+        if (job.InputJson is null) return false;
+        try
+        {
+            return request switch
+            {
+                CreateServerRequest server when job.Type == "Install" &&
+                    JsonSerializer.Deserialize<CreateServerRequest>(job.InputJson) is { } old =>
+                    (server with { Name = server.Name.Trim(), ClientRequestId = null }) ==
+                    (old with { Name = old.Name.Trim(), ClientRequestId = null }),
+                CreateGateServerRequest gate when job.Type == "GateInstall" &&
+                    JsonSerializer.Deserialize<CreateGateServerRequest>(job.InputJson) is { } old =>
+                    (gate with { Name = gate.Name.Trim(), ClientRequestId = null }) ==
+                    (old with { Name = old.Name.Trim(), ClientRequestId = null }),
+                CreateModpackServerRequest pack when job.Type == "InstallModpack" &&
+                    JsonSerializer.Deserialize<CreateModpackServerRequest>(job.InputJson) is { } old =>
+                    (pack with { Name = pack.Name?.Trim() ?? "", ClientRequestId = null, SelectedOptionalFiles = null }) ==
+                    (old with { Name = old.Name.Trim(), ClientRequestId = null, SelectedOptionalFiles = null }) &&
+                    (pack.SelectedOptionalFiles is null) == (old.SelectedOptionalFiles is null) &&
+                    (pack.SelectedOptionalFiles ?? []).Order(StringComparer.Ordinal).SequenceEqual((old.SelectedOptionalFiles ?? []).Order(StringComparer.Ordinal)),
+                _ => false
+            };
+        }
+        catch (JsonException) { return false; }
+    }
+
     private async Task<(ServerEntity Server, JobDto Job)?> ExistingCreateAsync(
-        StateDbContext db, string? clientRequestId, CancellationToken cancellationToken)
+        StateDbContext db, string? clientRequestId, object request, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(clientRequestId)) return null;
         var job = await db.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.ClientRequestId == clientRequestId, cancellationToken);
-        if (job?.ServerId is not { } serverId) return null;
+        if (job is null) return null;
+        if (job.ServerId is not { } serverId || !SameCreation(job, request))
+            throw PanelProblems.Conflict("REQUEST_ID_CONFLICT", "This request ID belongs to another operation. Review the original job in Activity.");
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken);
         var dto = await operations.GetAsync(job.Id, cancellationToken);
-        return server is not null && dto is not null ? (server, dto) : null;
+        return server is not null && dto is not null ? (server, dto)
+            : throw PanelProblems.Conflict("REQUEST_ID_CONFLICT", "This request has already been used. The original registration is unavailable.");
     }
 
     internal async Task InstallAsync(Guid id, Guid jobId, bool includeExperimental, CancellationToken cancellationToken)
@@ -470,57 +504,86 @@ public sealed partial class ServerInstallerService(
         }
     }
 
-    private async Task UpdateAsync(Guid id, Guid jobId, CancellationToken cancellationToken)
+    private async Task UpdateAsync(Guid id, Guid jobId, string? revision, CancellationToken cancellationToken)
     {
         using var serverLock = await keyedLock.AcquireAsync(id, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         if (server.State != ServerState.Stopped) throw PanelProblems.Conflict("SERVER_NOT_STOPPED", "Stop the server before updating it.");
+        if (server.RecoveryRequired) throw PanelProblems.Conflict("RECOVERY_REQUIRED", "Complete recovery before updating.");
         var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
-        server.State = ServerState.Updating; await db.SaveChangesAsync(cancellationToken);
+        var original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(server);
         var stage = Path.Combine(paths.Staging, $"update-{id:N}-{jobId:N}");
+        var rollback = Path.Combine(paths.Staging, $"software-rollback-{id:N}-{jobId:N}");
+        SoftwareActivationService.ActivationTransaction? activation = null;
+        server.State = ServerState.Updating;
+        await db.SaveChangesAsync(cancellationToken);
         try
         {
             Directory.CreateDirectory(stage);
             await operations.ProgressAsync(jobId, 15, "Resolving latest pinned-version build", cancellationToken);
             var plan = await catalog.ResolveAsync(server.Kind, server.Version, null, null, null, server.IsExperimental, cancellationToken);
+            ServerSoftwareService.CheckReview(server, revision, plan);
             EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
-            var artifact = Path.Combine(stage, plan.Artifact.FileName);
-            IReadOnlyList<string> changedPaths;
-            await downloads.DownloadAsync(plan.Artifact, artifact, cancellationToken);
-            await operations.ProgressAsync(jobId, 60, "Activating verified update", cancellationToken);
-            if (IsModLoader(server.Kind))
-            {
-                var launch = await RunLoaderInstallerAsync(server, runtime.Path, plan, artifact, stage, cancellationToken);
-                File.Delete(artifact);
-                changedPaths = Directory.EnumerateFileSystemEntries(stage, "*", SearchOption.AllDirectories)
-                    .Select(path => Path.Combine(paths.Instance(id), Path.GetRelativePath(stage, path)))
-                    .ToArray();
-                CopyDirectory(stage, paths.Instance(id));
-                server.LaunchMode = launch.Mode; server.LaunchTarget = launch.Target;
-                server.LoaderVersion = plan.LoaderVersion; server.InstallerVersion = plan.InstallerVersion;
-            }
-            else
-            {
-                var serverJar = Path.Combine(paths.Instance(id), "server.jar");
-                File.Move(artifact, serverJar, true);
-                changedPaths = [serverJar];
-                server.DistributionBuild = plan.Build;
-            }
-            server.RequiredJavaMajor = plan.RequiredJavaMajor;
-            server.IsExperimental = plan.Experimental;
-            server.State = ServerState.Stopped; server.RestartRequired = false; server.UpdatedAt = DateTimeOffset.UtcNow;
+            var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage,
+                (progress, message) => operations.ProgressAsync(jobId, progress, message, cancellationToken), 30, 50, cancellationToken);
+            if (!IsModLoader(server.Kind))
+                staged = StageLaunchTarget(stage, server.LaunchTarget, staged);
+            await operations.ProgressAsync(jobId, 70, $"Activating {staged.LaunchTarget}", cancellationToken);
+            activation = activations.Begin(id, stage, rollback, original);
+            activation.Activate();
+            var target = ProcessSupervisor.ResolveLaunchTarget(paths.Instance(id), staged.LaunchTarget);
+            if (!File.Exists(target) || !activation.ActivatedPaths.Contains(target, StringComparer.Ordinal))
+                throw PanelProblems.Conflict("UPDATE_TARGET_MISSING", "The update did not contain its declared launch target.");
+            if (permissions is not null) await permissions.NormalizeMutationsAsync(id, activation.ActivatedPaths, cancellationToken);
+            ApplyStagedDistribution(server, staged);
+            server.State = ServerState.Stopped;
+            server.RestartRequired = false;
+            server.UpdatedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(cancellationToken);
-            if (permissions is not null) await permissions.NormalizeMutationsAsync(id, changedPaths, cancellationToken);
-            await console.AppendAsync(id, "system", server.Kind == ServerKind.Velocity
-                ? $"Updated Velocity {server.Version} to build {server.DistributionBuild}."
-                : $"Updated {server.Kind} for Minecraft {server.Version}.", cancellationToken);
+            activation.MarkCommitted();
+            try { activation.Commit(); }
+            catch (Exception exception) { logger.LogWarning(exception, "Committed update for {ServerId} requires rollback cleanup", id); }
+            try
+            {
+                await console.AppendAsync(id, "system", $"Updated {server.Kind} {server.Version} at {server.LaunchTarget} to build {server.DistributionBuild ?? server.LoaderVersion}.", cancellationToken);
+            }
+            catch (Exception exception) { logger.LogWarning(exception, "Could not append update log for {ServerId}", id); }
         }
         catch
         {
-            server.State = ServerState.Stopped; await db.SaveChangesAsync(CancellationToken.None); throw;
+            if (activation?.IsCommitRecorded != true)
+            {
+                original.Restore(server);
+                try { activation?.PrepareRollback(); activation?.Rollback(); }
+                catch (Exception failure)
+                {
+                    server.RequireRecovery("Update rollback failed. Preserve the software recovery files.");
+                    logger.LogError(failure, "Update rollback failed for {ServerId}", id);
+                }
+                await db.SaveChangesAsync(CancellationToken.None);
+            }
+            throw;
         }
-        finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
+        finally
+        {
+            try { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
+            catch (Exception exception) { logger.LogWarning(exception, "Could not clean up update staging for {ServerId}", id); }
+        }
+    }
+
+    internal static StagedOfficialDistribution StageLaunchTarget(string stage, string target, StagedOfficialDistribution staged)
+    {
+        if (!target.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+            throw PanelProblems.Conflict("UPDATE_TARGET_INVALID", "Review the launch target in Runtime before updating.");
+        var destination = ProcessSupervisor.ResolveLaunchTarget(stage, target);
+        var source = ProcessSupervisor.ResolveLaunchTarget(stage, staged.LaunchTarget);
+        if (!string.Equals(source, destination, StringComparison.Ordinal))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Move(source, destination);
+        }
+        return staged with { LaunchTarget = Path.GetRelativePath(stage, destination).Replace(Path.DirectorySeparatorChar, '/') };
     }
 
     internal async Task<(LaunchMode Mode, string Target)> RunLoaderInstallerAsync(

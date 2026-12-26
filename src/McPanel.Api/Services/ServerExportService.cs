@@ -10,8 +10,8 @@ namespace McPanel.Api.Services;
 public sealed class ServerExportService(PanelPaths paths, IDbContextFactory<StateDbContext> factory, BackupService backups,
     OperationQueue jobs, AsyncKeyedLock locks, IOptions<PanelOptions> options)
 {
-    public Task<Contracts.JobDto> QueueAsync(Guid id, CancellationToken token) => jobs.EnqueueAsync("ServerExport", id,
-        (_, job, cancellation) => CreateAsync(id, job, cancellation), token, inputJson: "{}");
+    public Task<Contracts.JobDto> QueueAsync(Guid id, CancellationToken token, string? clientRequestId = null) => jobs.EnqueueAsync("ServerExport", id,
+        (_, job, cancellation) => CreateAsync(id, job, cancellation), token, clientRequestId, inputJson: "{}");
     public string FilePath(Guid job) => Path.Combine(paths.Data, "exports", $"server-{job:N}.zip");
 
     private async Task CreateAsync(Guid id, Guid job, CancellationToken token)
@@ -24,10 +24,11 @@ public sealed class ServerExportService(PanelPaths paths, IDbContextFactory<Stat
         var stage = Path.Combine(paths.Staging, $"export-{job:N}"); var file = FilePath(job); var temporary = file + ".partial";
         try
         {
-            using var diskReservation = ArchiveIO.ReserveSpace(paths.Data, checked(ArchiveIO.Measure(paths.Instance(id)).Bytes * 3 + 64 * 1024 * 1024), options.Value.ReservedDiskBytes);
+            var source = ArchiveBudget.Source(paths,id);
+            using var diskReservation = ArchiveIO.ReserveSpace(paths.Data, ArchiveBudget.Export(source), options.Value.ReservedDiskBytes);
             Directory.CreateDirectory(stage); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(stage, (UnixFileMode)448); File.SetUnixFileMode(Path.GetDirectoryName(file)!, (UnixFileMode)448); }
-            var backup = await backups.CreateLockedAsync(id, job, "Server export", token);
+            var backup = await backups.CreateLockedAsync(id, job, "Server export", token, reservedSourceBytes: checked(source + 4 * 1024 * 1024));
             await backups.ExtractForRecoveryAsync(Path.Combine(paths.ServerBackups(id), backup.FileName), Path.Combine(stage, "instance"), token);
             InstancePermissionService.ProtectExportedSecrets(server.Kind, Path.Combine(stage, "instance"), paths.Instance(id));
             if (Directory.Exists(paths.ServerModpack(id))) await ArchiveIO.CopyAsync(paths.ServerModpack(id), Path.Combine(stage, "modpack"), token);
@@ -61,6 +62,7 @@ public sealed class ServerExportService(PanelPaths paths, IDbContextFactory<Stat
             if (Directory.Exists(instance) || Directory.Exists(modpack)) throw new IOException("Existing server data would be replaced.");
             server.State = ServerState.Stopped; server.ProcessId = null; server.StartedAt = null; server.StartOnBoot = false; server.CrashRecovery = false; server.CrashAttempts = 0;
             server.BackupExclusionsJson = BackupExclusions.Sanitize(server.BackupExclusionsJson);
+            BackupDeadlines.ResetForImport(server);
             InstancePermissionService.ProtectExportedSecrets(server.Kind, Path.Combine(stage, "instance"), instance);
             Directory.Move(Path.Combine(stage, "instance"), instance); movedInstance = true;
             if (Directory.Exists(Path.Combine(stage, "modpack"))) { Directory.Move(Path.Combine(stage, "modpack"), modpack); movedModpack = true; }

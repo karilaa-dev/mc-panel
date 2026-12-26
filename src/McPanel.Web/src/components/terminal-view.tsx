@@ -10,8 +10,9 @@ import { useTheme } from "@/components/theme-provider"
 export interface TerminalHandle {
   write: (event: ConsoleEventDto) => void
   clear: () => void
-  search: (term: string) => boolean
-  copy: () => Promise<void>
+  search: (term: string, backwards?: boolean) => boolean
+  text: (scope: "selection" | "visible") => string
+  replace: (events: ConsoleEventDto[], prepend?: boolean) => void
 }
 
 /** Resolves any CSS color (including oklch and light-dark) to an rgb() string xterm can parse. */
@@ -83,9 +84,37 @@ export function TerminalView({ onReady, label = "Server console output" }: { onR
       write: (event) => {
         terminal.writeln(formatTerminalEventWithAnsi(event))
       },
-      clear: () => terminal.clear(),
-      search: (term) => search.findNext(term, { caseSensitive: false, incremental: true }),
-      copy: async () => navigator.clipboard.writeText(terminal.getSelection() || terminal.buffer.active.getLine(terminal.buffer.active.cursorY)?.translateToString() || ""),
+      clear: () => {
+        terminal.clearSelection()
+        // Clear scrollback, erase the screen and home the cursor in write order.
+        terminal.write("\x1b[3J\x1b[2J\x1b[H")
+      },
+      search: (term, backwards) => {
+        if (!term) { search.clearDecorations(); terminal.clearSelection(); return false }
+        return backwards ? search.findPrevious(term) : search.findNext(term)
+      },
+      text: (scope) => {
+        if (scope === "selection") return terminal.getSelection()
+        const buffer = terminal.buffer.active
+        let text = ""
+        for (let i = 0; i < terminal.rows; i++) {
+          const line = buffer.getLine(buffer.viewportY + i)
+          if (!line) break
+          if (i > 0 && !line.isWrapped) text += "\n"
+          text += line.translateToString(true)
+        }
+        return text.trimEnd()
+      },
+      replace: (events, prepend) => {
+        const buffer = terminal.buffer.active
+        const fromEnd = buffer.baseY - buffer.viewportY
+        const previousLength = buffer.length
+        terminal.clearSelection()
+        terminal.write("\x1b[3J\x1b[2J\x1b[H" + events.map(formatTerminalEventWithAnsi).join("\r\n") + (events.length ? "\r\n" : ""), () => {
+          if (prepend) terminal.scrollToLine(Math.max(0, buffer.length - previousLength))
+          else if (fromEnd) terminal.scrollToLine(Math.max(0, buffer.baseY - fromEnd))
+        })
+      },
     })
     return () => { observer.disconnect(); terminal.dispose(); terminalRef.current = undefined }
   }, [onReady])

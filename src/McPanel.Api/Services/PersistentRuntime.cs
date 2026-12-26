@@ -29,7 +29,8 @@ public sealed record RuntimeServerSnapshot(
     DateTimeOffset UpdatedAt, int? ExitCode, bool MemoryLimitExceeded,
     double CpuPercent, double MemoryUsedMb, double MemoryPeakMb, double SwapUsedMb,
     double AnonymousMemoryMb, double FileMemoryMb, double KernelMemoryMb, double SocketMemoryMb,
-    bool MemoryEnforced, long UptimeSeconds, long DroppedLogLines = 0, string? StorageError = null, int RecoveryAttempts = 0);
+    bool MemoryEnforced, long UptimeSeconds, long DroppedLogLines = 0, string? StorageError = null, int RecoveryAttempts = 0,
+    string? GateVersion = null, bool MetricsAvailable = true);
 public sealed record RuntimeSubscription(long Revision, IReadOnlyList<RuntimeServerSnapshot> Servers);
 
 internal sealed record RuntimeWireRequest(int Version, Guid RequestId, string Operation, JsonElement Payload);
@@ -480,38 +481,39 @@ internal sealed partial class RuntimeEngine(
         Process process;
         try
         {
-        workload = cgroups.Create(launch.ServerId, launch.WorkloadKind == RuntimeWorkloadKind.Gate ? launch.MemoryLimitMb : null);
-        var start = new ProcessStartInfo
-        {
-            FileName = launch.JavaExecutable,
-            WorkingDirectory = launch.WorkingDirectory,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-        foreach (var argument in launch.Arguments) start.ArgumentList.Add(argument);
-        start.Environment.Remove("JAVA_TOOL_OPTIONS"); start.Environment.Remove("_JAVA_OPTIONS"); start.Environment.Remove("JDK_JAVA_OPTIONS");
-        foreach (var key in start.Environment.Keys.Where(x =>
-                     x.StartsWith("MCPANEL_", StringComparison.OrdinalIgnoreCase) ||
-                     x.StartsWith("ASPNETCORE_", StringComparison.OrdinalIgnoreCase) ||
-                     x.Equals("GATE_VELOCITY_SECRET", StringComparison.OrdinalIgnoreCase) ||
-                     x.Equals("GATE_BUNGEEGUARD_SECRET", StringComparison.OrdinalIgnoreCase)).ToArray())
-            start.Environment.Remove(key);
-        if (launch.VelocitySecretFile is not null)
-            start.Environment["GATE_VELOCITY_SECRET"] = (await File.ReadAllTextAsync(launch.VelocitySecretFile, cancellationToken)).Trim();
-        if (launch.BungeeGuardSecretFile is not null)
-            start.Environment["GATE_BUNGEEGUARD_SECRET"] = (await File.ReadAllTextAsync(launch.BungeeGuardSecretFile, cancellationToken)).Trim();
-        try { cancellationToken.ThrowIfCancellationRequested(); process = Process.Start(cgroups.Wrap(start, workload)) ?? throw new InvalidOperationException($"{launch.WorkloadKind} could not start."); }
-        catch { lock (_admissionGate) _memoryReservations.Remove(launch.ServerId); cgroups.Remove(workload); throw; }
-        managed = new RuntimeProcess(process, DateTimeOffset.UtcNow, launch.GracefulStopSeconds, workload,
-            cgroups.Read(workload)?.OomKillCount ?? 0, launch.WorkloadKind, launch.ApiPort);
-        if (!_active.TryAdd(launch.ServerId, managed))
-        {
-            process.Kill(true); process.Dispose(); cgroups.Remove(workload);
-            throw new InvalidOperationException("The server already has an active process.");
-        }
+            workload = cgroups.Create(launch.ServerId, launch.WorkloadKind == RuntimeWorkloadKind.Gate ? launch.MemoryLimitMb : null);
+            var start = new ProcessStartInfo
+            {
+                FileName = launch.JavaExecutable,
+                WorkingDirectory = launch.WorkingDirectory,
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (var argument in launch.Arguments) start.ArgumentList.Add(argument);
+            start.Environment.Remove("JAVA_TOOL_OPTIONS"); start.Environment.Remove("_JAVA_OPTIONS"); start.Environment.Remove("JDK_JAVA_OPTIONS");
+            foreach (var key in start.Environment.Keys.Where(x =>
+                         x.StartsWith("MCPANEL_", StringComparison.OrdinalIgnoreCase) ||
+                         x.StartsWith("ASPNETCORE_", StringComparison.OrdinalIgnoreCase) ||
+                         x.Equals("GATE_VELOCITY_SECRET", StringComparison.OrdinalIgnoreCase) ||
+                         x.Equals("GATE_BUNGEEGUARD_SECRET", StringComparison.OrdinalIgnoreCase)).ToArray())
+                start.Environment.Remove(key);
+            if (launch.VelocitySecretFile is not null)
+                start.Environment["GATE_VELOCITY_SECRET"] = (await File.ReadAllTextAsync(launch.VelocitySecretFile, cancellationToken)).Trim();
+            if (launch.BungeeGuardSecretFile is not null)
+                start.Environment["GATE_BUNGEEGUARD_SECRET"] = (await File.ReadAllTextAsync(launch.BungeeGuardSecretFile, cancellationToken)).Trim();
+            try { cancellationToken.ThrowIfCancellationRequested(); process = Process.Start(cgroups.Wrap(start, workload)) ?? throw new InvalidOperationException($"{launch.WorkloadKind} could not start."); }
+            catch { lock (_admissionGate) _memoryReservations.Remove(launch.ServerId); cgroups.Remove(workload); throw; }
+            managed = new RuntimeProcess(process, DateTimeOffset.UtcNow, launch.GracefulStopSeconds, workload,
+                cgroups.Read(workload)?.OomKillCount ?? 0, launch.WorkloadKind, launch.ApiPort,
+                launch.WorkloadKind == RuntimeWorkloadKind.Gate ? Path.GetFileName(Path.GetDirectoryName(launch.JavaExecutable)) : null);
+            if (!_active.TryAdd(launch.ServerId, managed))
+            {
+                process.Kill(true); process.Dispose(); cgroups.Remove(workload);
+                throw new InvalidOperationException("The server already has an active process.");
+            }
         }
         catch { lock (_admissionGate) _memoryReservations.Remove(launch.ServerId); cgroups.Remove(workload); throw; }
         var snapshot = Measure(managed) with { ServerId = launch.ServerId, State = RuntimeProcessState.Starting };
@@ -563,7 +565,22 @@ internal sealed partial class RuntimeEngine(
         using var lifecycle = await _lifecycleLocks.AcquireAsync(id, cancellationToken);
         if (_launches.TryGetValue(id, out var launch)) _launches[id] = launch with { CrashRecovery = false };
         if (!_active.TryGetValue(id, out var managed))
-            return _status.GetValueOrDefault(id) ?? throw new InvalidOperationException("The server is not running.");
+        {
+            var last = _status.GetValueOrDefault(id) ?? throw new InvalidOperationException("The server is not running.");
+            if (last.State != RuntimeProcessState.Crashed) return last;
+            var stopped = last with
+            {
+                State = RuntimeProcessState.Stopped,
+                UpdatedAt = DateTimeOffset.UtcNow,
+                ProcessId = null,
+                StartedAt = null,
+                RecoveryAttempts = 0
+            };
+            _status[id] = stopped;
+            await TryPersistAsync(stopped, cancellationToken);
+            Changed();
+            return stopped;
+        }
         managed.RequestStop();
         var stopping = Measure(managed) with { ServerId = id, State = RuntimeProcessState.Stopping };
         _status[id] = stopping; await TryPersistAsync(stopping, cancellationToken);
@@ -707,7 +724,7 @@ internal sealed partial class RuntimeEngine(
         var (now, m) = managed.Metrics.Sample(managed.Process, managed.Cgroup, cgroups);
         return new(Guid.Empty, RuntimeProcessState.Running, managed.ProcessId, managed.StartedAt, now, null, false,
             m.CpuPercent, m.MemoryUsedMb, m.MemoryPeakMb, m.SwapUsedMb, m.AnonymousMemoryMb, m.FileMemoryMb,
-            m.KernelMemoryMb, m.SocketMemoryMb, m.MemoryEnforced, m.UptimeSeconds);
+            m.KernelMemoryMb, m.SocketMemoryMb, m.MemoryEnforced, m.UptimeSeconds, GateVersion: managed.GateVersion, MetricsAvailable: m.Available);
     }
 
     private Task PersistAsync(RuntimeServerSnapshot snapshot, CancellationToken cancellationToken) =>
@@ -730,7 +747,7 @@ internal sealed partial class RuntimeEngine(
         {
             var versions = Path.GetFullPath(paths.GateVersions(launch.ServerId)) + Path.DirectorySeparatorChar;
             if (!Path.GetFullPath(launch.JavaExecutable).StartsWith(versions, StringComparison.Ordinal) ||
-                launch.MemoryLimitMb is < 256 or > 1536 || launch.MemoryLimitMb % 256 != 0 || launch.GracefulStopSeconds != 15 || launch.ApiPort is not (>= 1024 and <= 65535))
+                !GateConfigurationService.ValidMemoryLimit(launch.MemoryLimitMb) || launch.GracefulStopSeconds != 15 || launch.ApiPort is not (>= 1024 and <= 65535))
                 throw new InvalidDataException("The Gate runtime request is invalid.");
             ValidateSecretFile(launch.VelocitySecretFile, paths.GateVelocitySecret(launch.ServerId));
             ValidateSecretFile(launch.BungeeGuardSecretFile, paths.GateBungeeGuardSecret(launch.ServerId));
@@ -786,7 +803,7 @@ internal sealed partial class RuntimeEngine(
     }
 
     private sealed class RuntimeProcess(Process process, DateTimeOffset startedAt, int gracefulStopSeconds, CgroupWorkload? cgroup,
-        long initialOomKillCount, RuntimeWorkloadKind workloadKind, int? apiPort)
+        long initialOomKillCount, RuntimeWorkloadKind workloadKind, int? apiPort, string? gateVersion)
     {
         private int _stopRequested;
         public Process Process { get; } = process;
@@ -797,6 +814,7 @@ internal sealed partial class RuntimeEngine(
         public long InitialOomKillCount { get; } = initialOomKillCount;
         public RuntimeWorkloadKind WorkloadKind { get; } = workloadKind;
         public int? ApiPort { get; } = apiPort;
+        public string? GateVersion { get; } = gateVersion;
         public bool StopRequested => Volatile.Read(ref _stopRequested) != 0;
         public void RequestStop() => Interlocked.Exchange(ref _stopRequested, 1);
         public Task Output { get; set; } = Task.CompletedTask;

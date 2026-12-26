@@ -192,8 +192,9 @@ public sealed class PropertiesService(
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Server");
         EnsureJavaServer(server);
         EnsureStableState(server, processStatus.IsRunning(id));
-        if (!await db.JavaRuntimes.AnyAsync(x => x.Id == dto.JavaRuntimeId, cancellationToken))
-            throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+        await ValidateJavaAsync(db, server, dto.JavaRuntimeId, cancellationToken);
+        if (dto.Revision is not null && dto.Revision != RuntimeRevision(server))
+            throw PanelProblems.Conflict("CONFIGURATION_CHANGED", "Runtime settings have changed. Review the newer settings before saving.");
         var totalLimitMb = dto.MaximumMemoryMb;
         // Velocity never launches with the Aikar preset, so a client that still sends the flag
         // cannot store it, and saving clears a flag stored before the option was hidden.
@@ -253,8 +254,10 @@ public sealed class PropertiesService(
             throw PanelProblems.Conflict("SERVER_BUSY", "The server configuration cannot be changed in its current state.");
         if (await db.Servers.AnyAsync(x => x.Id != id && x.Port == dto.Port, cancellationToken))
             throw PanelProblems.Conflict("PORT_IN_USE", "The selected port is already assigned.");
-        if (!await db.JavaRuntimes.AnyAsync(x => x.Id == dto.JavaRuntimeId, cancellationToken))
-            throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+        // A legacy general-settings save can change only the MOTD. A new Java selection
+        // still needs the same compatibility check as the dedicated runtime editor.
+        if (server.JavaRuntimeId != dto.JavaRuntimeId)
+            await ValidateJavaAsync(db, server, dto.JavaRuntimeId, cancellationToken);
         var totalLimitMb = dto.MemoryMb;
 
         var file = Path.Combine(paths.Instance(id), "server.properties");
@@ -329,7 +332,7 @@ public sealed class PropertiesService(
                     IsSensitive(entry.Key), "Other", false, PropertyCompatibility.UnknownVersion, []);
             var metadata = ServerPropertyCatalog.Describe(definition, minecraftVersion);
             return new ServerPropertyDto(entry.Key, entry.Value, definition.Type, definition.Sensitive,
-                definition.Section, true, metadata.Compatibility, definition.SupportedRanges);
+                definition.Section, true, metadata.Compatibility, definition.SupportedRanges, metadata.SuggestedValue);
         }).ToList();
         var available = ServerPropertyCatalog.Definitions
             .Where(definition => !present.Contains(definition.Key))
@@ -347,6 +350,33 @@ public sealed class PropertiesService(
         key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
         key.Contains("token", StringComparison.OrdinalIgnoreCase);
 
+    private static async Task ValidateJavaAsync(StateDbContext db, ServerEntity server, string id, CancellationToken token)
+    {
+        var major = await db.JavaRuntimes.Where(x => x.Id == id).Select(x => (int?)x.Major).SingleOrDefaultAsync(token)
+            ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+        MinecraftJavaVersion.RequireCompatible(server.Kind, server.Version,
+            MinecraftJavaVersion.Required(server.Kind, server.Version, server.RequiredJavaMajor), major);
+    }
+
+    // Compare editable and launch settings only. Transient status polling does not invalidate a draft.
+    private static string RuntimeRevision(ServerEntity server) =>
+        Revision(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            server.Id,
+            server.Kind,
+            server.Version,
+            server.LaunchTarget,
+            server.LaunchMode,
+            server.Port,
+            server.MemoryMb,
+            server.JavaRuntimeId,
+            server.JvmArguments,
+            server.UseAikarFlags,
+            server.StartOnBoot,
+            server.CrashRecovery,
+            server.RequiredJavaMajor
+        }));
+
     private static RuntimeConfigurationDto RuntimeDto(ServerEntity server) => new(
         server.MemoryMb,
         server.MemoryMb,
@@ -355,7 +385,10 @@ public sealed class PropertiesService(
         server.JvmArguments,
         ProcessSupervisor.UsesAikarFlags(server),
         server.StartOnBoot,
-        server.CrashRecovery);
+        server.CrashRecovery, RuntimeRevision(server), server.Kind == ServerKind.Velocity ? [] : ProcessSupervisor.AikarFlags,
+        server.LaunchMode == LaunchMode.ArgumentFile ? ["@" + server.LaunchTarget, "nogui"] :
+            server.Kind == ServerKind.Velocity ? ["-jar", server.LaunchTarget, "--port", server.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)] :
+            ["-jar", server.LaunchTarget, "nogui"]);
 
     private static void EnsureStableState(ServerEntity server, bool processRunning)
     {

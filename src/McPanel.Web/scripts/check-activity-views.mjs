@@ -17,19 +17,24 @@ await withBrowser(async (browser) => {
       let body = defaultAuthPayload(p) ?? [];
       if (p === '/servers') body = [{id:'survival',name:'Survival',kind:'Paper',version:'1.21',state:'Stopped'}, {id:'creative',name:'Creative',kind:'Vanilla',version:'1.21',state:'Stopped'}];
       else if (p === '/incidents') body = incidents;
-      else if (p === '/jobs') body = [
+      else if (p === '/jobs' || p === '/activity/jobs') body = [
         {id:'job',type:'Backup',serverId:'survival',state:'Failed',canRetry:true,message:'Failed',error:"Access to the path '/etc/mcpanel/mcpanel.env' is denied.",createdAt:'2026-09-05T00:00:00Z'},
         {id:'active',type:'Backup',serverId:'survival',state:'Running',progress:67,message:'Copying world files',createdAt:'2026-09-05T01:00:00Z'},
       ];
       else if (p === '/recovery') body = {configured:false,intervalMinutes:30,points:[]};
       else if (p === '/system/info') body = {version:'test',memoryAllocationLimitBytes:8e9};
       else if (p === '/system/settings') body = {keepServersRunningOnPanelStop:true,revision:'1'};
+      if (p.startsWith('/activity/')) {
+        const items = p === '/activity/incidents' ? incidents : body;
+        body = {items, total:items.length,page:1,pageSize:20,openCount:incidents.length,kinds:[],retentionDays:90};
+      }
       await route.fulfill({json:body});
     });
     await page.goto(base + '/activity');
     await page.getByText('Panel backup failed', {exact:true}).waitFor();
     assert.equal(await page.getByText('Machine recovery', {exact:true}).count(),0);
     await assertFitsViewport(page, 'Activity overflows');
+    await page.getByRole('tab',{name:'Operations',exact:true}).click();
     const operations = page.getByRole('region', {name:'Operations', exact:true});
     await operations.getByText('Failed', {exact:true}).first().waitFor();
     const activeRow = operations.getByRole('row').filter({has: page.getByRole('progressbar')});
@@ -48,6 +53,7 @@ await withBrowser(async (browser) => {
     });
     assert.ok(actionsFit, `Operation details or actions extend beyond the panel at ${width}px`);
     await page.screenshot({path:join(evidence,`activity-${theme}-${width}.png`), fullPage:true});
+    await page.getByRole('tab',{name:'Incidents',exact:true}).click();
     await page.getByRole('link',{name:'Panel backups',exact:true}).click();
     await page.getByRole('button',{name:'Create panel backup'}).waitFor();
     await page.getByRole('button', {name:'Choose instances',exact:true}).click();

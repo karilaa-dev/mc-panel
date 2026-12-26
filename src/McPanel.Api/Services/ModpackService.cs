@@ -12,7 +12,7 @@ using Microsoft.Extensions.Options;
 
 namespace McPanel.Api.Services;
 
-public sealed class ModpackService(
+public sealed partial class ModpackService(
     PanelPaths paths,
     SafePathResolver resolver,
     IOptions<PanelOptions> options,
@@ -143,15 +143,7 @@ public sealed class ModpackService(
             CancellationToken = cancellationToken
         }, async (file, token) =>
         {
-            var download = file.Downloads.Select(x =>
-            {
-                try { return new Uri(x); } catch { return null; }
-            }).FirstOrDefault(x =>
-            {
-                if (x is null) return false;
-                try { ValidatedDownloadClient.Validate(x, DownloadPolicy.Mrpack); return true; }
-                catch (PanelException) { return false; }
-            }) ?? throw new PanelException(502, "INSTALL_DOWNLOAD_REJECTED", $"No allowed download URL was provided for {file.Path}.");
+            var download = DownloadFor(file);
             var target = resolver.Resolve(stage, file.Path.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             var temporary = Path.Combine(claim.Root, $"download-{Guid.NewGuid():N}");

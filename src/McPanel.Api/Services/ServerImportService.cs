@@ -691,10 +691,9 @@ public sealed partial class ServerImportService(
         }
 
         var requiredJava = RequiredJava(request.Kind, version);
-        if (runtime.Major < requiredJava)
-            throw Usage("IMPORT_JAVA_INCOMPATIBLE", $"Minecraft {version} requires Java {requiredJava} or newer.", "java-runtime");
-        if (request.Kind == ServerKind.Forge && requiredJava == 8 && runtime.Major != 8)
-            throw Usage("IMPORT_JAVA_INCOMPATIBLE", $"Legacy Forge for Minecraft {version} requires Java 8.", "java-runtime");
+        if (!MinecraftJavaVersion.Compatible(request.Kind, requiredJava, runtime.Major))
+            throw Usage("IMPORT_JAVA_INCOMPATIBLE", request.Kind == ServerKind.Forge && requiredJava == 8
+                ? $"Legacy Forge for Minecraft {version} requires Java 8." : $"Minecraft {version} requires Java {requiredJava} or newer.", "java-runtime");
         var totalLimitMb = request.MemoryMb;
 
         return new(name, request.Kind, version, loaderVersion, launchTarget, launchMode, runtime,
@@ -705,7 +704,14 @@ public sealed partial class ServerImportService(
     {
         var propertiesPath = Path.Combine(root, "server.properties");
         if (!File.Exists(propertiesPath))
-            throw Invalid("IMPORT_PROPERTIES_MISSING", "The source root must contain server.properties. Archives with a containing folder are not supported.");
+        {
+            var inner = Directory.EnumerateDirectories(root).Take(2).ToArray();
+            var suggestion = inner.Length==1 && !File.GetAttributes(inner[0]).HasFlag(FileAttributes.ReparsePoint) &&
+                File.Exists(Path.Combine(inner[0],"server.properties"))
+                ? $" Extract the archive and use the inner folder “{Path.GetFileName(inner[0])}” as the source."
+                : " Archives with a containing folder are not supported.";
+            throw Invalid("IMPORT_PROPERTIES_MISSING","The source root must contain server.properties." + suggestion);
+        }
         RejectManagedLink(propertiesPath, root);
         PropertiesDocument properties;
         try { properties = PropertiesDocument.Parse(await File.ReadAllTextAsync(propertiesPath, cancellationToken)); }

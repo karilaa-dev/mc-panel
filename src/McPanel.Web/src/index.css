@@ -12,6 +12,9 @@
 }
 
 :root {
+  --text-color-kumo-subtle: light-dark(#586271, #b7bfcb);
+  --text-color-kumo-warning: light-dark(#914a00, #ffbc65);
+  --text-color-kumo-placeholder: light-dark(#616b77, #acb5c1);
   --log-info: light-dark(#27658d, #8ebcde);
   --log-warning: light-dark(#885b0a, #dfb86c);
 }
@@ -217,6 +220,9 @@
 
 /* Keep the server workspace on Kumo's semantic colors, with slightly cooler surfaces. */
 .panel-shell {
+  --text-color-kumo-subtle: light-dark(#586271, #b7bfcb);
+  --text-color-kumo-warning: light-dark(#914a00, #ffbc65);
+  --text-color-kumo-placeholder: light-dark(#616b77, #acb5c1);
   --color-kumo-canvas: light-dark(#f7f8fa, #0e0f11);
   --color-kumo-base: light-dark(#fff, #17181b);
   --color-kumo-recessed: light-dark(#f5f6f9, #131416);
@@ -230,6 +236,46 @@
   color: light-dark(#205ad0, #87afff);
   & .tabler-icon { color: inherit; }
 }
+
+/* The scrolling region ends above mobile shortcuts. Focus and sticky actions
+   therefore use the same safe area as touch and pointer navigation. */
+.panel-workspace { min-height: 100dvh; }
+.console-workspace { min-height: 17rem; }
+.console-workspace form { flex-shrink: 0; }
+.console-workspace form input { min-height: 2.5rem; }
+@media (max-height: 480px) {
+  .console-workspace { min-height: 13rem; gap: .25rem; padding-block: .375rem; }
+  .console-workspace section { padding-block: .375rem; gap: .25rem; }
+}
+.panel-workspace[data-console] {
+  height: var(--workspace-height, 100dvh);
+  min-height: 0;
+  & #main-content { min-height: 0; overflow-y: auto; }
+  & .server-summary {
+    position: absolute;
+    z-index: 8;
+    top: var(--panel-header-height);
+    max-height: min(60dvh, 32rem);
+    overflow: auto;
+    padding-bottom: 1rem;
+    background: var(--color-kumo-canvas);
+    border-bottom: 1px solid var(--color-kumo-line);
+  }
+  position: relative;
+}
+@media (max-width: 48rem) {
+  .panel-workspace {
+    height: var(--workspace-height, 100dvh);
+    min-height: 0;
+    & #main-content { min-height: 0; overflow-y: auto; scroll-padding-block: 1rem; }
+    & .server-summary { max-height: 35dvh; overflow-y: auto; }
+    &[data-keyboard] .panel-shortcuts, &[data-keyboard] .panel-header > div:first-child { display: none; }
+  }
+}
+@media (min-width: 48rem) {
+  html { scroll-padding-top: var(--sticky-space, 7.5rem); }
+}
+#main-content h1:focus { outline: none; }
 
 @media (min-height: 800px) {
   .server-nav-link { min-height: 2.4rem; }

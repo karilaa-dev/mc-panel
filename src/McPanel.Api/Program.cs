@@ -114,6 +114,7 @@ builder.Services.AddSingleton<GateApiClient>(); builder.Services.AddSingleton<Ga
 builder.Services.AddSingleton<VelocityProxyService>();
 builder.Services.AddHostedService<GateConfigurationReconciler>();
 builder.Services.AddSingleton<ServerExportService>();
+builder.Services.AddSingleton<ExportCatalog>();
 builder.Services.AddSingleton<InstanceExportService>();
 builder.Services.AddSingleton<RecoveryBundleService>(); builder.Services.AddHostedService(sp => sp.GetRequiredService<RecoveryBundleService>());
 builder.Services.AddSingleton<JobRecoveryService>();
@@ -124,7 +125,7 @@ builder.Services.AddSingleton<IServerProcessStatus>(sp => sp.GetRequiredService<
 builder.Services.AddSingleton<HostMetricsService>(); builder.Services.AddHostedService(sp => sp.GetRequiredService<HostMetricsService>());
 builder.Services.AddSingleton<SchedulerService>(); builder.Services.AddHostedService(sp => sp.GetRequiredService<SchedulerService>());
 builder.Services.AddSingleton<ExtensionIndexService>(); builder.Services.AddHostedService<ExtensionUpdateMonitor>();
-builder.Services.AddSingleton<ModrinthService>(); builder.Services.AddSingleton<ModpackService>(); builder.Services.AddSingleton<ModrinthModInstallerService>(); builder.Services.AddSingleton<PluginFileInstallerService>();
+builder.Services.AddSingleton<ModrinthService>(); builder.Services.AddSingleton<ModpackService>(); builder.Services.AddSingleton<ModpackRepairService>(); builder.Services.AddSingleton<ModrinthModInstallerService>(); builder.Services.AddSingleton<PluginFileInstallerService>();
 builder.Services.AddSingleton<ServerInstallerService>(); builder.Services.AddSingleton<PropertiesService>(); builder.Services.AddSingleton<ServerIconService>(); builder.Services.AddSingleton<FileManagerService>(); builder.Services.AddSingleton<ModMetadataService>();
 builder.Services.AddSingleton<ServerSoftwareService>();
 builder.Services.AddSingleton<BackupService>(); builder.Services.AddSingleton<PlayerService>(); builder.Services.AddSingleton<PlayerInventoryService>(); builder.Services.AddSingleton<ServerQueryService>(); builder.Services.AddSingleton<AdminAuthService>();
@@ -187,7 +188,7 @@ app.Use(async (context, next) =>
     }
     finally
     {
-        if (mutation)
+        if (mutation && !(HttpMethods.IsPost(context.Request.Method) && context.Request.Path == "/api/v1/schedules/preview"))
         {
             try
             {

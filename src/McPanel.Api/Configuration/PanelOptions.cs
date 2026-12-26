@@ -27,6 +27,7 @@ public sealed class PanelOptions
     public int DownloadIdleSeconds { get; set; } = 30;
     public int DownloadTotalSeconds { get; set; } = 600;
     public int RecoveryIntervalMinutes { get; set; } = 30;
+    public int ReplicationGraceMinutes { get; set; } = 30;
     public string? ReplicationDirectory { get; set; }
     public string? AlertWebhookFile { get; set; }
     public int AuditRetentionDays { get; set; } = 90;

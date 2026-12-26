@@ -18,11 +18,7 @@ internal static class ExtensionConflicts
     public const string ReplaceRequiredCode = "EXTENSION_REPLACE_REQUIRED";
     private const int MaximumConfirmations = 100;
 
-    /// <summary>
-    /// Ends the detail of every replace-required conflict. A queued job keeps only its error text, so
-    /// the browser recognizes a conflict found while the job ran by this sentence and asks for a
-    /// fresh preview to show the prompt (EXTENSION_REPLACE_PROMPT in the web client's api.ts).
-    /// </summary>
+    // These sentences are display text. Both immediate and queued decisions carry structured details.
     public const string ConfirmSingle = "Confirm the replacement to continue.";
     public const string ConfirmMany = "Confirm the replacements to continue.";
 

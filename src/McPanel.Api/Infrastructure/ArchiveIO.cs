@@ -85,6 +85,12 @@ public static class ArchiveIO
 
     private static readonly object SpaceGate = new();
     private static readonly Dictionary<string, long> Reservations = new();
+    public static (long Free, long Reserved) Space(string directory)
+    {
+        var drive = DataDrive(directory);
+        lock (SpaceGate) return (drive.AvailableFreeSpace, Reservations.GetValueOrDefault(drive.Name));
+    }
+
     public static IDisposable ReserveSpace(string directory, long bytes, long reserve)
     {
         var drive = DataDrive(directory);

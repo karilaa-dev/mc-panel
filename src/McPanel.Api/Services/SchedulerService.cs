@@ -7,89 +7,10 @@ using Microsoft.EntityFrameworkCore;
 
 namespace McPanel.Api.Services;
 
-public sealed record ScheduleTrigger(DateTimeOffset? RunAt, int? IntervalMinutes, string? TimeOfDay, IReadOnlyList<int>? DaysOfWeek, string? Cron);
+public sealed record ScheduleTrigger(DateTimeOffset? RunAt, int? IntervalMinutes, string? TimeOfDay,
+    IReadOnlyList<int>? DaysOfWeek, string? Cron, DateTimeOffset? ManualOccurrence = null, bool CatchUp = false);
 
-public static class ScheduleCalculator
-{
-    public static DateTimeOffset? Next(string frequency, ScheduleTrigger trigger, string timeZoneId, DateTimeOffset after)
-    {
-        var kind = frequency.Trim().ToLowerInvariant();
-        if (kind is not ("once" or "interval" or "daily" or "weekly" or "cron"))
-            throw PanelProblems.Validation("Frequency must be Once, Interval, Daily, Weekly, or Cron.");
-        TimeZoneInfo zone;
-        try { zone = TimeZoneInfo.FindSystemTimeZoneById(string.IsNullOrWhiteSpace(timeZoneId) ? "UTC" : timeZoneId); }
-        catch (TimeZoneNotFoundException) { throw PanelProblems.Validation("The schedule time zone is unknown on this host."); }
-        if (kind == "once") return trigger.RunAt > after ? trigger.RunAt : null;
-        if (kind == "interval")
-        {
-            var minutes = trigger.IntervalMinutes.GetValueOrDefault();
-            if (minutes is < 1 or > 525_600) throw PanelProblems.Validation("Interval must be between 1 and 525600 minutes.");
-            return after.AddMinutes(minutes);
-        }
-        TimeOnly? time = null;
-        if (kind is "daily" or "weekly")
-        {
-            if (!TimeOnly.TryParseExact(trigger.TimeOfDay, ["HH:mm", "H:mm"], CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
-                throw PanelProblems.Validation("Time of day must use HH:mm.");
-            time = parsed;
-        }
-        var start = new DateTimeOffset(after.UtcDateTime.AddSeconds(-after.Second).AddTicks(-after.Ticks % TimeSpan.TicksPerSecond), TimeSpan.Zero).AddMinutes(1);
-        var limit = start.AddDays(370);
-        var cron = kind == "cron" ? CronExpression.Parse(trigger.Cron) : null;
-        for (var candidate = start; candidate <= limit; candidate = candidate.AddMinutes(1))
-        {
-            var local = TimeZoneInfo.ConvertTime(candidate, zone);
-            if (kind == "daily" && local.Hour == time!.Value.Hour && local.Minute == time.Value.Minute) return candidate;
-            if (kind == "weekly" && local.Hour == time!.Value.Hour && local.Minute == time.Value.Minute &&
-                (trigger.DaysOfWeek?.Contains((int)local.DayOfWeek) ?? false)) return candidate;
-            if (kind == "cron" && cron!.Matches(local)) return candidate;
-        }
-        return null;
-    }
-
-    private sealed class CronExpression(HashSet<int> minutes, HashSet<int> hours, HashSet<int> days, HashSet<int> months, HashSet<int> weekdays)
-    {
-        public bool Matches(DateTimeOffset value) => minutes.Contains(value.Minute) && hours.Contains(value.Hour) && days.Contains(value.Day) && months.Contains(value.Month) && weekdays.Contains((int)value.DayOfWeek);
-
-        public static CronExpression Parse(string? expression)
-        {
-            var fields = (expression ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (fields.Length != 5) throw PanelProblems.Validation("Cron must contain five fields: minute hour day month weekday.");
-            return new(ParseField(fields[0], 0, 59), ParseField(fields[1], 0, 23), ParseField(fields[2], 1, 31), ParseField(fields[3], 1, 12), ParseField(fields[4], 0, 6, true));
-        }
-
-        private static HashSet<int> ParseField(string field, int minimum, int maximum, bool normalizeSunday = false)
-        {
-            var result = new HashSet<int>();
-            foreach (var part in field.Split(','))
-            {
-                var stepParts = part.Split('/', 2);
-                var step = stepParts.Length == 2 && int.TryParse(stepParts[1], out var parsedStep) ? parsedStep : 1;
-                if (step < 1 || step > maximum - minimum + 1) throw PanelProblems.Validation("Cron step is invalid.");
-                var rangeText = stepParts[0];
-                int start, end;
-                if (rangeText == "*") { start = minimum; end = maximum; }
-                else if (rangeText.Contains('-'))
-                {
-                    var values = rangeText.Split('-', 2);
-                    if (!int.TryParse(values[0], out start) || !int.TryParse(values[1], out end)) throw PanelProblems.Validation("Cron range is invalid.");
-                }
-                else
-                {
-                    if (!int.TryParse(rangeText, out start)) throw PanelProblems.Validation("Cron value is invalid.");
-                    end = start;
-                }
-                if (normalizeSunday && start == 7) start = 0;
-                if (normalizeSunday && end == 7) end = 0;
-                if (start < minimum || start > maximum || end < minimum || end > maximum || end < start) throw PanelProblems.Validation("Cron value is outside its allowed range.");
-                for (var value = start; value <= end; value += step) result.Add(value);
-            }
-            return result;
-        }
-    }
-}
-
-public sealed class SchedulerService(
+public sealed partial class SchedulerService(
     IDbContextFactory<StateDbContext> stateFactory,
     ProcessSupervisor supervisor,
     BackupService backups,
@@ -113,9 +34,9 @@ public sealed class SchedulerService(
     {
         await EnsureServerAsync(serverId, cancellationToken);
         var normalized = Normalize(request);
-        if (InventoryStepCount(normalized.Actions) > 0) await EnsureNotVelocityAsync(serverId, cancellationToken);
+        await ValidateStepsAsync(serverId, normalized.Actions, 0, cancellationToken);
         var now = DateTimeOffset.UtcNow;
-        var next = request.Enabled ? ScheduleCalculator.Next(request.Frequency, normalized.Trigger, request.TimeZone, now) : null;
+        DateTimeOffset? next = request.Enabled ? RequiredNext(request.Frequency, normalized.Trigger, request.TimeZone, now) : null;
         var entity = new ScheduleEntity
         {
             Id = Guid.NewGuid(), ServerId = serverId, Name = request.Name.Trim(), Frequency = NormalizeFrequency(request.Frequency),
@@ -130,29 +51,48 @@ public sealed class SchedulerService(
     {
         var normalized = Normalize(request);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var entity = await db.Schedules.SingleOrDefaultAsync(x => x.ServerId == serverId && x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Schedule");
-        if (InventoryStepCount(normalized.Actions) > InventoryStepCount(Actions(entity)))
-            await EnsureNotVelocityAsync(serverId, cancellationToken);
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var entity = await EditableAsync(db, serverId, id, request.Revision, cancellationToken);
+        await ValidateStepsAsync(serverId, normalized.Actions, InventoryStepCount(Actions(entity)), cancellationToken);
         entity.Name = request.Name.Trim(); entity.Frequency = NormalizeFrequency(request.Frequency);
         entity.TimeZone = string.IsNullOrWhiteSpace(request.TimeZone) ? "UTC" : request.TimeZone; entity.Enabled = request.Enabled;
         entity.TriggerJson = JsonSerializer.Serialize(normalized.Trigger, JsonOptions); entity.ActionsJson = JsonSerializer.Serialize(normalized.Actions, JsonOptions);
-        entity.NextRunAt = request.Enabled ? ScheduleCalculator.Next(entity.Frequency, normalized.Trigger, entity.TimeZone, DateTimeOffset.UtcNow) : null;
-        await db.SaveChangesAsync(cancellationToken); return Map(entity);
-    }
-
-    public async Task ToggleAsync(Guid serverId, Guid id, bool enabled, CancellationToken cancellationToken)
-    {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var entity = await db.Schedules.SingleOrDefaultAsync(x => x.ServerId == serverId && x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Schedule");
-        entity.Enabled = enabled; entity.NextRunAt = enabled ? ScheduleCalculator.Next(entity.Frequency, Trigger(entity), entity.TimeZone, DateTimeOffset.UtcNow) : null;
+        entity.NextRunAt = request.Enabled ? RequiredNext(entity.Frequency, normalized.Trigger, entity.TimeZone, DateTimeOffset.UtcNow) : null;
         await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return Map(entity);
     }
 
-    public async Task DeleteAsync(Guid serverId, Guid id, CancellationToken cancellationToken)
+    private static async Task<ScheduleEntity> EditableAsync(StateDbContext db, Guid serverId, Guid id, string? revision, CancellationToken token)
+    {
+        var entity = await db.Schedules.SingleOrDefaultAsync(x => x.ServerId == serverId && x.Id == id, token) ?? throw PanelProblems.NotFound("Schedule");
+        if (entity.IsRunning || Trigger(entity).ManualOccurrence.HasValue)
+            throw PanelProblems.Conflict("SCHEDULE_RUNNING", "Wait for the pending run to finish before editing.");
+        if (revision is not null && revision != Revision(entity))
+            throw PanelProblems.Conflict("SCHEDULE_CHANGED", "This schedule changed. Review its latest settings before saving.");
+        return entity;
+    }
+
+    public async Task ToggleAsync(Guid serverId, Guid id, bool enabled, CancellationToken cancellationToken, string? revision = null)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var entity = await db.Schedules.SingleOrDefaultAsync(x => x.ServerId == serverId && x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Schedule");
-        db.Schedules.Remove(entity); await db.SaveChangesAsync(cancellationToken);
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var entity = await EditableAsync(db, serverId, id, revision, cancellationToken);
+        if (enabled) await ValidateStepsAsync(serverId, Actions(entity), 0, cancellationToken);
+        entity.Enabled = enabled;
+        entity.NextRunAt = enabled ? RequiredNext(entity.Frequency, Trigger(entity), entity.TimeZone, DateTimeOffset.UtcNow) : null;
+        await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    public async Task DeleteAsync(Guid serverId, Guid id, CancellationToken cancellationToken, string? revision = null)
+    {
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var entity = await EditableAsync(db, serverId, id, revision, cancellationToken);
+        db.Schedules.Remove(entity);
+        await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -164,13 +104,12 @@ public sealed class SchedulerService(
             {
                 await using var db = await stateFactory.CreateDbContextAsync(stoppingToken);
                 var now = DateTimeOffset.UtcNow;
-                var due = await db.Schedules.Where(Waiting)
+                var due = await db.Schedules.AsNoTracking().Where(Waiting)
                     .Where(x => x.NextRunAt != null && x.NextRunAt <= now)
                     .OrderBy(x => x.NextRunAt)
-                    .Select(x => x.Id)
                     .Take(20)
                     .ToListAsync(stoppingToken);
-                foreach (var id in due) StartTracked(id, stoppingToken);
+                foreach (var schedule in due) StartTracked(schedule.Id, Revision(schedule), stoppingToken);
             }
             catch (Exception exception) when (exception is not OperationCanceledException) { logger.LogError(exception, "Schedule polling failed"); }
             await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken);
@@ -186,73 +125,47 @@ public sealed class SchedulerService(
     private static readonly System.Linq.Expressions.Expression<Func<ScheduleEntity, bool>> Waiting =
         schedule => schedule.Enabled && !schedule.IsRunning;
 
-    private void StartTracked(Guid id, CancellationToken token)
+    private void StartTracked(Guid id, string revision, CancellationToken token)
     {
         // Reserve the tracking slot before the task can finish or another poll can claim it.
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_runs.TryAdd(id, completion.Task)) return;
         _ = Task.Run(async () =>
         {
-            try { await RunAsync(id, token); }
+            try { await RunAsync(id, revision, token); }
             catch (Exception exception) when (exception is not OperationCanceledException) { logger.LogError(exception, "Schedule execution could not be recorded"); }
             finally { _runs.TryRemove(id, out _); completion.TrySetResult(); }
         }, CancellationToken.None);
     }
 
-    public async Task RunNowAsync(Guid serverId, Guid id, CancellationToken token)
+    public async Task RunNowAsync(Guid serverId, Guid id, CancellationToken token, RunScheduleRequest? request = null)
     {
         await using var db = await stateFactory.CreateDbContextAsync(token);
-        var schedule = await db.Schedules.SingleOrDefaultAsync(x => x.Id == id && x.ServerId == serverId, token) ?? throw PanelProblems.NotFound("Schedule");
-        if (Phase(schedule) == SchedulePhase.Running) throw PanelProblems.Conflict("SCHEDULE_RUNNING", "This schedule is already running.");
-        if (Phase(schedule) == SchedulePhase.Disabled) throw PanelProblems.Conflict("SCHEDULE_DISABLED", "Enable this schedule before running it.");
-        schedule.NextRunAt = DateTimeOffset.UtcNow;
+        await using var transaction = await db.Database.BeginTransactionAsync(token);
+        var schedule = await EditableAsync(db, serverId, id, request?.Revision, token);
+        if (!schedule.Enabled || schedule.NextRunAt is not { } due)
+            throw PanelProblems.Conflict("SCHEDULE_DISABLED", "Enable or reschedule this sequence first.");
+        var now = DateTimeOffset.UtcNow;
+        if (due <= now || (request?.ExpectedNextRunAt.HasValue == true && request.ExpectedNextRunAt != due))
+            throw PanelProblems.Conflict("SCHEDULE_CHANGED", "The selected occurrence is pending or already consumed. Refresh the schedule.");
+        schedule.TriggerJson = JsonSerializer.Serialize(Trigger(schedule) with { ManualOccurrence = due }, JsonOptions);
+        schedule.NextRunAt = now;
         await db.SaveChangesAsync(token);
+        await transaction.CommitAsync(token);
     }
 
-    public async Task<IReadOnlyList<ScheduleRunEntity>> HistoryAsync(Guid serverId, Guid id, CancellationToken token)
+    public async Task<IReadOnlyList<ScheduleRunDto>> HistoryAsync(Guid serverId, Guid id, CancellationToken token)
     {
         await using var db = await stateFactory.CreateDbContextAsync(token);
-        return await db.ScheduleRuns.AsNoTracking().Where(x => x.ScheduleId == id && x.ServerId == serverId).OrderByDescending(x => x.StartedAt).Take(100).ToListAsync(token);
+        var history = await db.ScheduleRuns.AsNoTracking().Where(x => x.ScheduleId == id && x.ServerId == serverId)
+            .OrderByDescending(x => x.StartedAt).Take(100).ToArrayAsync(token);
+        return history.Select(History).ToArray();
     }
 
     public override async Task StopAsync(CancellationToken token)
     {
         await base.StopAsync(token);
         await Task.WhenAll(_runs.Values).WaitAsync(token);
-    }
-
-    private async Task RunAsync(Guid id, CancellationToken cancellationToken)
-    {
-        ScheduleEntity entity;
-        var run = new ScheduleRunEntity { ScheduleId = id, Result = "Running" };
-        await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
-        {
-            var found = await db.Schedules.SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
-            if (found is null) return;
-            entity = found;
-            if (Phase(entity) != SchedulePhase.Waiting) return;
-            if (await db.Schedules.Where(x => x.Id == id).Where(Waiting).ExecuteUpdateAsync(updates => updates.SetProperty(x => x.IsRunning, true), cancellationToken) != 1) return;
-            entity.IsRunning = true; entity.LastRunAt = DateTimeOffset.UtcNow;
-            entity.NextRunAt = ScheduleCalculator.Next(entity.Frequency, Trigger(entity), entity.TimeZone, entity.LastRunAt.Value);
-            if (entity.Frequency.Equals("Once", StringComparison.OrdinalIgnoreCase)) entity.Enabled = false;
-            run.ServerId = entity.ServerId; db.ScheduleRuns.Add(run);
-            await db.SaveChangesAsync(cancellationToken);
-        }
-        try
-        {
-            foreach (var action in Actions(entity)) await ExecuteActionAsync(entity.ServerId, action, cancellationToken);
-            entity.LastResult = "Completed";
-        }
-        catch (Exception exception) { entity.LastResult = "Failed: " + exception.Message[..Math.Min(900, exception.Message.Length)]; logger.LogError(exception, "Schedule {ScheduleId} failed", id); }
-        finally
-        {
-            await using var db = await stateFactory.CreateDbContextAsync(CancellationToken.None);
-            var current = await db.Schedules.FindAsync(id);
-            if (current is not null) { current.IsRunning = false; current.LastResult = entity.LastResult; }
-            var recorded = await db.ScheduleRuns.FindAsync(run.Id);
-            if (recorded is not null) { recorded.FinishedAt = DateTimeOffset.UtcNow; recorded.Result = entity.LastResult ?? "Interrupted"; }
-            await db.SaveChangesAsync();
-        }
     }
 
     private async Task ExecuteActionAsync(Guid serverId, ScheduleActionDto action, CancellationToken cancellationToken)
@@ -286,25 +199,6 @@ public sealed class SchedulerService(
         }
     }
 
-    private async Task SkipMissedAsync(CancellationToken cancellationToken)
-    {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var now = DateTimeOffset.UtcNow;
-        var schedules = await db.Schedules.Where(x => x.IsRunning || x.Enabled && x.NextRunAt <= now).ToListAsync(cancellationToken);
-        foreach (var entity in schedules)
-        {
-            var backupOnly = Actions(entity).Count > 0 && Actions(entity).All(action => action.Action.Equals("Backup", StringComparison.OrdinalIgnoreCase));
-            entity.IsRunning = false;
-            if (entity.Enabled && backupOnly) { entity.LastResult = "One overdue backup will run after downtime."; entity.NextRunAt = now; continue; }
-            entity.LastResult = "Missed while panel was offline; not replayed.";
-            entity.NextRunAt = ScheduleCalculator.Next(entity.Frequency, Trigger(entity), entity.TimeZone, now);
-            if (entity.Frequency.Equals("Once", StringComparison.OrdinalIgnoreCase)) entity.Enabled = false;
-        }
-        var interrupted = await db.ScheduleRuns.Where(x => x.FinishedAt == null).ToListAsync(cancellationToken);
-        foreach (var run in interrupted) { run.FinishedAt = now; run.Result = "Interrupted by panel restart; inspect operation history."; }
-        await db.SaveChangesAsync(cancellationToken);
-    }
-
     private static (ScheduleTrigger Trigger, IReadOnlyList<ScheduleActionDto> Actions) Normalize(SaveScheduleRequest request)
     {
         if (request is null || string.IsNullOrWhiteSpace(request.Name) || string.IsNullOrWhiteSpace(request.Frequency) || string.IsNullOrWhiteSpace(request.TimeZone))
@@ -320,8 +214,8 @@ public sealed class SchedulerService(
         if (request.DaysOfWeek is { } days &&
             (days.Count > 7 || days.Any(x => x is < 0 or > 6) || days.Distinct().Count() != days.Count))
             throw PanelProblems.Validation("Schedule days must contain at most seven unique values from 0 through 6.");
-        if (request.Actions?.Any(x => x is null) == true)
-            throw PanelProblems.Validation("Schedule actions cannot be null.");
+        if (request.Actions?.Any(x => x is null || string.IsNullOrWhiteSpace(x.Action)) == true)
+            throw PanelProblems.Validation("Choose an action for every step.");
         if (request.Actions is { Count: > 20 })
             throw PanelProblems.Validation("A schedule needs between one and twenty actions.");
         var actions = request.Actions?.Where(x => !string.IsNullOrWhiteSpace(x!.Action)).ToList() ?? [];
@@ -329,6 +223,7 @@ public sealed class SchedulerService(
         if (actions.Count is < 1 or > 20) throw PanelProblems.Validation("A schedule needs between one and twenty actions.");
         foreach (var action in actions)
         {
+            if (action.DelaySeconds is < 0 or > 3600) throw PanelProblems.Validation("A step delay must be between 0 and 3600 seconds.");
             if (!new[] { "start", "stop", "restart", "backup", "inventorybackup", "update", "command" }.Contains(action.Action, StringComparer.OrdinalIgnoreCase))
                 throw PanelProblems.Validation($"Unknown schedule action '{action.Action}'.");
             if (action.Action.Equals("command", StringComparison.OrdinalIgnoreCase) && (string.IsNullOrWhiteSpace(action.Command) || action.Command.Length > 4096 || action.Command.Any(c => c is '\r' or '\n' or '\0')))
@@ -336,21 +231,57 @@ public sealed class SchedulerService(
         }
         if (request.Frequency.Equals("weekly", StringComparison.OrdinalIgnoreCase) && request.DaysOfWeek is not { Count: > 0 })
             throw PanelProblems.Validation("A weekly schedule must select at least one valid day.");
-        var trigger = new ScheduleTrigger(request.RunAt, request.IntervalMinutes, request.TimeOfDay, request.DaysOfWeek, request.Cron);
-        var next = ScheduleCalculator.Next(request.Frequency, trigger, request.TimeZone, DateTimeOffset.UtcNow);
-        if (request.Frequency.Equals("once", StringComparison.OrdinalIgnoreCase) && next is null)
-            throw PanelProblems.Validation("A one-time schedule must be in the future.");
+        var (trigger, preview) = ScheduleCalculator.ResolveTiming(new(request.Frequency, request.TimeZone, request.RunAt,
+            request.IntervalMinutes, request.TimeOfDay, request.DaysOfWeek, request.Cron, request.UtcOffsetMinutes), DateTimeOffset.UtcNow);
+        if (preview.Occurrences.Length == 0)
+            throw PanelProblems.Validation("This hour occurs twice. Choose which UTC offset to use.");
         return (trigger, actions);
     }
 
     private static string NormalizeFrequency(string value) => CultureInfo.InvariantCulture.TextInfo.ToTitleCase(value.Trim().ToLowerInvariant());
-    private static ScheduleTrigger Trigger(ScheduleEntity entity) => JsonSerializer.Deserialize<ScheduleTrigger>(entity.TriggerJson, JsonOptions) ?? new(null, null, null, null, null);
-    private static IReadOnlyList<ScheduleActionDto> Actions(ScheduleEntity entity) => JsonSerializer.Deserialize<List<ScheduleActionDto>>(entity.ActionsJson, JsonOptions) ?? [];
+    internal static ScheduleTrigger Trigger(ScheduleEntity entity) => JsonSerializer.Deserialize<ScheduleTrigger>(entity.TriggerJson, JsonOptions) ?? new(null, null, null, null, null);
+    internal static IReadOnlyList<ScheduleActionDto> Actions(ScheduleEntity entity) => JsonSerializer.Deserialize<List<ScheduleActionDto>>(entity.ActionsJson, JsonOptions) ?? [];
     private static ScheduleDto Map(ScheduleEntity entity)
     {
         var trigger = Trigger(entity); var actions = Actions(entity); var first = actions.FirstOrDefault();
-        return new(entity.Id, entity.Name, entity.Frequency, entity.TimeZone, entity.Enabled, trigger.RunAt, trigger.IntervalMinutes,
-            trigger.TimeOfDay, trigger.DaysOfWeek, trigger.Cron, actions, entity.NextRunAt, entity.LastRunAt, entity.LastResult, first?.Action, first?.Command);
+        DateTimeOffset? local = trigger.RunAt;
+        if (local.HasValue)
+        {
+            try { local = TimeZoneInfo.ConvertTime(local.Value, ScheduleCalculator.Zone(entity.TimeZone)); }
+            catch (PanelException) { /* Keep invalid legacy schedules visible for repair. */ }
+        }
+        return new(entity.Id, entity.Name, entity.Frequency, entity.TimeZone, entity.Enabled, local, trigger.IntervalMinutes,
+            trigger.TimeOfDay, trigger.DaysOfWeek, trigger.Cron, actions, entity.NextRunAt, entity.LastRunAt, entity.LastResult, first?.Action, first?.Command,
+            Revision(entity), entity.IsRunning, entity.Enabled && entity.NextRunAt <= DateTimeOffset.UtcNow && !entity.IsRunning,
+            entity.Frequency == "Once" && !entity.IsRunning && !entity.Enabled && (trigger.RunAt <= DateTimeOffset.UtcNow || entity.LastRunAt.HasValue),
+            local is null ? null : (int)local.Value.Offset.TotalMinutes);
+    }
+
+    private static DateTimeOffset RequiredNext(string frequency, ScheduleTrigger trigger, string timeZone, DateTimeOffset now) =>
+        ScheduleCalculator.Next(frequency, trigger, timeZone, now) ?? throw PanelProblems.Validation("No future run is possible. Edit the date or trigger.");
+
+    internal static string Revision(ScheduleEntity entity) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+        JsonSerializer.SerializeToUtf8Bytes(new { entity.Id, entity.Name, entity.Enabled, entity.TriggerJson, entity.ActionsJson, entity.TimeZone, entity.Frequency, Next = entity.NextRunAt?.UtcTicks })));
+
+    private async Task ValidateStepsAsync(Guid serverId, IReadOnlyList<ScheduleActionDto> actions, int previousInventorySteps, CancellationToken token)
+    {
+        await using var db = await stateFactory.CreateDbContextAsync(token);
+        var kind = await db.Servers.Where(x => x.Id == serverId).Select(x => (ServerKind?)x.Kind).SingleOrDefaultAsync(token) ?? throw PanelProblems.NotFound("Server");
+        if (kind == ServerKind.Velocity && InventoryStepCount(actions) > previousInventorySteps)
+            throw PanelProblems.Conflict("ACTION_UNAVAILABLE", "Velocity proxies keep no player inventories. Remove the inventory step from this schedule.");
+        if (kind == ServerKind.Gate) throw PanelProblems.Conflict("ACTION_UNAVAILABLE", "Gate does not support server schedules.");
+        bool? running = null;
+        foreach (var (step, index) in actions.Select((action, i) => (action, i)))
+        {
+            var verb = step.Action.ToLowerInvariant();
+            if (verb == "update" && kind == ServerKind.CustomJar)
+                throw PanelProblems.Conflict("ACTION_UNAVAILABLE", "A custom JAR must be replaced in Software.");
+            if (running == true && verb is "update" or "start")
+                throw PanelProblems.Validation($"Step {index + 1} needs a stopped server. Add Stop first.");
+            if (running == false && verb is "command" or "restart" or "stop")
+                throw PanelProblems.Validation($"Step {index + 1} needs a running server. Add Start first.");
+            running = verb switch { "start" or "restart" or "command" => true, "stop" or "update" => false, _ => running };
+        }
     }
 
     private static int InventoryStepCount(IReadOnlyList<ScheduleActionDto> actions) =>

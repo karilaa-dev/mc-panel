@@ -8,6 +8,7 @@ public sealed class StateDbContext(DbContextOptions<StateDbContext> options) : D
     public DbSet<AdminEntity> Admins => Set<AdminEntity>();
     public DbSet<ServerEntity> Servers => Set<ServerEntity>();
     public DbSet<JavaRuntimeEntity> JavaRuntimes => Set<JavaRuntimeEntity>();
+    public DbSet<ExtensionBatchEntity> ExtensionBatches => Set<ExtensionBatchEntity>();
     public DbSet<JobEntity> Jobs => Set<JobEntity>();
     public DbSet<BackupEntity> Backups => Set<BackupEntity>();
     public DbSet<ScheduleEntity> Schedules => Set<ScheduleEntity>();
@@ -37,6 +38,7 @@ public sealed class StateDbContext(DbContextOptions<StateDbContext> options) : D
         modelBuilder.Entity<GateExternalBackendEntity>().HasKey(x => x.Id);
         modelBuilder.Entity<GateExternalBackendEntity>().HasIndex(x => new { x.GateServerId, x.Host, x.Port }).IsUnique();
         modelBuilder.Entity<ServerEntity>().Property(x => x.PublicHost).UseCollation("NOCASE");
+        modelBuilder.Entity<ExtensionBatchEntity>().HasIndex(x => new { x.ServerId, x.Folder, x.CreatedAt });
         modelBuilder.Entity<JobEntity>().Property(x => x.State).HasConversion<string>();
         modelBuilder.Entity<JobEntity>().HasIndex(x => x.ClientRequestId).IsUnique().HasFilter("\"ClientRequestId\" IS NOT NULL");
         modelBuilder.Entity<PlayerEntity>().HasIndex(x => new { x.ServerId, x.Name }).IsUnique();

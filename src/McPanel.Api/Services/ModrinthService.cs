@@ -171,7 +171,9 @@ public sealed class ModrinthService(
         if (!version.ProjectId.Equals(projectId, StringComparison.Ordinal) || !Compatible(server, version, plugin))
         {
             var target = !plugin ? "this server" : server.Kind == ServerKind.Velocity ? "this Velocity proxy" : "this Paper server";
-            throw PanelProblems.Validation($"The selected Modrinth version is not compatible with {target}.");
+            var published = string.Join(", ", version.Loaders.Take(6));
+            var game = server.Kind == ServerKind.Velocity ? "" : $" for Minecraft {server.Version}";
+            throw PanelProblems.Validation($"The selected Modrinth version is not compatible with {target}. Choose a {server.Kind} build{game}. Published loaders include {published}.");
         }
         return (server, version, InstallableJar(version, plugin ? JarPlatforms(server.Kind) : []));
     }
@@ -264,18 +266,26 @@ public sealed class ModrinthService(
         CancellationToken cancellationToken,
         IReadOnlyList<InstalledModrinthArtifact>? keepInstalled = null,
         ICollection<(string ProjectId, string VersionId)>? retained = null,
-        bool replacePinned = false)
+        bool replacePinned = false, ICollection<ModrinthDependencyDto>? requirements = null)
     {
         var selected = (selectedProjectIds ?? [])
             .Where(x => !string.IsNullOrWhiteSpace(x))
             .Select(x => x.Trim())
             .Distinct(StringComparer.Ordinal)
             .ToArray();
-        if (selected.Length == 0) return [];
+        if (selected.Length == 0 && requirements is null) return [];
         if (selected.Length > 100 || selected.Any(x => x.Length > 64 || x.Any(char.IsControl)))
             throw PanelProblems.Validation("The selected Modrinth dependencies are invalid.");
 
         var enriched = (await EnrichRequiredDependenciesAsync([parent], cancellationToken)).Single();
+        void RecordRequirements(ModrinthVersion source)
+        {
+            if (requirements is null) return;
+            foreach (var dependency in source.Dependencies.Where(d => d.Type.Equals("required", StringComparison.OrdinalIgnoreCase)))
+                requirements.Add(dependency);
+        }
+        RecordRequirements(enriched);
+        if (selected.Length == 0) return [];
         var required = enriched.Dependencies
             .Where(x => x.Type.Equals("required", StringComparison.OrdinalIgnoreCase) &&
                         !string.IsNullOrWhiteSpace(x.ProjectId))
@@ -353,6 +363,7 @@ public sealed class ModrinthService(
 
             var enrichedDependency = (await EnrichRequiredDependenciesAsync(
                 [item.Version], cancellationToken)).Single();
+            RecordRequirements(enrichedDependency);
             foreach (var child in enrichedDependency.Dependencies.Where(
                          child => child.Type.Equals("required", StringComparison.OrdinalIgnoreCase) &&
                                   !string.IsNullOrWhiteSpace(child.ProjectId)))

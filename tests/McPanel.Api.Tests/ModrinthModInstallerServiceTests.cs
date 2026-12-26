@@ -60,11 +60,18 @@ public sealed class ModrinthModInstallerServiceTests : IDisposable
             Assert.Equal(dependencyBytes, await File.ReadAllBytesAsync(
                 Path.Combine(paths.Instance(serverId), "mods", "dependency.jar")));
 
-            var secondJob = await installer.QueueAsync(
-                serverId,
-                new InstallModrinthModRequest(
-                    "second-main-project", "second-main-version", []),
-                CancellationToken.None);
+            var skipped = new InstallModrinthModRequest("second-main-project", "second-main-version", []);
+            var review = await installer.PreviewInstallAsync(serverId,false,skipped.ProjectId,skipped.VersionId,[],false,default);
+            Assert.True(review.Plan!.NeedsOverride);
+            Assert.Contains(review.Plan.Files,x => x.Action == "Skip" && x.Warning!.Contains("newer-dependency-version"));
+            var unconfirmed = await installer.QueueAsync(serverId,skipped,default);
+            var refused = await WaitForJobAsync(queue,unconfirmed.Id);
+            Assert.Equal("MISSING_REQUIREMENTS",refused.ErrorCode);
+            Assert.False(File.Exists(Path.Combine(paths.Instance(serverId),"mods","second-main.jar")));
+            var stale = await installer.QueueAsync(serverId,skipped with { PlanRevision = "stale", AllowMissingRequirements = true },default);
+            Assert.Equal("INSTALL_PLAN_CHANGED",(await WaitForJobAsync(queue,stale.Id)).ErrorCode);
+            var secondJob = await installer.QueueAsync(serverId,
+                skipped with { PlanRevision = review.Plan.Revision, AllowMissingRequirements = true },CancellationToken.None);
             var secondCompleted = await WaitForJobAsync(queue, secondJob.Id);
 
             Assert.Equal(JobState.Completed, secondCompleted.State);
@@ -87,6 +94,8 @@ public sealed class ModrinthModInstallerServiceTests : IDisposable
 
             Assert.Equal(JobState.Failed, conflict.State);
             Assert.Contains("already installed", conflict.Error, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal("PROJECT_ALREADY_INSTALLED", conflict.ErrorCode);
+            Assert.Equal("dependency-version", Assert.Single(conflict.Replacements!).Reason);
             Assert.DoesNotContain(
                 "/data/dependency-project/newer-dependency.jar",
                 handler.DownloadedPaths);

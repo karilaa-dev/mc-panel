@@ -551,6 +551,7 @@ public sealed class ExtensionIndexService(
                 row.LatestVersionId, row.LatestVersionNumber ?? row.LatestVersionId,
                 row.LatestVersionName, row.LatestPublishedAt, row.SeenVersionId == row.LatestVersionId))
         {
+            VersionType = row.VersionType,
             IconUrl = row.ProjectId is null ? null : row.ProjectIconUrl
         };
     }

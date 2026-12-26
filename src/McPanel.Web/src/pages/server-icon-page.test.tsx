@@ -63,7 +63,7 @@ describe("ServerIconPage", () => {
     const user = userEvent.setup()
     renderPage()
 
-    await user.click(await screen.findByRole("button", { name: "Select panel icon 1" }))
+    await user.click(await screen.findByRole("button", { name: /^Select panel icon .+ · aaaaaa$/ }))
 
     await waitFor(() => expect(mockedApi.selectServerIcon).toHaveBeenCalledWith("server-1", revision))
   })

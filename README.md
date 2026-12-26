@@ -81,8 +81,46 @@ processes run as the dedicated `mcpanel` account regardless of who installs them
 
 When creating a server, choose `Regular server` or `Proxy`. Regular servers can
 use verified official software, a Modrinth pack, or an uploaded executable
-Custom JAR. A regular server also has a Software page for changing its core,
-Minecraft version, loader or build, Java runtime, or launch JAR while stopped.
+Custom JAR. Open **Runtime** on a stopped server to change its core, Minecraft
+version, loader, build, Java runtime or launch JAR.
+
+## Day-to-day operations
+
+- Open **Overview** for the current state, resource history and connection
+  address. On tool pages, use **Show server summary** to expand the header.
+  The panel remembers this choice separately on desktop and mobile.
+- For a crashed server, choose **Keep stopped** before restoring files. This
+  cancels pending recovery attempts. If a recovery lock appears, open
+  **Review recovery** to check the incident and retry the repair. Console
+  output remains readable while the lock is active.
+- If a connection fails during a server action, use **Look up job**. When
+  offered, **Retry same request** reuses the original identifier. Check
+  **Activity** before starting another operation. When tab storage is
+  available, the panel remembers pending server actions, archive requests
+  and core changes for up to 30 minutes. Reloading can then recover a job
+  that finished while the tab was offline. Console commands have no delivery
+  receipt and the panel never resends them automatically.
+- Edit `server.properties` in **Server properties**. You can still read
+  and download the file from **Files**. Saving, replacing, deleting and
+  extracting over it are blocked so that port checks and restart flags stay
+  consistent. Resolve simultaneous edits before saving.
+- **Update** checks the reviewed launcher and release again when the job
+  starts. A change to either stops the job. Failed activation rolls back
+  the replaced files. Create a separate recovery point in **Backups** if
+  you want a copy to keep after a successful update.
+- If your session expires, signing back in on the same tab can recover
+  server creation fields, runtime choices and selected property edits for
+  up to 15 minutes. Review the refreshed data before saving. Passwords,
+  commands, JVM argument edits, file contents and secrets are excluded.
+- Use **Backups** to check exclusions, available space and verification before
+  a restore. **Panel settings** lists retained exports and the status of local
+  and remote recovery copies. Check the last off-host verification separately
+  from the most recent local capture.
+- For a one-time schedule, select the time zone first. Review the resolved
+  execution time, especially when clocks change. **Run early** consumes the
+  selected occurrence. It completes a one-time schedule, restarts an interval
+  from the request time or keeps the following calendar date for recurring
+  schedules.
 
 ## Import an existing server
 
@@ -114,9 +152,9 @@ mcpanel import-server /srv/old-survival.tar.gz \
 
 Fabric, Forge, and NeoForge imports also require `--loader-version`. Use
 `--port` to override `server-port`, and `--jvm-args` for extra JVM arguments.
-Add `--dry-run` to inspect and validate without registering the server. Add
-`--json` for one machine-readable result; it also enables non-interactive
-mode.
+Add `--dry-run` to inspect and validate without registering the server.
+Add `--json` for one machine-readable result, including the resolved settings
+and warnings from a dry run. It also enables non-interactive mode.
 
 The importer copies the source and never changes or removes it. The managed
 copy starts in the stopped state with start-on-boot disabled. A real import
@@ -177,7 +215,34 @@ The script prints the local-network URL; the application logs a setup token if n
 ./reset-and-start-local.sh
 ```
 
-The [validation workflow](.github/workflows/build-release.yml) has the commands for running the build, lints and tests locally.
+See the [validation workflow](.github/workflows/build-release.yml) for the
+complete build and test commands. To exercise the release UI with fixture
+data, run the following from the checkout after installing dependencies.
+
+```bash
+npm run build --prefix src/McPanel.Web
+(cd src/McPanel.Web && npx --no-install playwright install --only-shell chromium)
+npm run test:browser --prefix src/McPanel.Web
+```
+
+This suite serves `dist` on a temporary loopback port. It prints the evidence
+directory at the end. Set `MCPANEL_EVIDENCE_DIR` to choose the output location,
+or append `-- accessibility panel-resilience` to run just those two checks.
+
+For a Linux smoke test with the actual API and a separate runtime process,
+set `JAVA_HOME` to a JDK 17 or newer and run these commands after the web build.
+
+```bash
+dotnet publish src/McPanel.Api/McPanel.Api.csproj -c Release -p:UseAppHost=false -o artifacts/smoke
+npm run test:release --prefix src/McPanel.Web -- "$PWD/artifacts/smoke"
+```
+
+The test imports a small Java process that reads standard input, creates an
+administrator in a temporary database and checks setup, properties, console
+commands, lifecycle jobs, backup verification and Activity. It binds to
+loopback and removes its temporary data on exit. The test runtime skips
+systemd cgroup delegation. Real Minecraft, proxy software, external catalogs
+and off-host replication need separate integration checks.
 
 ### Minecraft memory
 

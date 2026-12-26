@@ -42,8 +42,8 @@ export function catalogLoaderBuilds(catalog: CatalogDto | undefined, kind: Serve
 }
 
 export function compatibleJavaRuntimes(runtimes: JavaRuntimeDto[], kind: ServerKind, requiredJava: number) {
-  return runtimes.filter((runtime) => kind === "Forge" && requiredJava === 8
-    ? runtime.major === 8 : runtime.major >= requiredJava)
+  return runtimes.filter((runtime) => runtime.available !== false && (kind === "Forge" && requiredJava === 8
+    ? runtime.major === 8 : runtime.major >= requiredJava))
 }
 
 export function pickOrFirst<T>(items: readonly T[], selected: string, getKey: (item: T) => string) {

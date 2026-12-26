@@ -1,5 +1,10 @@
 export const MAX_BACKUP_EXCLUSIONS = 64
 
+/** Highlight paths that can leave a restored world out of step with a server. */
+export function criticalExclusions(paths:string[]){
+  return paths.filter(path=>/^(?:world[^/]*|playerdata|region|config|plugins|mods|libraries|server\.properties|velocity\.toml|ops\.json|whitelist\.json|[^/]+\.jar)(?:\/|$)/i.test(path))
+}
+
 export type PathExclusionState =
   | { kind: "direct" }
   | { kind: "inherited"; ancestor: string }

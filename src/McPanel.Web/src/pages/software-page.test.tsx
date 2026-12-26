@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react"
+import { act, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { RuntimeSettingsPage } from "@/pages/core-pages"
@@ -15,6 +15,7 @@ vi.mock("@/lib/api", () => ({
     saveRuntime: vi.fn(),
     systemInfo: vi.fn(),
     job: vi.fn(),
+    jobByRequest:vi.fn(),
     changeSoftware: vi.fn(),
     uploadCustomJar: vi.fn(),
   },
@@ -28,7 +29,7 @@ describe("Runtime server core settings", () => {
   beforeEach(() => {
     mockedApi.server.mockResolvedValue(makeServer({ name: "Survival", memoryMb: 4096 }))
     mockedApi.software.mockResolvedValue({
-      kind: "Paper", version: "1.21.8", build: "100", loaderVersion: null, installerVersion: null,
+      revision:"installed-r1",kind: "Paper", version: "1.21.8", build: "100", loaderVersion: null, installerVersion: null,
       launchMode: "Jar", launchTarget: "server.jar", javaRuntimeId: "java-21", requiredJavaMajor: 21,
       isExperimental: false, jarCandidates: [{ path: "server.jar", size: 123 }],
     })
@@ -67,7 +68,7 @@ describe("Runtime server core settings", () => {
     await user.click(screen.getByRole("button", { name: "Change server core" }))
 
     await waitFor(() => expect(mockedApi.changeSoftware).toHaveBeenCalledWith("server-1", expect.objectContaining({
-      kind: "Paper", version: "1.21.8", javaRuntimeId: "java-21", build: "100", createBackup: true,
+      kind: "Paper", version: "1.21.8", javaRuntimeId: "java-21", build: "100", createBackup: true,revision:"installed-r1",
     })))
   })
 
@@ -77,6 +78,38 @@ describe("Runtime server core settings", () => {
 
     expect(await screen.findByText("Stop the server first")).toBeVisible()
     expect(screen.getByRole("button", { name: "Review server core change" })).toBeDisabled()
+  })
+
+  it("requires a fresh review if the launcher changes during confirmation",async()=>{
+    const user=userEvent.setup()
+    const {client}=renderPage()
+    const review=await screen.findByRole("button",{name:"Review server core change"})
+    await waitFor(()=>expect(review).toBeEnabled())
+    await user.click(review)
+    const submit=await screen.findByRole("button",{name:"Change server core"})
+    const server=await mockedApi.software("server-1")
+    act(()=>{client.setQueryData(["software","server-1"],{...server,revision:"installed-r2",launchTarget:"changed.jar"})})
+    expect(await screen.findByText(/installed software or catalog selection changed/)).toBeVisible()
+    expect(submit).toBeDisabled()
+    expect(mockedApi.changeSoftware).not.toHaveBeenCalled()
+    await user.click(screen.getByRole("button",{name:"Cancel"}))
+    await user.click(review)
+    await user.click(await screen.findByRole("button",{name:"Change server core"}))
+    await waitFor(()=>expect(mockedApi.changeSoftware).toHaveBeenCalledWith("server-1",expect.objectContaining({revision:"installed-r2"})))
+  })
+
+  it("checks the original job before retrying an unconfirmed software change",async()=>{
+    const user=userEvent.setup()
+    mockedApi.changeSoftware.mockRejectedValueOnce(Object.assign(new Error("Lost reply"),{code:"OUTCOME_UNKNOWN"}))
+    mockedApi.jobByRequest.mockResolvedValueOnce({id:"change-job",type:"ChangeSoftware",state:"Completed",progress:100,serverId:"server-1"})
+    renderPage()
+    const review=await screen.findByRole("button",{name:"Review server core change"})
+    await waitFor(()=>expect(review).toBeEnabled())
+    await user.click(review)
+    await user.click(await screen.findByRole("button",{name:"Change server core"}))
+    expect(await screen.findByText(/Server core change completed/)).toBeVisible()
+    expect(mockedApi.jobByRequest).toHaveBeenCalledWith(mockedApi.changeSoftware.mock.calls[0][1].clientRequestId)
+    expect(mockedApi.changeSoftware).toHaveBeenCalledTimes(1)
   })
 
   it("reuses the client request ID when a server core change is retried", async () => {
@@ -110,7 +143,7 @@ describe("Runtime server core settings", () => {
     await user.click(review)
     await user.click(await screen.findByRole("button", { name: "Change server core" }))
 
-    await waitFor(() => expect(mockedApi.job).toHaveBeenCalledWith("change-job"))
+    await waitFor(() => expect(mockedApi.job).toHaveBeenCalledWith("change-job", expect.any(AbortSignal)))
     await waitFor(() => expect(mockedApi.software.mock.calls.length).toBeGreaterThan(1))
   })
 
@@ -124,14 +157,14 @@ describe("Runtime server core settings", () => {
     await screen.findByText("Current server core")
     await user.click(screen.getByRole("button", { name: "Custom JAR" }))
     await user.upload(screen.getByLabelText("Executable JAR"), new File(["jar"], "custom.jar", { type: "application/java-archive" }))
-    expect(await screen.findByText("Ready to activate as custom-server.jar.")).toBeVisible()
+    expect(await screen.findByText(/Ready to activate as custom-server\.jar/)).toBeVisible()
     const review = screen.getByRole("button", { name: "Review server core change" })
     await waitFor(() => expect(review).toBeEnabled())
     await user.click(review)
     await user.click(await screen.findByRole("button", { name: "Change server core" }))
 
-    await waitFor(() => expect(mockedApi.job).toHaveBeenCalledWith("change-job"))
-    await waitFor(() => expect(screen.queryByText("Ready to activate as custom-server.jar.")).not.toBeInTheDocument())
+    await waitFor(() => expect(mockedApi.job).toHaveBeenCalledWith("change-job", expect.any(AbortSignal)))
+    await waitFor(() => expect(screen.queryByText(/Ready to activate as custom-server\.jar/)).not.toBeInTheDocument())
     expect(screen.getByLabelText("Executable JAR")).toHaveValue("")
     expect(screen.getByRole("button", { name: "Review server core change" })).toBeDisabled()
 
@@ -140,9 +173,9 @@ describe("Runtime server core settings", () => {
     await user.click(screen.getByRole("button", { name: "Official server core" }))
     await user.click(review)
     await user.click(await screen.findByRole("button", { name: "Change server core" }))
-    await waitFor(() => expect(mockedApi.job).toHaveBeenCalledWith("official-job"))
+    await waitFor(() => expect(mockedApi.job).toHaveBeenCalledWith("official-job", expect.any(AbortSignal)))
     await user.click(screen.getByRole("button", { name: "Custom JAR" }))
-    expect(screen.queryByText("Ready to activate as custom-server.jar.")).not.toBeInTheDocument()
+    expect(screen.queryByText(/Ready to activate as custom-server\.jar/)).not.toBeInTheDocument()
     expect(review).toBeDisabled()
   })
 })

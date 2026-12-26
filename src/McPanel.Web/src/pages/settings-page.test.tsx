@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api, ApiError } from "@/lib/api"
 import type { RuntimeConfigurationDto, ServerPropertiesDto, ServerState } from "@/lib/contracts"
 import { RuntimeSettingsPage, ServerPropertiesPage } from "@/pages/core-pages"
-import { makeServer, renderDataRoute } from "@/test-helpers"
+import { createTestQueryClient,makeServer, renderDataRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/api")>()),
@@ -51,14 +51,37 @@ const runtime: RuntimeConfigurationDto = {
 const server = (state: ServerState, kind: "Vanilla" | "Paper" | "Fabric" | "Velocity" = "Paper") =>
   makeServer({ kind, state, memoryMb: 4096 })
 
-const renderPage = (page: "properties" | "runtime") =>
-  renderDataRoute(`/servers/server-1/${page}`, [{ path: `/servers/:serverId/${page}`, element: page === "properties" ? <ServerPropertiesPage /> : <RuntimeSettingsPage /> }])
+function renderPage(page: "properties" | "runtime",username="editor") {
+  const client=createTestQueryClient()
+  client.setQueryData(["auth-status"],{authenticated:true,admin:{username}})
+  return renderDataRoute(`/servers/server-1/${page}`, [{ path: `/servers/:serverId/${page}`, element: page === "properties" ? <ServerPropertiesPage /> : <RuntimeSettingsPage /> }],client)
+}
+function expire(){
+  window.dispatchEvent(new CustomEvent("mcpanel-preserve-form",{detail:"editor"}))
+}
 
 describe("ServerPropertiesPage", () => {
   beforeEach(() => {
     mockedApi.server.mockResolvedValue(server("Stopped"))
     mockedApi.properties.mockResolvedValue(properties)
     mockedApi.saveProperties.mockResolvedValue({ ...properties, revision: "revision-2" })
+  })
+
+  it.each(["editor","other"])("returns safe unsaved values only to their original user, logging back in as %s",async name=>{
+    const first=renderPage("properties")
+    fireEvent.change(await screen.findByLabelText("Server port"),{target:{value:"25570"}})
+    expire()
+    first.unmount()
+    mockedApi.properties.mockResolvedValue({...properties,revision:"changed",entries:properties.entries.map(e=>e.key==="server-port"?{...e,value:"25569"}:e)})
+    renderPage("properties",name)
+    const port=await screen.findByLabelText("Server port")
+    expect(port).toHaveValue(name==="editor"?25570:25569)
+    if(name==="editor"){
+      expect(screen.getByText(/Restored safe property edits/)).toBeVisible()
+      expect(screen.getByRole("button",{name:"Reapply draft"})).toBeDisabled()
+      expect(screen.getByRole("radio",{name:/My draft.*25570/})).toBeVisible()
+    }else expect(screen.queryByText(/Restored safe/)).toBeNull()
+    expect(mockedApi.saveProperties).not.toHaveBeenCalled()
   })
 
   it("preserves a property draft after a revision conflict", async () => {
@@ -69,10 +92,54 @@ describe("ServerPropertiesPage", () => {
     await user.clear(field); await user.type(field, "25566")
     await user.click(screen.getByRole("button", { name: "Save changes" }))
     await waitFor(() => expect(mockedApi.saveProperties).toHaveBeenCalled())
-    expect(field).toHaveValue("25566")
+    expect(field).toHaveValue(25566)
     expect(await screen.findByRole("button", { name: "Reapply draft" })).toBeVisible()
   })
 
+  it("keeps a later edit through an earlier save and rebases the next request",async ()=>{
+    const user = userEvent.setup()
+    let finish!:(value:ServerPropertiesDto)=>void
+    mockedApi.saveProperties.mockReturnValueOnce(new Promise(resolve=>{finish=resolve}))
+    const page=renderPage("properties")
+    const field=await screen.findByLabelText("Server port")
+    fireEvent.change(field,{target:{value:"25566"}})
+    await user.click(screen.getByRole("button",{name:"Save changes"}))
+    fireEvent.change(field,{target:{value:"25567"}})
+    finish({...properties,revision:"accepted",entries:properties.entries.map(e=>e.key==="server-port"?{...e,value:"25566"}:e)})
+    await waitFor(()=>expect(page.client.getQueryData(["properties","server-1"])).toMatchObject({revision:"accepted"}))
+    expect(field).toHaveValue(25567)
+    expect(screen.getByText("Unsaved changes")).toBeVisible()
+    await user.click(screen.getByRole("button",{name:"Save changes"}))
+    await waitFor(()=>expect(mockedApi.saveProperties).toHaveBeenLastCalledWith("server-1",expect.objectContaining({revision:"accepted",values:expect.objectContaining({"server-port":"25567"})})))
+  })
+
+  it("separates port collisions from stale revisions",async ()=>{
+    const user=userEvent.setup()
+    mockedApi.saveProperties.mockRejectedValueOnce(new ApiError("Port already assigned",409,"PORT_IN_USE"))
+    renderPage("properties")
+    const field=await screen.findByLabelText("Server port")
+    fireEvent.change(field,{target:{value:"25566"}})
+    await user.click(screen.getByRole("button",{name:"Save changes"}))
+    expect(await screen.findByText("Port already assigned")).toBeVisible()
+    expect(screen.queryByText("Reapply draft")).toBeNull()
+    expect(field).toHaveValue(25566)
+  })
+
+  it("requires an explicit choice for simultaneous edits and merges untouched settings",async ()=>{
+    const user=userEvent.setup()
+    mockedApi.properties.mockResolvedValueOnce(properties).mockResolvedValue({...properties,revision:"other",entries:properties.entries.map(e=>e.key==="server-port"?{...e,value:"25568"}:e.key==="white-list"?{...e,value:"true"}:e)})
+    mockedApi.saveProperties.mockRejectedValueOnce(new ApiError("Stale",409,"CONFIGURATION_CHANGED"))
+    renderPage("properties")
+    const field=await screen.findByLabelText("Server port")
+    fireEvent.change(field,{target:{value:"25566"}})
+    await user.click(screen.getByRole("button",{name:"Save changes"}))
+    const merge=await screen.findByRole("button",{name:"Reapply draft"})
+    expect(merge).toBeDisabled()
+    await user.click(screen.getByRole("radio",{name:/My draft/}))
+    await user.click(merge)
+    expect(field).toHaveValue(25566)
+    expect(screen.getByRole("switch",{name:"White list"})).toBeChecked()
+  })
   it("prioritizes common settings in tabs, masks secrets, searches across tabs, and saves the revision", async () => {
     const user = userEvent.setup()
     renderPage("properties")
@@ -84,6 +151,8 @@ describe("ServerPropertiesPage", () => {
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["General", "World & gameplay", "Players", "Network", "Advanced"])
     expect(screen.getByRole("tablist")).toBeVisible()
 
+    expect(screen.getByRole("button", {name:"Save changes"})).toHaveAttribute("aria-disabled","true")
+    await user.click(screen.getByRole("switch",{name:"White list"}))
     await user.click(screen.getByRole("tab", { name: "Advanced" }))
     expect(screen.getByText("Plugin unknown")).toBeVisible()
     expect(screen.getByLabelText("Rcon password")).toHaveAttribute("type", "password")
@@ -98,7 +167,7 @@ describe("ServerPropertiesPage", () => {
       revision: "revision-1",
       values: {
         "server-port": "25565",
-        "white-list": "false",
+        "white-list": "true",
         "rcon.password": "swordfish",
         plugin_unknown: "kept",
       },
@@ -118,7 +187,7 @@ describe("ServerPropertiesPage", () => {
 
     await user.click(await screen.findByRole("button", { name: "Add property" }))
     await user.click(screen.getByText("Simulation distance"))
-    expect(screen.getByLabelText("Simulation distance")).toHaveValue("10")
+    expect(screen.getByLabelText("Simulation distance")).toHaveValue(10)
 
     await user.click(screen.getByRole("button", { name: "Add property" }))
     await user.click(screen.getByText("Accepts transfers"))
@@ -154,6 +223,27 @@ describe("RuntimeSettingsPage", () => {
       neoForgeBuilds: { "1.21.8": [{ version: "21.8.52", channel: "Stable", experimental: false }] },
       fetchedAt: new Date().toISOString(),
     })
+  })
+
+  it("recovers runtime choices without bringing back unsaved arguments or the old revision",async()=>{
+    const user=userEvent.setup()
+    mockedApi.runtime.mockResolvedValue({...runtime,revision:"r1"})
+    const first=renderPage("runtime")
+    await user.click(await screen.findByRole("switch",{name:"Start on panel boot"}))
+    fireEvent.change(screen.getByRole("textbox",{name:"Additional JVM arguments"}),{target:{value:"-Dprivate=experimental"}})
+    expire()
+    first.unmount()
+    mockedApi.runtime.mockResolvedValue({...runtime,revision:"r2",jvmArguments:"-Dnew=true",crashRecovery:false})
+    renderPage("runtime")
+    expect(await screen.findByRole("switch",{name:"Start on panel boot"})).toBeChecked()
+    expect(screen.getByRole("textbox",{name:"Additional JVM arguments"})).toHaveValue("-Dnew=true")
+    expect(mockedApi.saveRuntime).not.toHaveBeenCalled()
+    await user.click(screen.getByRole("button",{name:"Keep my changes"}))
+    expect(screen.getByRole("switch",{name:"Crash recovery"})).not.toBeChecked()
+    await user.click(screen.getByRole("button",{name:"Save runtime settings"}))
+    await waitFor(()=>expect(mockedApi.saveRuntime).toHaveBeenCalledWith("server-1",expect.objectContaining({
+      startOnBoot:true,crashRecovery:false,revision:"r2",jvmArguments:"-Dnew=true"
+    })))
   })
 
   it("shows one Java heap size slider and applies it equally to Xms and Xmx", async () => {

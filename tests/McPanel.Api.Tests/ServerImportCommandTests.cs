@@ -92,7 +92,7 @@ public sealed class ServerImportCommandTests : IAsyncLifetime
             "--kind", "vanilla",
             "--version", "1.20.4",
             "--launch-target", "server.jar",
-            "--java-runtime", "/usr/bin/java",
+            "--java-runtime", TestSupport.JavaExecutable,
             "--memory-mb", "2048",
             "--accept-eula",
             "--dry-run",
@@ -173,7 +173,7 @@ public sealed class ServerImportCommandTests : IAsyncLifetime
             "--kind", "vanilla",
             "--version", "1.20.4",
             "--launch-target", "server.jar",
-            "--java-runtime", "/usr/bin/java",
+            "--java-runtime", TestSupport.JavaExecutable,
             "--memory-mb", "2048",
             "--accept-eula",
             ..(json ? new[] { "--json" } : Array.Empty<string>())

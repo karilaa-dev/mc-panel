@@ -9,6 +9,7 @@ import { makeCatalog, renderWithQuery } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({
   api: {
+    servers: vi.fn().mockResolvedValue([]), checkImport: vi.fn().mockResolvedValue({expiresAt:"checked"}),
     gateVersions: vi.fn(),
     catalog: vi.fn(),
     java: vi.fn(),
@@ -303,7 +304,7 @@ describe("CreateServerPage", () => {
     await user.click(screen.getByRole("button", { name: /continue/i }))
 
     expect(await screen.findByText("Icon Pack")).toBeVisible()
-    expect(mockedApi.modrinthSearch).toHaveBeenCalledWith("modpack", "", 0, { limit: 5 })
+    expect(mockedApi.modrinthSearch).toHaveBeenCalledWith("modpack", "", 0, { limit: 5 }, expect.any(AbortSignal))
     expect(document.querySelector('[data-slot="avatar"]')).toHaveClass("size-24", "rounded-xl")
     expect(document.querySelector('[data-modrinth-card="list"]')).toHaveClass("h-48", "sm:h-32")
 

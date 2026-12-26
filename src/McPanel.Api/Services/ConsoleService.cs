@@ -37,7 +37,7 @@ public sealed partial class ConsoleService(
         var dto = new ConsoleEventDto(serverId, entity.Sequence, entity.Timestamp, entity.Stream, entity.Level, entity.Text);
         SignalWaiters(dto);
         await TrackPlayerAsync(dto, cancellationToken);
-        try { await audience.PublishAsync(group => hub.Clients.Group(group).SendAsync("ConsoleBatch", new[] { dto }, cancellationToken), cancellationToken); }
+        try { await audience.PublishAsync(group => hub.Clients.Group(PanelHub.ConsoleGroup(group)).SendAsync("ConsoleBatch", new[] { dto }, cancellationToken), cancellationToken); }
         catch (Exception exception) when (exception is not OperationCanceledException) { logger.LogDebug(exception, "Could not broadcast console line"); }
         if (Interlocked.Increment(ref _appendCount) % 250 == 0) _ = PruneAsync(serverId, CancellationToken.None);
         return dto;
@@ -50,12 +50,13 @@ public sealed partial class ConsoleService(
         catch (Exception error) { logger.LogWarning(error, "Could not log a completed install for {ServerId}", serverId); }
     }
 
-    public async Task<IReadOnlyList<ConsoleEventDto>> ReadAsync(Guid serverId, long after, int limit, CancellationToken cancellationToken, bool latest = false)
+    public async Task<IReadOnlyList<ConsoleEventDto>> ReadAsync(Guid serverId, long after, int limit, CancellationToken cancellationToken, bool latest = false, long? before = null)
     {
         limit = Math.Clamp(limit, 1, 2_000);
         await using var db = await consoleFactory.CreateDbContextAsync(cancellationToken);
         var lines = db.Lines.Where(x => x.ServerId == serverId && x.Sequence > Math.Max(0, after));
-        // The overview needs the tail even when the full console spans many pages.
+        if (before is { } end) lines = lines.Where(x => x.Sequence < end);
+        // Requesting the tail of a bounded range lets the console page backwards without guessing sequence numbers.
         var ordered = latest ? lines.OrderByDescending(x => x.Sequence) : lines.OrderBy(x => x.Sequence);
         var events = await ordered.Take(limit)
             .Select(x => new ConsoleEventDto(x.ServerId, x.Sequence, x.Timestamp, x.Stream, x.Level, x.Text))
@@ -81,7 +82,7 @@ public sealed partial class ConsoleService(
     {
         if (lines.Count == 0) return;
         foreach (var line in lines) { SignalWaiters(line); await TrackPlayerAsync(line, cancellationToken); }
-        try { await audience.PublishAsync(group => hub.Clients.Group(group).SendAsync("ConsoleBatch", lines, cancellationToken), cancellationToken); }
+        try { await audience.PublishAsync(group => hub.Clients.Group(PanelHub.ConsoleGroup(group)).SendAsync("ConsoleBatch", lines, cancellationToken), cancellationToken); }
         catch (Exception exception) when (exception is not OperationCanceledException) { logger.LogDebug(exception, "Could not broadcast imported console lines"); }
     }
 

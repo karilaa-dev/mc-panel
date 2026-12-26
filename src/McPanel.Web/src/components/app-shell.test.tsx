@@ -126,7 +126,7 @@ describe("AppShell", () => {
 
     await user.click(await screen.findByRole("button", { name: "Start" }))
 
-    await waitFor(() => expect(mockedApi.lifecycle).toHaveBeenCalledWith("server-1", "start"))
+    await waitFor(() => expect(mockedApi.lifecycle).toHaveBeenCalledWith("server-1", "start",expect.any(String)))
   })
 
   it("keeps a pending lifecycle action with the server that requested it", async () => {
@@ -163,8 +163,8 @@ describe("AppShell", () => {
     await waitFor(() => expect(mockedApi.lifecycle).toHaveBeenCalledTimes(2))
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(header.getByText("Starting…")).toBeVisible()
-    expect(mockedApi.lifecycle).toHaveBeenNthCalledWith(1, "server-1", "start")
-    expect(mockedApi.lifecycle).toHaveBeenNthCalledWith(2, "server-2", "start")
+    expect(mockedApi.lifecycle).toHaveBeenNthCalledWith(1, "server-1", "start",expect.any(String))
+    expect(mockedApi.lifecycle).toHaveBeenNthCalledWith(2, "server-2", "start",expect.any(String))
     resolveSecond()
   })
 
@@ -226,7 +226,7 @@ describe("AppShell", () => {
     expect(mockedApi.kill).not.toHaveBeenCalled()
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }))
     await user.click(screen.getByRole("button", { name: "Stop" }))
-    await waitFor(() => expect(mockedApi.lifecycle).toHaveBeenCalledWith("server-1", "stop"))
+    await waitFor(() => expect(mockedApi.lifecycle).toHaveBeenCalledWith("server-1", "stop",expect.any(String)))
   })
 
   it("keeps immediate stop available in the console header while starting", async () => {
@@ -239,6 +239,8 @@ describe("AppShell", () => {
     const user = userEvent.setup()
     renderShell("/servers/server-1/console")
     await user.click(await screen.findByRole("button", { name: "Stop immediately" }))
+    expect(mockedApi.kill).not.toHaveBeenCalled()
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", {name:"Stop immediately"}))
     await waitFor(() => expect(mockedApi.kill).toHaveBeenCalledWith("server-1"))
   })
 
@@ -256,7 +258,7 @@ describe("AppShell", () => {
     expect(serverLink).toHaveAttribute("aria-current", "true")
     expect(serverLink).toHaveAccessibleDescription("Stopped")
     expect(screen.getByRole("link", { name: "Create server" })).toHaveAttribute("href", "/create")
-    expect(sidebar.getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/")
+    expect(sidebar.getByRole("link", { name: "MC Panel dashboard" })).toHaveAttribute("href", "/")
     expect(sidebar.getByRole("button", { name: "Switch server, Test server" })).toBeVisible()
     expect(sidebar.getByRole("link", { name: "Overview" })).toHaveAttribute("href", "/servers/server-1")
     expect(sidebar.getByRole("link", { name: "Java" })).toHaveAttribute("href", "/java")
@@ -322,6 +324,26 @@ describe("AppShell", () => {
     expect(paper.at(-1)).toBe("Plugins")
   })
 
+  it("starts with a compact tool header and guards unsupported direct links", async () => {
+    mockedApi.servers.mockResolvedValue([{ id: "one", name: "Lobby", kind: "Gate", state: "Stopped" } as Awaited<ReturnType<typeof api.server>>])
+    renderShell("/servers/one/players")
+    expect(await screen.findByRole("heading", { name: "Page unavailable" })).toBeVisible()
+    expect(screen.queryByText("Player list")).toBeNull()
+    expect(screen.getByRole("button", {name: "Show server summary"})).toHaveAttribute("aria-expanded","false")
+    expect(document.title).toBe("Players · Lobby · MC Panel")
+  })
+
+  it("can change theme when preferences are blocked", async () => {
+    const read = vi.spyOn(Storage.prototype,"getItem").mockImplementation(() => { throw new Error("blocked") })
+    const write = vi.spyOn(Storage.prototype,"setItem").mockImplementation(() => { throw new Error("blocked") })
+    try {
+      renderShell()
+      await userEvent.click(screen.getByRole("button", {name:"Administrator"}))
+      await userEvent.click(await screen.findByRole("menuitem",{name:"Dark"}))
+      expect(document.documentElement.dataset.mode).toBe("dark")
+    } finally { read.mockRestore();write.mockRestore() }
+  })
+
   it("shows Mods navigation for Fabric, Forge, and NeoForge servers", async () => {
     mockedApi.servers.mockResolvedValue([{
       id: "server-1", name: "Modded server", kind: "NeoForge", version: "1.21.8", state: "Stopped", port: 25565,
@@ -346,7 +368,7 @@ describe("AppShell", () => {
     const plugins = await screen.findByRole("link", { name: "Plugins" })
     await waitFor(() => expect(plugins).toHaveAccessibleDescription("2 new updates"))
     expect(within(plugins).getByTestId("unread-indicator")).toBeInTheDocument()
-    expect(mockedApi.extensionUpdates).toHaveBeenCalledWith("server-1")
+    expect(mockedApi.extensionUpdates).toHaveBeenCalledWith("server-1", expect.any(AbortSignal))
     // Other pages never carry the mark.
     expect(within(screen.getByRole("link", { name: "Files" })).queryByTestId("unread-indicator")).not.toBeInTheDocument()
   })

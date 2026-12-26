@@ -160,10 +160,78 @@ public sealed class SchemaMigrationTests : IDisposable
         }
         Assert.Equal(5, await SchemaMigration.CheckAsync(FileName));
         await SchemaMigration.MigrateAsync(FileName);
-        Assert.Equal(6, await SchemaMigration.CheckAsync(FileName));
+        Assert.Equal(SchemaMigration.CurrentVersion, await SchemaMigration.CheckAsync(FileName));
         await using var db = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={FileName};Pooling=False").Options);
         // Backups taken before the migration are complete, so restoring them replaces every path.
         Assert.Null((await db.Backups.SingleAsync()).ExcludedPathsJson);
+    }
+
+    [Fact]
+    public async Task Monitoring_upgrade_preserves_v6_data_and_a_readable_pre_upgrade_snapshot()
+    {
+        var id = Guid.NewGuid();
+        var connectionString = $"Data Source={FileName};Pooling=False";
+        await using (var connection = new SqliteConnection(connectionString))
+        {
+            await connection.OpenAsync();
+            for (var version = 1; version <= 6; version++)
+                await ExecuteAsync(connection, SchemaMigration.Script(version));
+            await using var seed = connection.CreateCommand();
+            seed.CommandText = """
+                CREATE TABLE __McPanelSchema (Version INTEGER NOT NULL PRIMARY KEY, AppliedAt TEXT NOT NULL);
+                INSERT INTO __McPanelSchema VALUES (1,'x'),(2,'x'),(3,'x'),(4,'x'),(5,'x'),(6,'x');
+                INSERT INTO Servers (Id, Name, Kind, Version, LaunchMode, LaunchTarget, RequiredJavaMajor,
+                    IsExperimental, State, Port, AddressRevision, MemoryMb, InitialMemoryMb, MemoryLimitMb,
+                    JavaRuntimeId, JvmArguments, UseAikarFlags, StartOnBoot, CrashRecovery, EulaAcceptedAt,
+                    RestartRequired, CrashAttempts, CreatedAt, UpdatedAt, BackupExclusionsJson)
+                VALUES ($server, 'Meadow', 'Paper', '1.21.4', 'Jar', 'bin/paper.jar', 21, 0, 'Stopped', 25565,
+                    'v6', 2048, 2048, 3072, $java, '', 0, 0, 0, 0, 0, 0, 0, 0, '["logs"]');
+                INSERT INTO Incidents (Id, ServerId, Code, Message, OpenedAt, UpdatedAt, NotifiedAt)
+                VALUES ($incident, $server, 'BACKUP_OVERDUE', 'No recent backup', 0, 0, 10);
+                INSERT INTO Jobs (Id, Type, ServerId, State, Progress, CreatedAt, UpdatedAt, Message)
+                VALUES ($job, 'Backup', $server, 'Completed', 100, 0, 0, 'Saved');
+                """;
+            seed.Parameters.AddWithValue("$server", id);
+            seed.Parameters.AddWithValue("$java", Guid.NewGuid());
+            seed.Parameters.AddWithValue("$incident", Guid.NewGuid());
+            seed.Parameters.AddWithValue("$job", Guid.NewGuid());
+            await seed.ExecuteNonQueryAsync();
+        }
+
+        Assert.Equal(6, await SchemaMigration.CheckAsync(FileName));
+        await SchemaMigration.MigrateAsync(FileName);
+        await SchemaMigration.MigrateAsync(FileName);
+        Assert.Equal(SchemaMigration.CurrentVersion, await SchemaMigration.CheckAsync(FileName));
+        await using var db = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite(connectionString).Options);
+        var server = await db.Servers.SingleAsync();
+        Assert.Equal(id, server.Id);
+        Assert.Equal("bin/paper.jar", server.LaunchTarget);
+        Assert.Equal("""["logs"]""", server.BackupExclusionsJson);
+        Assert.Null(server.BackupTargetMinutes);
+        Assert.Null(server.BackupGraceMinutes);
+        var incident = await db.Incidents.SingleAsync();
+        Assert.Equal(id, incident.ServerId);
+        Assert.NotNull(incident.NotifiedAt);
+        Assert.Null(incident.ResolvedAt);
+        Assert.Equal(0, incident.NoticeFailures);
+        Assert.Null(incident.NextNoticeAt);
+        Assert.Null(incident.NoticeError);
+        var job = await db.Jobs.SingleAsync();
+        Assert.Equal(JobState.Completed, job.State);
+        Assert.Equal("Saved", job.Message);
+        Assert.Null(job.ErrorCode);
+        Assert.Null(job.ReplacementsJson);
+        Assert.Null(job.ResultBackupId);
+        Assert.Empty(await db.ExtensionBatches.ToListAsync());
+
+        var snapshot = Assert.Single(Directory.GetFiles(Path.Combine(_root, "schema-backups"), "*.db"));
+        Assert.Equal(6, await SchemaMigration.CheckAsync(snapshot));
+        await using var original = new SqliteConnection($"Data Source={snapshot};Mode=ReadOnly;Pooling=False");
+        await original.OpenAsync();
+        await using var command = original.CreateCommand();
+        command.CommandText = "SELECT LaunchTarget FROM Servers WHERE Id = $id";
+        command.Parameters.AddWithValue("$id", id);
+        Assert.Equal("bin/paper.jar", await command.ExecuteScalarAsync());
     }
 
     [Fact]

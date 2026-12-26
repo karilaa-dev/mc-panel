@@ -1,3 +1,7 @@
+export function formatCount(count: number, singular: string, plural = singular + "s") {
+  return `${count} ${count === 1 ? singular : plural}`
+}
+
 export function formatBytes(value: number) {
   if (value < 1024) return `${value} B`
   if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KiB`

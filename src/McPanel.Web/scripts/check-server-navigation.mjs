@@ -30,6 +30,8 @@ await withBrowser(async (browser) => {
       '/servers':[server, creative], '/servers/survival':server, '/servers/survival/properties':properties,
       '/servers/creative':creative, '/servers/creative/properties':properties,
       '/jobs':job ? [job] : [], '/jobs/restart-1':job,
+      '/activity/incidents':{items:[],total:0,page:1,pageSize:20,openCount:0,kinds:[],retentionDays:90},
+      '/activity/jobs':{items:job?[job]:[],total:job?1:0,page:1,pageSize:20,openCount:0,kinds:['Restart'],retentionDays:90},
     };
     await route.fulfill({json:data[path] ?? []});
   });
@@ -40,7 +42,7 @@ await withBrowser(async (browser) => {
   await page.keyboard.press('Enter');
   assert.equal(await page.locator('main').evaluate(el => el === document.activeElement), true);
   await page.getByRole('link', {name:'Server properties', exact:true}).click();
-  const players = page.getByRole('textbox', {name:'Max players', exact:true});
+  const players = page.getByRole('spinbutton', {name:'Max players', exact:true});
   await players.fill('24');
   const tabs = page.getByRole('navigation', {name:'Servers',exact:true});
   const creativeTab = tabs.getByRole('link', {name:'Creative',exact:true});
@@ -65,10 +67,15 @@ await withBrowser(async (browser) => {
 
   const restart = page.getByRole('banner').getByRole('button', {name:'Restart', exact:true});
   await restart.click();
+  await page.getByRole('button', {name:'Restart server', exact:true}).click();
   await page.getByRole('banner').getByText('Restarting…', {exact:true}).waitFor();
   await page.getByRole('link', {name:'Activity', exact:true}).click();
+  await page.getByRole('tab', {name:'Operations', exact:true}).click();
   await page.getByRole('button', {name:'Cancel', exact:true}).click();
+  await page.getByRole('button', {name:'Request cancellation', exact:true}).click();
   await page.getByText('Canceled', {exact:true}).waitFor();
+  await page.goBack();
+  await page.getByRole('tab', {name:'Incidents', exact:true}).waitFor();
   await page.evaluate(() => history.back());
   await restart.waitFor({timeout:4000});
   assert.ok(await restart.isEnabled());

@@ -1,9 +1,10 @@
 import { useState } from "react"
 import { keepPreviousData, useMutation, useQuery } from "@tanstack/react-query"
-import { Badge, Banner, Button, Checkbox, InputGroup, LayerCard, Select, cn } from "@cloudflare/kumo"
+import { Badge, Banner, Button, Checkbox, Input, InputGroup, LayerCard, Select, cn } from "@cloudflare/kumo"
 import { AlertTriangleFilledIcon, PackageIcon, SearchIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import type { ModpackInspectionDto, ModrinthProjectDto } from "@/lib/contracts"
+import { formatBytes } from "@/lib/format"
 import { toast } from "@/lib/toast"
 import { useRetained } from "@/hooks/use-retained"
 import { FileInput } from "@/components/controls"
@@ -19,6 +20,7 @@ interface ModpackPickerProps {
 }
 
 export function ModpackPicker({ inspection, selectedOptionalFiles, onChange }: ModpackPickerProps) {
+  const [optionalFilter, setOptionalFilter] = useState("")
   const [searchInput, setSearchInput] = useState("")
   const [query, setQuery] = useState("")
   const [offset, setOffset] = useState(0)
@@ -27,12 +29,12 @@ export function ModpackPicker({ inspection, selectedOptionalFiles, onChange }: M
   const [selectedVersionId, setSelectedVersionId] = useState("")
   const search = useQuery({
     queryKey: ["modrinth-search", "modpack", query, offset],
-    queryFn: () => api.modrinthSearch("modpack", query, offset, { limit: 5 }),
+    queryFn: ({signal}) => api.modrinthSearch("modpack", query, offset, { limit: 5 }, signal),
     placeholderData: keepPreviousData,
   })
   const versions = useQuery({
     queryKey: ["modrinth-versions", dialogProject?.id],
-    queryFn: () => api.modrinthVersions(dialogProject!.id),
+    queryFn: ({signal}) => api.modrinthVersions(dialogProject!.id, undefined, signal),
     enabled: Boolean(project),
   })
   const prepare = useMutation({
@@ -71,8 +73,11 @@ export function ModpackPicker({ inspection, selectedOptionalFiles, onChange }: M
   }
 
   if (inspection) {
+    const matching = inspection.optionalFiles.filter(f=>f.path.toLowerCase().includes(optionalFilter.trim().toLowerCase()))
+    const selected = new Set(selectedOptionalFiles)
+    const total = inspection.optionalFiles.reduce((sum,f)=>sum + (selected.has(f.path) ? f.size : 0),0)
     return <div className="flex flex-col gap-5">
-      <LayerCard className="flex items-start gap-3 p-4">
+      <LayerCard className="flex flex-wrap items-start gap-3 p-4">
         <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-kumo-recessed text-kumo-subtle"><PackageIcon size={22} /></span>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <p className="font-semibold text-kumo-default">{inspection.name} {inspection.version}</p>
@@ -90,11 +95,18 @@ export function ModpackPicker({ inspection, selectedOptionalFiles, onChange }: M
           <p className="text-base font-medium text-kumo-default">Optional server files</p>
           <p className="text-sm text-kumo-subtle">Optional entries are selected by default. Clear any you do not want installed.</p>
         </div>
-        <ul className="flex flex-col divide-y divide-kumo-hairline rounded-lg ring ring-kumo-hairline">
-          {inspection.optionalFiles.map((file) => <li key={file.path} className="flex items-center gap-3 px-3 py-2.5">
-            <Checkbox aria-label={`Install ${file.path}`} checked={selectedOptionalFiles.includes(file.path)} onCheckedChange={(checked) => toggleOptional(file.path, checked === true)} />
-            <span className="min-w-0 flex-1 truncate font-mono text-sm" title={file.path}>{file.path}</span>
-            <span className="shrink-0 text-sm text-kumo-subtle tabular-nums">{new Intl.NumberFormat().format(file.size)} bytes</span>
+        <Input type="search" aria-label="Filter optional files" placeholder="Filter by file name or path" value={optionalFilter} onChange={event=>setOptionalFilter(event.target.value)} />
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" onClick={()=>onChange(inspection,inspection.optionalFiles.map(f=>f.path))}>Select all</Button>
+          <Button size="sm" onClick={()=>onChange(inspection,[])}>Select none</Button>
+          <p role="status" className="text-sm text-kumo-subtle">{selected.size} of {inspection.optionalFiles.length} selected · {formatBytes(total)} download</p>
+        </div>
+        {!matching.length && <p>No matching files</p>}
+        <ul className="flex max-h-96 flex-col divide-y divide-kumo-hairline overflow-auto rounded-lg ring ring-kumo-hairline">
+          {matching.map((file) => <li key={file.path} className="flex items-center gap-3 px-3 py-2.5">
+            <Checkbox aria-label={`Install ${file.path}`} checked={selected.has(file.path)} onCheckedChange={(checked) => toggleOptional(file.path, checked === true)} />
+            <span className="min-w-0 flex-1 wrap-anywhere font-mono text-sm" title={file.path}>{file.path}</span>
+            <span className="shrink-0 text-sm text-kumo-subtle tabular-nums">{formatBytes(file.size)}</span>
           </li>)}
         </ul>
       </div>}

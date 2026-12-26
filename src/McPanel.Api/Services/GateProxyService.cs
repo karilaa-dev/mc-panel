@@ -731,6 +731,10 @@ public sealed class GateConfigurationService(PanelPaths paths)
         return 256 + (classic.ViaEnabled ? 512 : 0) + (classic.BedrockEnabled && classic.BedrockManagedEnabled ? 768 : 0);
     }
 
+    // The settings editor and the persistent runtime must admit the same budgets.
+    public static bool ValidMemoryLimit(int value, int minimum = 256) =>
+        value >= minimum && value <= 1_048_576 && value % 64 == 0;
+
     public static int MemoryLimitMb(ServerEntity gate, GateSettingsEntity settings) =>
         Math.Max(gate.MemoryLimitMb, MemoryLimitMb(settings));
 
@@ -817,6 +821,27 @@ public sealed class GateConfigurationService(PanelPaths paths)
 
 public sealed class GateApiClient
 {
+    // Coalesce simultaneous list/detail polls only. Action confirmations always request
+    // a fresh status. A canceled caller does not interrupt the other readers.
+    private readonly object _sync = new();
+    private readonly Dictionary<int, (DateTimeOffset At, Task<GateApiStatus> Request)> _recent = [];
+
+    public Task<GateApiStatus> RecentStatusAsync(int port, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        lock (_sync)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (_recent.TryGetValue(port, out var hit) && (now - hit.At < TimeSpan.FromSeconds(3) || !hit.Request.IsCompleted))
+                return hit.Request.WaitAsync(token);
+            foreach (var expired in _recent.Where(p => p.Value.Request.IsCompleted && now - p.Value.At >= TimeSpan.FromSeconds(3)).ToList())
+                _recent.Remove(expired.Key);
+            var request = StatusAsync(port, CancellationToken.None);
+            _recent[port] = (now, request);
+            return request.WaitAsync(token);
+        }
+    }
+
     public async Task<GateApiStatus> StatusAsync(int port, CancellationToken token)
     {
         var result = await CallAsync(port, "ListPlayers", new JsonObject(), token);
@@ -871,7 +896,10 @@ public sealed class GateProxyService(
             new GateInstallationDto(installed is not null, installed?.Version, latest,
                 installed is not null && latest is not null && installed.Version != latest),
             new GateRuntimeDto(snapshot?.State ?? RuntimeProcessState.Stopped, gate.StartOnBoot, snapshot?.ProcessId,
-                snapshot?.StartedAt, stats.ActiveConnections, stats.OnlinePlayers, null),
+                snapshot?.StartedAt, stats?.ActiveConnections ?? 0, stats?.OnlinePlayers ?? 0,
+                stats is null ? "Gate’s player and control status is unavailable." : null,
+                running ? snapshot?.GateVersion : null, running ? HasListener(gate.Port) : null,
+                running ? stats is not null : null),
             new GateConfigurationDto(settings.Mode, settings.DefaultBackendServerId, backendIds,
                 settings.ClassicForwardingMode, File.Exists(paths.GateVelocitySecret(serverId)), File.Exists(paths.GateBungeeGuardSecret(serverId)),
                 settings.Revision, settings.ConfigurationDirty, settings.LastApplyError,
@@ -881,7 +909,8 @@ public sealed class GateProxyService(
                     x.Id, x.Name, GateConfigurationService.FormatAddress(x.Host, x.Port))).ToList(),
                 GateConfigurationService.Classic(settings), GateConfigurationService.MemoryLimitMb(gate, settings), GateConfigurationService.MemoryLimitMb(settings),
                 generated.Routes.ToDictionary(x => x.ServerId, x => x.PublicHost)),
-            generated.Routes, warnings, generated.ConnectionProblems);
+            generated.Routes, warnings, generated.ConnectionProblems, gate.PublicHost ?? GateConfigurationService.NormalizeHost(globalHost),
+            settings.ApiPort, (int)Math.Min(1_048_576, HostMetricsService.ReadMemory().Total * options.Value.MemoryAllocationFraction / (1024 * 1024)));
     }
 
     public async Task<IReadOnlyList<GateBackendCheckDto>> CheckBackendsAsync(Guid serverId, CheckGateBackendsRequest request, CancellationToken token)
@@ -952,7 +981,7 @@ public sealed class GateProxyService(
                 throw new PanelException(400, "GATE_CONFIG_INVALID", "The Gate listener port must be between 1024 and 65535.");
             if (runtime.IsRunning(serverId))
                 throw new PanelException(409, "GATE_CONFIG_INVALID", "Stop this Gate instance before changing its real listener port.");
-            if (await db.Servers.AnyAsync(x => x.Id != serverId && x.Port == listenerPort, cancellationToken))
+            if (listenerPort == settings.ApiPort || await db.Servers.AnyAsync(x => x.Id != serverId && x.Port == listenerPort, cancellationToken))
                 throw new PanelException(409, "GATE_PORT_IN_USE", "The selected real listener port is assigned to another managed server.");
             try { ProcessSupervisor.EnsurePortAvailable(listenerPort); }
             catch (PanelException exception) when (exception.Code == "PORT_IN_USE")
@@ -972,7 +1001,7 @@ public sealed class GateProxyService(
             settings.ClassicConfigJson = GateConfigurationService.SerializeClassic(request.Classic);
         var minimumMemoryLimit = GateConfigurationService.MemoryLimitMb(settings);
         var memoryLimit = request.MemoryMb ?? Math.Max(gate.MemoryLimitMb, minimumMemoryLimit);
-        if (memoryLimit < minimumMemoryLimit || memoryLimit > 1_048_576 || memoryLimit % 64 != 0)
+        if (!GateConfigurationService.ValidMemoryLimit(memoryLimit, minimumMemoryLimit))
             throw new PanelException(400, "GATE_MEMORY_INVALID", $"Gate RAM must be at least {minimumMemoryLimit} MiB for the selected components, in steps of 64 MiB, and at most 1048576 MiB.");
         if ((memoryLimit != previousMemoryLimit || minimumMemoryLimit != previousMinimumMemoryLimit) &&
             (runtime.IsRunning(serverId) || gate.State != ServerState.Stopped || gate.ProcessId is not null))
@@ -1135,17 +1164,17 @@ public sealed class GateProxyService(
 
     public Task<GateInstallManifest> InstallAsync(Guid serverId, string? version, CancellationToken cancellationToken) => releases.InstallAsync(serverId, version, cancellationToken);
 
-    public async Task<JobDto> QueueUpdateAsync(Guid serverId, bool confirm, CancellationToken cancellationToken, string? version = null)
+    public async Task<JobDto> QueueUpdateAsync(Guid serverId, bool confirm, CancellationToken cancellationToken, string? version = null, string? clientRequestId = null)
     {
         var selected = await releases.ResolveAsync(version, cancellationToken);
         var status = await GetAsync(serverId, cancellationToken);
-        if (status.Runtime.State == RuntimeProcessState.Running && status.Runtime.ActiveConnections + status.Runtime.OnlinePlayers > 0 && !confirm)
+        if (status.Runtime.State == RuntimeProcessState.Running && (status.Runtime.ControlReady == false || status.Runtime.ActiveConnections + status.Runtime.OnlinePlayers > 0) && !confirm)
             throw new PanelException(409, "GATE_ACTIVE_CONNECTIONS", "Confirm the Gate update because active connections will be disconnected.");
         return await operations.EnqueueAsync("GateUpdate", serverId, async (_, _, token) =>
         {
             using var serverLock = await keyedLock.AcquireAsync(serverId, token);
             await UpdateBinaryLockedAsync(serverId, token, selected.Version);
-        }, cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(new { confirm, version = selected.Version }));
+        }, cancellationToken, clientRequestId, inputJson: System.Text.Json.JsonSerializer.Serialize(new { confirm, version = selected.Version }));
     }
 
     private async Task UpdateBinaryLockedAsync(Guid serverId, CancellationToken cancellationToken, string? version = null)
@@ -1276,8 +1305,24 @@ public sealed class GateProxyService(
         }
     }
 
-    private async Task<GateApiStatus> SafeStatusAsync(int apiPort, CancellationToken cancellationToken)
-    { try { return await api.StatusAsync(apiPort, cancellationToken); } catch { return new GateApiStatus(0, 0); } }
+    private async Task<GateApiStatus?> SafeStatusAsync(int apiPort, CancellationToken cancellationToken)
+    {
+        try { return await api.StatusAsync(apiPort, cancellationToken); }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested) { return null; }
+    }
+
+    // Observe the local socket without injecting a game connection on every status poll.
+    internal static bool? HasListener(int port)
+    {
+        try
+        {
+            return System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties()
+                .GetActiveTcpListeners().Any(listener => listener.Port == port);
+        }
+        catch (Exception error) when (error is System.Net.NetworkInformation.NetworkInformationException or
+            PlatformNotSupportedException or IOException or UnauthorizedAccessException)
+        { return null; }
+    }
 
     private RuntimeLaunchRequest Launch(ServerEntity gate, GateSettingsEntity settings, GateInstallManifest manifest) => new(
         gate.Id, manifest.Executable, paths.Instance(gate.Id), ["--config", "config.json"], GateConfigurationService.MemoryLimitMb(gate, settings), 15,

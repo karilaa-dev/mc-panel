@@ -7,7 +7,7 @@ import { api } from "@/lib/api"
 import { DashboardPage } from "@/pages/core-pages"
 
 vi.mock("@/components/host-activity-chart", () => ({ HostActivityChart: () => null }))
-vi.mock("@/lib/api", () => ({ api: { servers: vi.fn(), host: vi.fn() } }))
+vi.mock("@/lib/api", () => ({ api: { servers: vi.fn(), host: vi.fn(), incidents: vi.fn().mockResolvedValue([]) } }))
 
 describe("DashboardPage", () => {
   beforeEach(() => {
@@ -29,6 +29,23 @@ describe("DashboardPage", () => {
     expect(servers.compareDocumentPosition(activity) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(screen.queryByText("Trusted networks only")).not.toBeInTheDocument()
   })
+  it("finds by port and keeps a running server with a failed backup in the attention list", async ()=>{
+    const now = new Date().toISOString()
+    vi.mocked(api.servers).mockResolvedValue([{id:"a",name:"Survival",kind:"Paper",version:"1.21",state:"Running",port:25566,memoryMb:2048,playerCount:0,maxPlayers:20,cpuPercent:0,memoryUsedMb:0,uptimeSeconds:0,restartRequired:false,startOnBoot:true}])
+    vi.mocked(api.incidents).mockResolvedValueOnce([{id:"1",serverId:"a",code:"BACKUP_FAILED",message:"Offline",openedAt:now},{id:"2",code:"DISK",message:"Full",openedAt:now}])
+    const user = userEvent.setup()
+    render(<MemoryRouter><QueryClientProvider client={new QueryClient()}><DashboardPage /></QueryClientProvider></MemoryRouter>)
+    await user.click(await screen.findByRole("button",{name:"Needs attention (1)"}))
+    expect(screen.getByRole("link",{name:"1 open issue"})).toHaveAttribute("href","/activity?server=a")
+    expect(screen.getByRole("link",{name:"Review open panel incidents"})).toBeVisible()
+    const search = screen.getByRole("searchbox",{name:"Filter servers"})
+    await user.type(search,"25565")
+    expect(screen.getByText("No matching servers")).toBeVisible()
+    await user.clear(search)
+    await user.type(search,"25566")
+    expect(screen.getByRole("heading",{name:"Survival"})).toBeVisible()
+  })
+
   it("filters crashed servers and pending restarts while preserving roster order", async () => {
     const base = { kind: "Paper", version: "1.21", state: "Running", port: 25565, memoryMb: 2048, playerCount: 0, maxPlayers: 20, cpuPercent: 0, memoryUsedMb: 0, uptimeSeconds: 0, restartRequired: false, startOnBoot: true } as const
     vi.mocked(api.servers).mockResolvedValue([

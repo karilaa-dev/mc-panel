@@ -391,13 +391,13 @@ public sealed partial class ApiValidationRegressionTests
             await WaitForServerAsync(x => x.State == ServerState.Running && !x.RestartRequired);
             var failing = VelocityServiceWith(new FailingSave());
             var original = await failing.RevealSecretAsync(_serverId, default);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => failing.GenerateSecretAsync(_serverId, default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failing.GenerateSecretAsync(_serverId, default, confirmReplace:true));
             Assert.True(original == await failing.RevealSecretAsync(_serverId, default));
             Assert.False((await failing.GetAsync(_serverId, default)).RestartRequired);
 
             using var cancellation = new CancellationTokenSource();
             var cancelling = VelocityServiceWith(new CancellingSave(cancellation));
-            var rotated = await cancelling.GenerateSecretAsync(_serverId, cancellation.Token);
+            var rotated = await cancelling.GenerateSecretAsync(_serverId, cancellation.Token,confirmReplace:true);
             Assert.True(cancellation.IsCancellationRequested);
             Assert.True(rotated != original && rotated == await cancelling.RevealSecretAsync(_serverId, default));
             Assert.True((await cancelling.GetAsync(_serverId, default)).RestartRequired);

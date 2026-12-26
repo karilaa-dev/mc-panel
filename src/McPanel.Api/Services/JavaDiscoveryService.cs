@@ -13,16 +13,24 @@ namespace McPanel.Api.Services;
 
 public sealed partial class JavaDiscoveryService(IDbContextFactory<StateDbContext> stateFactory, ILogger<JavaDiscoveryService> logger)
 {
+    private readonly ConcurrentDictionary<string, byte> _failedProbes = new(StringComparer.Ordinal);
+
     public async Task<IReadOnlyList<JavaRuntimeDto>> GetAsync(CancellationToken cancellationToken)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        return await db.JavaRuntimes.OrderByDescending(x => x.Major).ThenBy(x => x.Path)
-            .Select(x => new JavaRuntimeDto(x.Id, x.Path, x.Version, x.Major, x.Vendor, x.Architecture, x.IsCustom))
-            .ToListAsync(cancellationToken);
+        var usage = (await db.Servers.AsNoTracking().Select(x => new { x.Id, x.JavaRuntimeId }).ToListAsync(cancellationToken))
+            .ToLookup(x => x.JavaRuntimeId, x => x.Id);
+        var entries = await db.JavaRuntimes.AsNoTracking().OrderByDescending(x => x.Major).ThenBy(x => x.Path).ToListAsync(cancellationToken);
+        return entries.Select(x => new JavaRuntimeDto(x.Id, x.Path, x.Version, x.Major, x.Vendor, x.Architecture, x.IsCustom,
+            x.LastSeenAt, File.Exists(x.Path) && !_failedProbes.ContainsKey(x.Id), usage[x.Id].ToArray())).ToList();
     }
 
-    public async Task<IReadOnlyList<JavaRuntimeDto>> ScanAsync(CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<JavaRuntimeDto>> ScanAsync(CancellationToken cancellationToken) =>
+        (await ScanReportAsync(cancellationToken)).Runtimes;
+
+    public async Task<JavaScanDto> ScanReportAsync(CancellationToken cancellationToken)
     {
+        int skipped = 0;
         var results = new ConcurrentDictionary<string, JavaRuntimeDto>(StringComparer.Ordinal);
         await Parallel.ForEachAsync(FindCandidates(), new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken }, async (path, token) =>
         {
@@ -33,6 +41,7 @@ public sealed partial class JavaDiscoveryService(IDbContextFactory<StateDbContex
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
+                Interlocked.Increment(ref skipped);
                 logger.LogDebug(exception, "Java candidate {Path} could not be probed", path);
             }
         });
@@ -41,13 +50,23 @@ public sealed partial class JavaDiscoveryService(IDbContextFactory<StateDbContex
         var custom = await db.JavaRuntimes.Where(x => x.IsCustom).ToListAsync(cancellationToken);
         foreach (var item in custom)
         {
-            try { results[item.Id] = await ProbeAsync(item.Path, true, cancellationToken); }
+            try
+            {
+                var probed = await ProbeAsync(item.Path, true, cancellationToken);
+                if (probed.Id != item.Id) throw PanelProblems.Validation("The Java executable target has changed.");
+                results[item.Id] = probed;
+            }
             catch (Exception exception) when (exception is not OperationCanceledException)
-            { logger.LogWarning(exception, "Custom Java runtime {Path} is currently unavailable", item.Path); }
+            { skipped++; _failedProbes[item.Id] = 0; logger.LogWarning(exception, "Custom Java runtime {Path} is currently unavailable", item.Path); }
         }
 
         var stale = await db.JavaRuntimes.Where(x => !x.IsCustom).ToListAsync(cancellationToken);
-        db.JavaRuntimes.RemoveRange(stale.Where(x => !results.ContainsKey(x.Id)));
+        var assigned = (await db.Servers.AsNoTracking().Select(x => x.JavaRuntimeId).Distinct().ToListAsync(cancellationToken)).ToHashSet();
+        foreach (var item in stale.Where(x => !results.ContainsKey(x.Id)))
+        {
+            if (!assigned.Contains(item.Id)) db.JavaRuntimes.Remove(item);
+            else _failedProbes[item.Id] = 0;
+        }
         foreach (var dto in results.Values)
         {
             var entity = await db.JavaRuntimes.FindAsync([dto.Id], cancellationToken);
@@ -67,7 +86,45 @@ public sealed partial class JavaDiscoveryService(IDbContextFactory<StateDbContex
             }
         }
         await db.SaveChangesAsync(cancellationToken);
-        return results.Values.OrderByDescending(x => x.Major).ThenBy(x => x.Path).ToList();
+        foreach (var id in results.Keys) _failedProbes.TryRemove(id, out _);
+        return new JavaScanDto(await GetAsync(cancellationToken), skipped);
+    }
+
+    public async Task VerifyAsync(string id, CancellationToken token)
+    {
+        await using var db = await stateFactory.CreateDbContextAsync(token);
+        var entry = await db.JavaRuntimes.SingleOrDefaultAsync(x => x.Id == id, token) ?? throw PanelProblems.NotFound("Java runtime");
+        try
+        {
+            var current = await ProbeAsync(entry.Path, entry.IsCustom, token);
+            if (current.Id != id) throw PanelProblems.Validation("This Java target changed. Rescan before using it.");
+            entry.LastSeenAt = DateTimeOffset.UtcNow;
+            entry.Major = current.Major;
+            entry.Version = current.Version;
+            entry.Vendor = current.Vendor;
+            entry.Architecture = current.Architecture;
+            await db.SaveChangesAsync(token);
+            _failedProbes.TryRemove(id, out _);
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            _failedProbes[id] = 0;
+            throw;
+        }
+    }
+
+    public async Task RemoveManualAsync(string id, CancellationToken token)
+    {
+        await using var db = await stateFactory.CreateDbContextAsync(token);
+        await using var transaction = await db.Database.BeginTransactionAsync(token);
+        var entry = await db.JavaRuntimes.SingleOrDefaultAsync(x => x.Id == id, token) ?? throw PanelProblems.NotFound("Java runtime");
+        if (!entry.IsCustom) throw PanelProblems.Conflict("JAVA_SYSTEM", "Only manual registrations can be removed.");
+        if (await db.Servers.AnyAsync(x => x.JavaRuntimeId == id, token))
+            throw PanelProblems.Conflict("JAVA_IN_USE", "Choose a different runtime on the servers using this Java installation first.");
+        db.JavaRuntimes.Remove(entry);
+        await db.SaveChangesAsync(token);
+        await transaction.CommitAsync(token);
+        _failedProbes.TryRemove(id, out _);
     }
 
     public async Task<JavaRuntimeDto> AddCustomAsync(string path, CancellationToken cancellationToken)
@@ -90,6 +147,7 @@ public sealed partial class JavaDiscoveryService(IDbContextFactory<StateDbContex
             entity.LastSeenAt = DateTimeOffset.UtcNow;
         }
         await db.SaveChangesAsync(cancellationToken);
+        _failedProbes.TryRemove(runtime.Id, out _);
         return runtime;
     }
 

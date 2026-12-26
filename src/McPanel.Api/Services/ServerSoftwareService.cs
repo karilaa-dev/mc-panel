@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text.Json;
 using McPanel.Api.Configuration;
 using McPanel.Api.Contracts;
 using McPanel.Api.Data;
@@ -31,7 +33,35 @@ public sealed class ServerSoftwareService(
         return new ServerSoftwareDto(
             server.Kind, server.Version, server.DistributionBuild, server.LoaderVersion, server.InstallerVersion,
             server.LaunchMode, server.LaunchTarget, server.JavaRuntimeId, server.RequiredJavaMajor,
-            server.IsExperimental, customJars.Candidates(paths.Instance(serverId), server.LaunchTarget));
+            server.IsExperimental, customJars.Candidates(paths.Instance(serverId), server.LaunchTarget), Revision(server));
+    }
+
+    // Process state, telemetry and unrelated edits must not invalidate a review.
+    internal static string Revision(ServerEntity server, InstallPlan? plan = null) =>
+        Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            server.Id,
+            server.Kind,
+            server.Version,
+            server.DistributionBuild,
+            server.LoaderVersion,
+            server.InstallerVersion,
+            server.LaunchMode,
+            server.LaunchTarget,
+            server.JavaRuntimeId,
+            server.RequiredJavaMajor,
+            server.IsExperimental,
+            server.ModrinthProjectId,
+            server.ModrinthVersionId,
+            plan
+        })));
+
+    internal static void CheckReview(ServerEntity server, string? revision, InstallPlan? plan = null)
+    {
+        if (revision is not null && revision != Revision(server, plan))
+            throw PanelProblems.Conflict("SOFTWARE_CHANGED", plan is null
+                ? "The installed software changed. Review the new launcher and version before continuing."
+                : "The installed software or available release changed. Review the update again.");
     }
 
     public async Task<JobDto> QueueChangeAsync(Guid serverId, ChangeServerSoftwareRequest request, CancellationToken cancellationToken)
@@ -42,12 +72,21 @@ public sealed class ServerSoftwareService(
             ? null : await keyedLock.AcquireAsync(Guid.ParseExact(requestId, "N"), cancellationToken);
         await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
         {
+            // Look up the receipt before inspecting a single-use JAR. A consumed
+            // token may be retried only for the exact change that claimed it.
             if (requestId is not null && await db.Jobs.AsNoTracking()
                     .SingleOrDefaultAsync(x => x.ClientRequestId == requestId, cancellationToken) is { } existing)
+            {
+                if (existing.ServerId != serverId || existing.Type != "ChangeSoftware" ||
+                    existing.RetryOf is not null || !MatchesOriginal(existing.InputJson, request))
+                    throw PanelProblems.Conflict("REQUEST_ID_CONFLICT",
+                        "That request ID is already in use. Check the original operation in Activity.");
                 return await operations.GetAsync(existing.Id, cancellationToken)
                     ?? throw new PanelException(500, "OPERATION_FAILED", "The existing server core change job could not be loaded.");
+            }
             var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
                 ?? throw PanelProblems.NotFound("Server");
+            CheckReview(server, request.Revision);
             EnsureRegular(server);
             EnsureCompatibleCore(server, request.Kind);
             EnsureStopped(server);
@@ -55,7 +94,20 @@ public sealed class ServerSoftwareService(
                 await customJars.InspectAsync(token, cancellationToken);
         }
         return await operations.EnqueueAsync("ChangeSoftware", serverId,
-            (_, jobId, token) => ChangeAsync(serverId, jobId, request, token), cancellationToken, requestId, inputJson: System.Text.Json.JsonSerializer.Serialize(request));
+            (_, jobId, token) => ChangeAsync(serverId, jobId, request, token), cancellationToken, requestId, inputJson: JsonSerializer.Serialize(request));
+    }
+
+    private static bool MatchesOriginal(string? json, ChangeServerSoftwareRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return false;
+        try
+        {
+            // The job lookup has already matched the normalized UUID, including
+            // legacy records which kept dashes in the serialized input.
+            var previous = JsonSerializer.Deserialize<ChangeServerSoftwareRequest>(json);
+            return previous is not null && (previous with { ClientRequestId = request.ClientRequestId }) == request;
+        }
+        catch (JsonException) { return false; }
     }
 
     private async Task ChangeAsync(Guid serverId, Guid jobId, ChangeServerSoftwareRequest request, CancellationToken cancellationToken)
@@ -63,6 +115,7 @@ public sealed class ServerSoftwareService(
         using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.FindAsync([serverId], cancellationToken) ?? throw PanelProblems.NotFound("Server");
+        CheckReview(server, request.Revision);
         EnsureRegular(server);
         EnsureCompatibleCore(server, request.Kind);
         EnsureStopped(server);
@@ -254,8 +307,7 @@ public sealed class ServerSoftwareService(
 
     private static void EnsureJava(int actual, int required, ServerKind kind, string version)
     {
-        if (actual < required || kind == ServerKind.Forge && required == 8 && actual != 8)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{(kind == ServerKind.Velocity ? "Velocity" : "Minecraft")} {version} requires Java {required}{(kind == ServerKind.Forge && required == 8 ? " exactly" : " or newer")}.");
+        MinecraftJavaVersion.RequireCompatible(kind, version, required, actual);
     }
 
     private static void Validate(ChangeServerSoftwareRequest request)

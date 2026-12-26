@@ -1,6 +1,8 @@
+using System.Text.Json;
 using System.Threading.Channels;
 using System.Collections.Concurrent;
 using McPanel.Api.Contracts;
+using McPanel.Api.Configuration;
 using McPanel.Api.Data;
 using McPanel.Api.Hubs;
 using McPanel.Api.Infrastructure;
@@ -92,26 +94,45 @@ public sealed class OperationQueue(
         return dto;
     }
 
+    internal static async Task<JobDto?> ExistingRequestAsync(StateDbContext db, string key, string type, Guid? serverId, string? inputJson, CancellationToken token, Guid? retryOf = null)
+    {
+        var existing = await db.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.ClientRequestId == key, token);
+        if (existing is null) return null;
+        if (existing.Type != type || existing.ServerId != serverId || existing.InputJson != inputJson || existing.RetryOf != retryOf)
+            throw PanelProblems.Conflict("REQUEST_ID_REUSED", "This request identifier belongs to a different operation.");
+        return Map(existing);
+    }
+
     public async Task<JobDto> EnqueueAsync(string type, Guid? serverId, Func<IServiceProvider, Guid, CancellationToken, Task> action,
         CancellationToken cancellationToken, string? clientRequestId = null, string? inputJson = null, Guid? retryOf = null)
     {
-        if (!string.IsNullOrWhiteSpace(clientRequestId))
-        {
-            await using var lookup = await stateFactory.CreateDbContextAsync(cancellationToken);
-            var existing = await lookup.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.ClientRequestId == clientRequestId, cancellationToken);
-            if (existing is not null)
-            {
-                if (existing.Type != type || existing.ServerId != serverId || existing.InputJson != inputJson)
-                    throw PanelProblems.Conflict("REQUEST_ID_REUSED", "This request identifier belongs to a different operation.");
-                return Map(existing);
-            }
-        }
         var job = CreatePending(type, serverId, clientRequestId);
         job.InputJson = inputJson; job.RetryOf = retryOf;
         await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
         {
+            // The SQLite writer transaction covers admission only. Waiting on the server
+            // lock here would let two submissions run consecutively instead of coalescing.
+            await using var admission = type == "Restore" || job.ClientRequestId is not null
+                ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
+            if (job.ClientRequestId is { } key &&
+                await ExistingRequestAsync(db, key, type, serverId, inputJson, cancellationToken, retryOf) is { } existing)
+                return existing;
+            if (type == "Restore")
+            {
+                var active = await db.Jobs.AsNoTracking().Where(JobLifecycle.Active)
+                    .FirstOrDefaultAsync(x => x.ServerId == serverId && x.Type == type, cancellationToken);
+                if (active is not null)
+                {
+                    // Unkeyed callers can share a receipt. Never acknowledge an independent
+                    // keyed restore with a job that cannot be looked up using that key.
+                    if (job.ClientRequestId is null && RestoreSource(job) is { } requested && RestoreSource(active) == requested)
+                        return Map(active);
+                    throw PanelProblems.Conflict("RESTORE_ACTIVE", "A restore is already queued or running for this server. Check Activity for the current job.");
+                }
+            }
             db.Jobs.Add(job);
             await db.SaveChangesAsync(cancellationToken);
+            if (admission is not null) await admission.CommitAsync(cancellationToken);
         }
         return await HandoffCommittedAsync(job, action, cancellationToken);
     }
@@ -150,7 +171,7 @@ public sealed class OperationQueue(
         }
         catch (Exception exception)
         {
-            await TrySetTerminalAsync(job.Id, JobState.Failed, "Failed", exception.Message);
+            await TrySetTerminalAsync(job.Id, JobState.Failed, "Failed", exception.Message, exception as PanelException);
             throw;
         }
         return (await GetAsync(job.Id, CancellationToken.None))!;
@@ -188,7 +209,10 @@ public sealed class OperationQueue(
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var job = await db.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
-        return job is null ? null : Map(job);
+        if (job is null) return null;
+        if (!JobLifecycle.CanRetry(job)) return Map(job);
+        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == job.ServerId, cancellationToken);
+        return WithEligibility(job, server);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -228,7 +252,7 @@ public sealed class OperationQueue(
             catch (Exception exception)
             {
                 logger.LogError(exception, "Operation {JobId} failed", item.JobId);
-                await TrySetTerminalAsync(item.JobId, JobState.Failed, "Failed", exception.Message);
+                await TrySetTerminalAsync(item.JobId, JobState.Failed, "Failed", exception.Message, exception as PanelException);
             }
             finally
             {
@@ -246,9 +270,9 @@ public sealed class OperationQueue(
         catch (Exception error) { logger.LogWarning(error, "Could not release staged input for {JobId}", id); }
     }
 
-    private async Task TrySetTerminalAsync(Guid id, JobState state, string message, string error)
+    private async Task TrySetTerminalAsync(Guid id, JobState state, string message, string error, PanelException? problem = null)
     {
-        try { await SetStateAsync(id, state, 100, message, error, CancellationToken.None); }
+        try { await SetStateAsync(id, state, 100, message, error, CancellationToken.None, problem); }
         catch (Exception exception) { logger.LogError(exception, "Could not record terminal state for {JobId}; startup reconciliation is required", id); }
     }
 
@@ -257,7 +281,34 @@ public sealed class OperationQueue(
         await using var db = await stateFactory.CreateDbContextAsync(token);
         var query = db.Jobs.AsNoTracking();
         if (serverId.HasValue) query = query.Where(x => x.ServerId == serverId);
-        return (await query.OrderByDescending(x => x.CreatedAt).Take(Math.Clamp(limit, 1, 200)).ToListAsync(token)).Select(Map).ToList();
+        var jobs = await query.OrderByDescending(x => x.CreatedAt).Take(Math.Clamp(limit, 1, 200)).ToListAsync(token);
+        return await DescribeAsync(db, jobs, token);
+    }
+
+    internal async Task<IReadOnlyList<JobDto>> DescribeAsync(StateDbContext db, IReadOnlyList<JobEntity> jobs, CancellationToken token)
+    {
+        var ids = jobs.Where(JobLifecycle.CanRetry).Select(x => x.ServerId!.Value).Distinct().ToList();
+        if (ids.Count == 0) return jobs.Select(Map).ToList();
+        var servers = await db.Servers.AsNoTracking().Where(x => ids.Contains(x.Id)).ToDictionaryAsync(x => x.Id, token);
+        return jobs.Select(job => JobLifecycle.CanRetry(job) ? WithEligibility(job, servers.GetValueOrDefault(job.ServerId!.Value)) : Map(job)).ToList();
+    }
+
+    private JobDto WithEligibility(JobEntity job, ServerEntity? server)
+    {
+        var dto = Map(job);
+        string? reason = server switch
+        {
+            null => "The server registration no longer exists.",
+            { RecoveryRequired: true } => "Complete recovery before retrying this job.",
+            { Kind: ServerKind.CustomJar } when job.Type == "Install" => "Choose the custom JAR again. Its upload token was single-use.",
+            _ when job.Type == "Install" && (server.State != ServerState.Error ||
+                Directory.Exists(serviceProvider.GetRequiredService<PanelPaths>().Instance(server.Id))) =>
+                "Preserve existing files and review the server before attempting another install.",
+            _ when job.Type == "Restore" && server.State != ServerState.Stopped => "Stop this server before retrying a restore.",
+            _ when job.Type == "Start" && server.State is not (ServerState.Stopped or ServerState.Crashed) => "This server is not ready to start.",
+            _ => null
+        };
+        return reason is null ? dto : dto with { CanRetry = false, RetryUnavailableReason = reason };
     }
 
     public async Task<JobDto> CancelAsync(Guid id, CancellationToken token)
@@ -289,13 +340,19 @@ public sealed class OperationQueue(
             .ExecuteUpdateAsync(set => set.SetProperty(server => server.State, ServerState.Error)
                 .SetProperty(server => server.UpdatedAt, DateTimeOffset.UtcNow), token);
 
-    private async Task SetStateAsync(Guid id, JobState state, int progress, string message, string? error, CancellationToken cancellationToken)
+    private async Task SetStateAsync(Guid id, JobState state, int progress, string message, string? error,
+        CancellationToken cancellationToken, PanelException? problem = null)
     {
+        // Persist only the typed, public conflict details. The message can change independently.
+        var code = problem?.Code;
+        var replacements = problem?.Extensions?.GetValueOrDefault("replacements") is IReadOnlyList<ExtensionReplacementDto> files
+            ? JsonSerializer.Serialize(files) : null;
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         await using var transaction = state == JobState.Completed ? null : await db.Database.BeginTransactionAsync(cancellationToken);
         var changed = await db.Jobs.Where(x => x.Id == id).Where(JobLifecycle.CanFinishAs(state))
             .ExecuteUpdateAsync(set => set.SetProperty(x => x.State, state).SetProperty(x => x.Progress, progress)
                 .SetProperty(x => x.Message, message).SetProperty(x => x.Error, error)
+                .SetProperty(x => x.ErrorCode, code).SetProperty(x => x.ReplacementsJson, replacements)
                 .SetProperty(x => x.UpdatedAt, DateTimeOffset.UtcNow), cancellationToken);
         if (transaction is not null)
         {
@@ -317,8 +374,29 @@ public sealed class OperationQueue(
     }
 
     public static bool IsTerminal(JobState state) => JobLifecycle.IsTerminal(state);
-    private static JobDto Map(JobEntity job) => new(job.Id, job.Type, job.State, job.Progress, job.Message, job.Error, job.ServerId,
-        job.CreatedAt, job.UpdatedAt, JobLifecycle.CanCancel(job), JobLifecycle.CanRetry(job), job.RetryOf);
+    private static Guid? RestoreSource(JobEntity job)
+    {
+        if (job.Type != "Restore" || job.InputJson is null) return null;
+        try
+        {
+            using var input = System.Text.Json.JsonDocument.Parse(job.InputJson);
+            return input.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                input.RootElement.TryGetProperty("backupId", out var id) && id.ValueKind == System.Text.Json.JsonValueKind.String &&
+                id.TryGetGuid(out var backupId) ? backupId : null;
+        }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
+
+    private static IReadOnlyList<ExtensionReplacementDto>? Replacements(JobEntity job)
+    {
+        if (job.ReplacementsJson is null) return null;
+        try { return JsonSerializer.Deserialize<List<ExtensionReplacementDto>>(job.ReplacementsJson); }
+        catch (JsonException) { return null; }
+    }
+
+    internal static JobDto Map(JobEntity job) => new(job.Id, job.Type, job.State, job.Progress, job.Message, job.Error, job.ServerId,
+        job.CreatedAt, job.UpdatedAt, JobLifecycle.CanCancel(job), JobLifecycle.CanRetry(job), job.RetryOf, RestoreBackupId: RestoreSource(job), ResultBackupId: job.ResultBackupId,
+        ErrorCode: job.ErrorCode, Replacements: Replacements(job));
     private sealed record QueuedOperation(Guid JobId, Func<IServiceProvider, Guid, CancellationToken, Task> Action,
         TaskCompletionSource? Finished);
 }

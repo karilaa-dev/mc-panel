@@ -66,8 +66,19 @@ jobs:
       - name: Build the frontend
         run: npm run build --prefix src/McPanel.Web
 
+      - name: Test release UI in Chromium
+        working-directory: src/McPanel.Web
+        run: |
+          npx --no-install playwright install --with-deps --only-shell chromium
+          npm run test:browser
+
       - name: Test the API
         run: dotnet test McPanel.slnx --configuration Release
+
+      - name: Test the published panel and runtime on loopback
+        run: |
+          dotnet publish src/McPanel.Api/McPanel.Api.csproj --configuration Release --no-restore -p:UseAppHost=false --output "$RUNNER_TEMP/panel"
+          JAVA_HOME="${JAVA_HOME_21_X64:-$JAVA_HOME}" npm run test:release --prefix src/McPanel.Web -- "$RUNNER_TEMP/panel"
 
   package:
     name: Package ${{ matrix.rid }}

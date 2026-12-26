@@ -31,7 +31,7 @@ public sealed class PlayerServiceTests
     public void Stopped_list_entries_use_minecraft_json_schemas(string action)
     {
         var list = new JsonArray();
-        var changed = (bool)UpdateList().Invoke(null, [list, Profile("Notch", PlayerUuid), action, true])!;
+        var changed = (bool)UpdateList().Invoke(null, [list, Profile("Notch", PlayerUuid), action, true, null])!;
 
         Assert.True(changed);
         var item = Assert.IsType<JsonObject>(Assert.Single(list));

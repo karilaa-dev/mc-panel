@@ -85,6 +85,7 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   tone = "default",
   pending = false,
+  disabled = false,
   closeOnConfirm = true,
   onConfirm,
   secondaryAction,
@@ -99,6 +100,7 @@ export function ConfirmDialog({
   cancelLabel?: ReactNode
   tone?: "default" | "danger"
   pending?: boolean
+  disabled?: boolean
   closeOnConfirm?: boolean
   onConfirm: () => void
   /** A second way to proceed, placed between Cancel and the confirm action; it closes the dialog. */
@@ -141,7 +143,7 @@ export function ConfirmDialog({
             secondaryAction.onClick()
             setOpen(false)
           }}>{secondaryAction.label}</Button>}
-          <Button variant={tone === "danger" ? "destructive" : "primary"} loading={pending} onClick={confirm}>{confirmLabel}</Button>
+          <Button variant={tone === "danger" ? "destructive" : "primary"} disabled={disabled} loading={pending} onClick={confirm}>{confirmLabel}</Button>
         </div>
       </Dialog>
     </Dialog.Root>
