@@ -61,8 +61,14 @@ await withBrowser(async (browser) => {
     assert.equal(saves[0].externalBackends.length,1);
     await shot('backends');
     await page.getByRole('button',{name:'Remove Survival',exact:true}).click();
-    assert.ok(await page.getByRole('button',{name:'Save backends',exact:true}).isDisabled());
-    await page.getByRole('radio',{name:'Default backend for Remote creative',exact:true}).click();
+    const removal=page.getByRole('alertdialog',{name:'Remove Survival?'});
+    const confirm=removal.getByRole('button',{name:'Remove from draft'});
+    assert.ok(await confirm.isDisabled());
+    await removal.getByRole('combobox',{name:'Replacement default'}).click();
+    await page.getByRole('option',{name:'Remote creative',exact:true}).click();
+    await confirm.click();
+    await removal.waitFor({state:'detached'});
+    assert.ok(await page.getByRole('radio',{name:'Default backend for Remote creative',exact:true}).isChecked());
     assert.ok(await page.getByRole('button',{name:'Save backends',exact:true}).isEnabled());
 
     await page.goto(base+'/servers/gate/gate');

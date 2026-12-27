@@ -10,6 +10,13 @@ namespace McPanel.Api.Services;
 // Reads saved files only. Secret checks return match status, never secret values or parser excerpts.
 public sealed class GateBackendCompatibilityService(PanelPaths paths)
 {
+    // null selects Gate's mode-specific files. Velocity uses its own confined secret-file
+    // resolver. An empty string means that this proxy has no forwarding secret yet.
+    private readonly string? _velocitySecret;
+    internal GateBackendCompatibilityService(PanelPaths paths, string velocitySecret) : this(paths) =>
+        _velocitySecret = velocitySecret;
+    private string Proxy => _velocitySecret is null ? "Gate" : "Velocity";
+
     public async Task<IReadOnlyList<GateBackendCheckDto>> CheckAsync(
         GateSettingsEntity settings, IReadOnlyList<ServerEntity> backends, CancellationToken token)
     {
@@ -19,33 +26,35 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
         var forwarding = lite ? GateForwardingMode.None : settings.ClassicForwardingMode;
         foreach (var backend in backends)
         {
-            var report = new Report();
+            var report = new Report(Proxy);
             var directory = paths.Instance(backend.Id);
             try
             {
                 var properties = PropertiesDocument.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "server.properties"), token));
                 report.Boolean("server.properties", "online-mode", properties.Get("online-mode"), true, lite,
                     lite ? "Lite does not authenticate players. Set online-mode=true unless another authentication system is intentional."
-                        : "Classic requires online-mode=false. Edit server.properties manually and restart the backend. Use Lite to keep backend authentication. Review player UUIDs before changing an existing world.",
+                        : _velocitySecret is not null
+                            ? "Velocity requires online-mode=false on the backend. Restrict direct access and review player UUIDs before changing an existing world."
+                            : "Classic requires online-mode=false. Edit server.properties manually and restart the backend. Use Lite to keep backend authentication. Review player UUIDs before changing an existing world.",
                     lite ? "Warning" : "Problem");
                 if (SupportsSecureProfiles(backend.Version) || properties.Get("enforce-secure-profile") is not null)
                     report.Boolean("server.properties", "enforce-secure-profile", properties.Get("enforce-secure-profile"), SupportsSecureProfiles(backend.Version),
                         !lite && forwarding != GateForwardingMode.Velocity ? false : null,
-                        "Set enforce-secure-profile=false for Classic Legacy, BungeeGuard, or None forwarding.",
+                        "Set enforce-secure-profile=false for Legacy, BungeeGuard, or None forwarding.",
                         explanation: lite ? "Lite leaves secure-profile enforcement to the backend." : "Velocity forwarding supports signed profiles.");
                 else report.Add("server.properties", "enforce-secure-profile", "Not supported by this version", "Not required", "Info", "This Minecraft version predates secure profiles.");
                 var bind = properties.Get("server-ip")?.Trim();
                 var loopback = IPAddress.TryParse(bind, out var ip) && IPAddress.IsLoopback(ip);
                 report.Add("server.properties", "server-ip", string.IsNullOrEmpty(bind) ? "All interfaces (empty)" : bind,
-                    lite ? "Any reachable address" : "Loopback or access restricted to Gate",
+                    lite ? "Any reachable address" : $"Loopback or access restricted to {Proxy}",
                     lite ? "Info" : loopback ? "Passed" : "Warning",
                     lite ? "Gate connects to this backend address." : loopback ? "Direct connections are restricted to this host."
-                        : "Bind server-ip to 127.0.0.1 or use a firewall to restrict direct backend access to Gate.");
+                        : $"Bind server-ip to 127.0.0.1 or use a firewall to restrict direct backend access to {Proxy}.");
                 var port = properties.Get("server-port");
                 var defaultPort = backend.Port > 0 ? backend.Port : 25565;
                 var validPort = port is null || int.TryParse(port, out var parsedPort) && parsedPort is >= 1 and <= 65535;
                 report.Add("server.properties", "server-port", port ?? $"{defaultPort} (default)", "1 to 65535", validPort ? "Passed" : "Problem",
-                    validPort ? "Gate uses this port to reach the backend." : "Set server-port to a valid port and restart the backend.");
+                    validPort ? $"{Proxy} uses this port to reach the backend." : "Set server-port to a valid port and restart the backend.");
             }
             catch (Exception exception) when (IsReadFailure(exception))
             {
@@ -57,10 +66,10 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
             {
                 report.Add("Server software", "Player forwarding", "None (Vanilla)", forwarding.ToString(), forwarding == GateForwardingMode.None ? "Passed" : "Problem",
                     forwarding == GateForwardingMode.None ? "Vanilla accepts connections without player forwarding."
-                        : $"Vanilla does not support {forwarding} forwarding. Use Lite or Classic with forwarding None.");
+                        : _velocitySecret is null ? $"Vanilla does not support {forwarding} forwarding. Use Lite or Classic with forwarding None." : "Vanilla does not support the selected player forwarding. Choose None or use a compatible backend.");
                 report.Add("Server software", "Backend PROXY protocol", "Not supported", !lite && classic.ProxyProtocolBackend ? "Enabled" : "Disabled",
                     !lite && classic.ProxyProtocolBackend ? "Problem" : "Passed",
-                    !lite && classic.ProxyProtocolBackend ? "Vanilla cannot receive PROXY protocol. Disable Gate's backend PROXY protocol setting." : "Gate sends no PROXY protocol header, as required by Vanilla.");
+                    !lite && classic.ProxyProtocolBackend ? "Vanilla cannot receive PROXY protocol. Disable Gate's backend PROXY protocol setting." : $"{Proxy} sends no PROXY protocol header, as required by Vanilla.");
             }
             else if (backend.Kind == ServerKind.Paper || File.Exists(Path.Combine(directory, "spigot.yml")) ||
                      File.Exists(Path.Combine(directory, "config", "paper-global.yml")) || File.Exists(Path.Combine(directory, "paper.yml")))
@@ -68,7 +77,7 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
             else
                 report.Add("Mods or custom server", "Player forwarding", "Not verified", forwarding.ToString(), "Unknown",
                     lite ? "Lite sends no player forwarding data or backend PROXY protocol. Manually disable mods that require them."
-                        : $"Verify {forwarding} forwarding support, Gate's authentication mode, shared secret, and backend PROXY protocol in this {backend.Kind} server's mods. Mod configuration is not checked automatically.");
+                        : $"Verify {forwarding} forwarding support, {Proxy}'s authentication mode, shared secret, and backend PROXY protocol in this {backend.Kind} server's mods. Mod configuration is not checked automatically.");
 
             var note = backend.RestartRequired ? "The backend has pending changes. Restart it to load its saved configuration."
                 : backend.State != ServerState.Stopped ? $"Backend is {backend.State.ToString().ToLowerInvariant()}. Values below are from saved files; restart the backend if you change them." : null;
@@ -77,9 +86,9 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
         return results;
     }
 
-    public static GateBackendCheckDto External(GateSettingsEntity settings, Guid id, string name)
+    public static GateBackendCheckDto External(GateSettingsEntity settings, Guid id, string name, string proxy = "Gate")
     {
-        var report = new Report();
+        var report = new Report(proxy);
         var lite = settings.Mode == GateMode.Lite;
         var mode = lite ? GateForwardingMode.None : settings.ClassicForwardingMode;
         report.Add("server.properties", "online-mode", "Not accessible", lite ? "true" : "false", "Unknown",
@@ -87,11 +96,11 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
         report.Add("Server forwarding configuration", "Player forwarding", "Not accessible", mode.ToString(), "Unknown",
             lite ? "Disable backend requirements for Velocity or BungeeCord forwarding." : $"Configure the backend to accept {mode} forwarding.");
         if (mode is GateForwardingMode.Velocity or GateForwardingMode.BungeeGuard)
-            report.Add("Server forwarding configuration", "Shared secret", "Not accessible", "Matches this Gate instance", "Unknown", "Copy Gate's forwarding secret into the backend configuration manually.");
+            report.Add("Server forwarding configuration", "Shared secret", "Not accessible", $"Matches this {proxy} instance", "Unknown", $"Copy {proxy}'s forwarding secret into the backend configuration manually.");
         if (!lite && mode != GateForwardingMode.Velocity)
             report.Add("server.properties", "enforce-secure-profile", "Not accessible", "false", "Unknown", "Disable secure-profile enforcement on the offline backend.");
         report.Add("Server forwarding configuration", "Backend PROXY protocol", "Not accessible", (!lite && GateConfigurationService.Classic(settings).ProxyProtocolBackend).ToString().ToLowerInvariant(),
-            "Unknown", "Match the backend's PROXY protocol support to Gate and restrict direct backend access as needed.");
+            "Unknown", $"Match the backend's PROXY protocol support to {proxy} and restrict direct backend access as needed.");
         return report.Result(id, name, "External");
     }
 
@@ -127,30 +136,30 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
                 if (System.Version.TryParse(backend.Version, out var paperVersion) && paperVersion < new System.Version(1, 13, 2))
                     report.Add("Server software", "Paper version", backend.Version, "1.13.2 or newer", "Problem", "This Paper version does not support modern Velocity forwarding.");
                 report.Boolean(paperFile, velocityPath + ".online-mode", Scalar(paper, velocityPath + ".online-mode"), true, classic.OnlineMode,
-                    $"{velocityPath}.online-mode must match Gate's online authentication setting, {classic.OnlineMode.ToString().ToLowerInvariant()}.");
+                    $"{velocityPath}.online-mode must match {Proxy}'s online authentication setting, {classic.OnlineMode.ToString().ToLowerInvariant()}.");
                 await CheckSecretAsync(paths.GateVelocitySecret(settings.ServerId), Scalar(paper, velocityPath + ".secret"), paperFile, velocityPath + ".secret", report, token);
             }
             if (expectsBungee && paper is not null)
             {
                 var path = modern ? "proxies.bungee-cord.online-mode" : "settings.bungee-online-mode";
                 report.Boolean(paperFile, path, Scalar(paper, path), true, classic.OnlineMode,
-                    $"{path} must match Gate's online authentication setting, {classic.OnlineMode.ToString().ToLowerInvariant()}.");
+                    $"{path} must match {Proxy}'s online authentication setting, {classic.OnlineMode.ToString().ToLowerInvariant()}.");
             }
             var proxyPath = modern ? "proxies.proxy-protocol" : "settings.use-proxy-protocol";
             var expectsProxyProtocol = !lite && classic.ProxyProtocolBackend;
             report.Boolean(paperFile, proxyPath, Scalar(paper, proxyPath), false, expectsProxyProtocol,
-                $"Set {proxyPath}={expectsProxyProtocol.ToString().ToLowerInvariant()} to match Gate's backend PROXY protocol setting.");
+                $"Set {proxyPath}={expectsProxyProtocol.ToString().ToLowerInvariant()} to match {Proxy}'s backend PROXY protocol setting.");
 
             reading = "plugins/BungeeGuard/config.yml";
             if (mode == GateForwardingMode.BungeeGuard)
             {
                 var guard = await ReadYamlAsync(Path.Combine(directory, reading), token);
-                var expected = await ReadSecretAsync(paths.GateBungeeGuardSecret(settings.ServerId), token);
+                var expected = _velocitySecret ?? await ReadSecretAsync(paths.GateBungeeGuardSecret(settings.ServerId), token);
                 var tokens = Node(guard, "allowed-tokens") as YamlSequenceNode;
                 var matches = !string.IsNullOrEmpty(expected) && tokens is not null && tokens.Children.OfType<YamlScalarNode>().Any(x => x.Value == expected);
-                report.Add(reading, "allowed-tokens", string.IsNullOrEmpty(expected) ? "Gate token not generated" : matches ? "Matches Gate" : "Does not match Gate", "Includes this Gate instance's token", matches ? "Passed" : "Problem",
-                    matches ? "Gate's token is in the backend's allowed list."
-                        : string.IsNullOrEmpty(expected) ? "Generate this Gate instance's BungeeGuard token on the Proxy page, then add it to allowed-tokens manually." : "allowed-tokens must include this Gate instance's token.");
+                report.Add(reading, "allowed-tokens", string.IsNullOrEmpty(expected) ? $"{Proxy} token not generated" : matches ? $"Matches {Proxy}" : $"Does not match {Proxy}", $"Includes this {Proxy} instance's token", matches ? "Passed" : "Problem",
+                    matches ? $"{Proxy}'s token is in the backend's allowed list."
+                        : string.IsNullOrEmpty(expected) ? $"Generate this {Proxy} instance's BungeeGuard token, then add it to allowed-tokens manually." : $"allowed-tokens must include this {Proxy} instance's token.");
                 report.Add("Plugins", "BungeeGuard installation", "Not verified", "Installed and loaded", "Unknown", "Verify the BungeeGuard plugin is installed and loaded. Its configuration file alone does not confirm this.");
             }
             else if (File.Exists(Path.Combine(directory, reading)))
@@ -162,17 +171,17 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
         }
     }
 
-    private static async Task CheckSecretAsync(string gateFile, string? actual, string file, string key, Report report, CancellationToken token)
+    private async Task CheckSecretAsync(string gateFile, string? actual, string file, string key, Report report, CancellationToken token)
     {
-        var expected = await ReadSecretAsync(gateFile, token);
+        var expected = _velocitySecret ?? await ReadSecretAsync(gateFile, token);
         var matches = !string.IsNullOrEmpty(expected) && actual == expected;
-        report.Add(file, key, string.IsNullOrEmpty(expected) ? "Gate secret not generated" : matches ? "Matches Gate" : string.IsNullOrEmpty(actual) ? "Not set" : "Does not match Gate",
-            "Matches this Gate instance", matches ? "Passed" : "Problem", matches ? "The backend secret matches Gate."
-                : string.IsNullOrEmpty(expected) ? "Generate this Gate instance's Velocity secret on the Proxy page, then copy it into the backend configuration manually."
-                : $"{key} must match this Gate instance's Velocity secret.");
+        report.Add(file, key, string.IsNullOrEmpty(expected) ? $"{Proxy} secret not generated" : matches ? $"Matches {Proxy}" : string.IsNullOrEmpty(actual) ? "Not set" : $"Does not match {Proxy}",
+            $"Matches this {Proxy} instance", matches ? "Passed" : "Problem", matches ? $"The backend secret matches {Proxy}."
+                : string.IsNullOrEmpty(expected) ? $"Generate a forwarding secret for this {Proxy} instance, then copy it into the backend configuration manually."
+                : $"{key} must match this {Proxy} instance's forwarding secret.");
     }
 
-    private sealed class Report
+    private sealed class Report(string proxy)
     {
         private readonly List<GateBackendSettingCheckDto> _rows = [];
         public void Add(string file, string key, string current, string expected, string status, string message) => _rows.Add(new(file, key, current, expected, status, message));
@@ -181,7 +190,7 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
             var actual = raw is null ? fallback : bool.TryParse(raw.Trim(), out var parsed) ? parsed : throw new InvalidDataException("Invalid boolean setting.");
             Add(file, key, actual.ToString().ToLowerInvariant() + (raw is null ? " (default)" : ""), expected?.ToString().ToLowerInvariant() ?? "Either value",
                 expected is null ? "Info" : actual == expected ? "Passed" : mismatchStatus,
-                expected is null ? explanation ?? "Gate does not require a specific value." : actual == expected ? "Matches the selected Gate settings." : change);
+                expected is null ? explanation ?? $"{proxy} does not require a specific value." : actual == expected ? $"Matches the selected {proxy} settings." : change);
         }
         public GateBackendCheckDto Result(Guid id, string name, string kind, string? note = null) => new(id, name, kind,
             _rows.Where(x => x.Status == "Problem").Select(x => $"{x.File}: {x.Message}").ToList(),
@@ -210,5 +219,5 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
     private static string? Scalar(YamlNode? root, string path) => Node(root, path) switch { null => null, YamlScalarNode scalar => scalar.Value, _ => throw new InvalidDataException("Expected a YAML scalar.") };
     private static bool IsReadFailure(Exception exception) => exception is IOException or UnauthorizedAccessException or InvalidDataException;
     private static bool SupportsSecureProfiles(string version) => System.Version.TryParse(version, out var parsed) && parsed >= new System.Version(1, 19, 1);
-    private static string ModeName(GateSettingsEntity settings) => settings.Mode == GateMode.Lite ? "Lite" : $"Classic {settings.ClassicForwardingMode} forwarding";
+    private string ModeName(GateSettingsEntity settings) => settings.Mode == GateMode.Lite ? "Lite" : $"{(_velocitySecret is null ? "Classic" : "Velocity")} {settings.ClassicForwardingMode} forwarding";
 }

@@ -437,6 +437,30 @@ public sealed partial class ApiValidationRegressionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Replication_retry_reuses_local_archive_and_preserves_remote_failure()
+    {
+        var recovery = _factory!.Services.GetRequiredService<RecoveryBundleService>();
+        var options = _factory.Services.GetRequiredService<IOptions<PanelOptions>>().Value;
+        var created = await WaitForJobAsync((await recovery.QueueAsync(default)).Id);
+        Assert.Equal("Completed", created.GetProperty("state").GetString());
+        var local = await WithStateDbAsync(db => db.RecoveryPoints.SingleAsync());
+        options.ReplicationDirectory = Path.Combine(_root, "missing-destination");
+        try
+        {
+            var retry = await recovery.RetryReplicationAsync(local.Id, default);
+            Assert.Equal("Failed", (await WaitForJobAsync(retry.Id)).GetProperty("state").GetString());
+            var existing = await WithStateDbAsync(db => db.RecoveryPoints.SingleAsync());
+            Assert.Equal(local.Id, existing.Id);
+            Assert.NotNull(existing.Error);
+            Assert.Null(existing.VerifiedAt);
+            Assert.True(File.Exists(Path.Combine(recovery.DirectoryPath, local.FileName)));
+            var status = JsonSerializer.SerializeToElement(await recovery.StatusAsync(default));
+            Assert.Equal(local.Id, status.GetProperty("retryId").GetGuid());
+        }
+        finally { options.ReplicationDirectory = null; }
+    }
+
+    [Fact]
     public async Task Panel_backup_excludes_instances_and_restores_panel_configuration()
     {
         var environmentFile = Path.Combine(_paths!.Config, "mcpanel.env");
@@ -1363,14 +1387,30 @@ END;
             using var response = await SendJsonAsync(HttpMethod.Post, $"/api/v1/servers/{_serverId}/players/Alex/op", "{}");
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            Assert.True(result.RootElement.GetProperty("operator").GetBoolean());
+            Assert.True(result.RootElement.GetProperty("commandSent").GetBoolean());
+            Assert.False(result.RootElement.GetProperty("operator").GetBoolean());
             Assert.False(File.Exists(Path.Combine(instance, "ops.json")));
-            Assert.True((await WithStateDbAsync(db => db.Players.SingleAsync(x => x.ServerId == _serverId && x.Name == "Alex"))).Operator);
+            Assert.False(await WithStateDbAsync(db => db.Players.AnyAsync(x => x.ServerId == _serverId && x.Name == "Alex" && x.Operator)));
         }
         finally
         {
             await StopManagedServerAsync();
         }
+    }
+
+    [Fact]
+    public async Task Ban_reason_is_one_line_and_not_player_activity()
+    {
+        var instance = _paths!.Instance(_serverId);
+        await File.WriteAllTextAsync(Path.Combine(instance, "server.properties"), "online-mode=false\n");
+        var path = $"/api/v1/servers/{_serverId}/players/Alex/ban";
+        using var invalid = await SendJsonAsync(HttpMethod.Post, path, JsonSerializer.Serialize(new { reason = "a\nb" }));
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        using var response = await SendJsonAsync(HttpMethod.Post, path, JsonSerializer.Serialize(new { reason = "Test reason" }));
+        response.EnsureSuccessStatusCode();
+        using var ban = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(instance, "banned-players.json")));
+        Assert.Equal("Test reason", ban.RootElement[0].GetProperty("reason").GetString());
+        Assert.Equal(DateTimeOffset.MinValue, (await WithStateDbAsync(db => db.Players.SingleAsync(x => x.ServerId == _serverId && x.Name == "Alex"))).LastSeenAt);
     }
 
     [Fact]
@@ -1657,6 +1697,56 @@ END;
         Assert.False(Directory.Exists(_paths!.ServerBackups(_serverId)));
         Assert.Empty(Directory.EnumerateDirectories(_paths.Staging, $"backup-{_serverId:N}-*"));
         Assert.Equal(0, await CountJobsAsync());
+    }
+
+    [Fact]
+    public async Task Archive_estimates_and_finished_exports_outlive_the_recent_jobs_window()
+    {
+        var service = _factory!.Services.GetRequiredService<BackupService>();
+        var plan = await service.PlanAsync(new("ServerExport", [_serverId]), default);
+        Assert.True(plan.Ready);
+        Assert.True(plan.PeakBytes > plan.SourceBytes);
+        Assert.True(Assert.Single(plan.Instances).RetainedBackup);
+        var export = await PostJobAndWaitAsync($"/api/v1/servers/{_serverId}/export");
+        Assert.Equal("Completed", export.GetProperty("state").GetString());
+        await WithStateDbAsync(async db =>
+        {
+            for (var i = 0; i < 105; i++) db.Jobs.Add(new JobEntity { Id = Guid.NewGuid(), Type = "Backup", ServerId = _serverId, State = JobState.Completed });
+            await db.SaveChangesAsync();
+        });
+        var catalog = _factory.Services.GetRequiredService<ExportCatalog>();
+        var archive = Assert.Single(await catalog.ListAsync(default));
+        Assert.Equal(export.GetProperty("id").GetGuid(), archive.Id);
+        Assert.True(archive.Size > 0);
+        var verification = await catalog.CheckAsync(archive.Id, default);
+        Assert.Equal("Completed", (await WaitForJobAsync(verification.Id)).GetProperty("state").GetString());
+        Assert.NotNull(Assert.Single(await catalog.ListAsync(default)).VerifiedAt);
+        await catalog.DeleteAsync(archive.Id, default);
+        Assert.Null(Assert.Single(await catalog.ListAsync(default)).Size);
+    }
+
+    [Fact]
+    public async Task Simultaneous_restores_share_admission_and_one_safety_backup()
+    {
+        await PostJobAndWaitAsync($"/api/v1/servers/{_serverId}/backups");
+        var source = await WithStateDbAsync(db => db.Backups.SingleAsync(x => x.ServerId == _serverId));
+        var keyed = _factory!.Services.GetRequiredService<AsyncKeyedLock>();
+        var backups = _factory.Services.GetRequiredService<BackupService>();
+        JobDto[] requests;
+        using (await keyed.AcquireAsync(_serverId))
+        {
+            requests = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ => backups.QueueRestoreAsync(_serverId, source.Id, default)));
+            Assert.Equal(requests[0].Id, requests[1].Id);
+            Assert.Equal(source.Id, requests[0].RestoreBackupId);
+            var separate = await Assert.ThrowsAsync<PanelException>(() =>
+                backups.QueueRestoreAsync(_serverId, source.Id, default, Guid.NewGuid().ToString("N")));
+            Assert.Equal("RESTORE_ACTIVE", separate.Code);
+            var error = await Assert.ThrowsAsync<PanelException>(() => backups.QueueRestoreAsync(_serverId, Guid.NewGuid(), default));
+            Assert.Equal("RESTORE_ACTIVE", error.Code);
+        }
+        var completed = await WaitForJobAsync(requests[0].Id);
+        Assert.Equal("Completed", completed.GetProperty("state").GetString());
+        Assert.Equal(1, await WithStateDbAsync(db => db.Backups.CountAsync(x => x.ServerId == _serverId && x.Reason == "Pre-restore safety")));
     }
 
     [Fact]

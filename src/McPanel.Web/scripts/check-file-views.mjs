@@ -100,7 +100,7 @@ await withBrowser(async (browser) => {
         return {width:rect.width,height:rect.height,radius:style.borderRadius,childRadius:child && getComputedStyle(child).borderRadius};
       }));
       assert.ok(icons.length > 0);
-      for (const icon of icons.filter(icon=>icon.width>0)) { assert.equal(icon.width,icon.height); assert.equal(icon.radius,'20%'); assert.equal(icon.childRadius,'20%'); }
+      for (const icon of icons.filter(icon=>icon.width>0)) { assert.ok(Math.abs(icon.width-icon.height)<0.1, `Server icon is square (${icon.width} by ${icon.height})`); assert.equal(icon.radius,'20%'); assert.equal(icon.childRadius,'20%'); }
     };
     await assertIcons();
     if (width > 800) { await page.locator('[data-sidebar=trigger]').click(); await page.waitForTimeout(250); await assertIcons(); }

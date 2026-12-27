@@ -36,20 +36,8 @@ public sealed class CustomJarService(
             await using (var uploadLease = new FileStream(uploadLeasePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
             {
                 await using (var input = file.OpenReadStream())
-                await using (var output = new FileStream(jarPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
-                {
-                    var buffer = new byte[64 * 1024];
-                    long written = 0;
-                    int read;
-                    while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
-                    {
-                        written += read;
-                        if (written > options.Value.MaxUploadBytes)
-                            throw new PanelException(413, "UPLOAD_TOO_LARGE", "The JAR exceeds the configured upload limit.");
-                        await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                    }
-                    await output.FlushAsync(cancellationToken);
-                }
+                    await ArchiveIO.CopyToNewFileAsync(input, jarPath, options.Value.MaxUploadBytes,
+                        () => new PanelException(413, "UPLOAD_TOO_LARGE", "The JAR exceeds the configured upload limit."), cancellationToken);
                 ValidateExecutableJar(jarPath);
                 var createdAt = DateTimeOffset.UtcNow;
                 var metadata = new ImportMetadata(fileName, new FileInfo(jarPath).Length, createdAt);

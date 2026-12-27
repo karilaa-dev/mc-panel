@@ -11,10 +11,12 @@ public sealed record SetupRequest(string Token, string Username, string Password
 public sealed record LoginRequest(string Username, string Password);
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
 
-public sealed record JavaRuntimeDto(string Id, string Path, string Version, int Major, string Vendor, string Architecture, bool IsCustom);
+public sealed record JavaRuntimeDto(string Id, string Path, string Version, int Major, string Vendor, string Architecture, bool IsCustom,
+    DateTimeOffset? VerifiedAt = null, bool Available = true, IReadOnlyList<Guid>? ServerIds = null);
+public sealed record JavaScanDto(IReadOnlyList<JavaRuntimeDto> Runtimes, int Skipped);
 public sealed record AddJavaRequest(string Path);
 
-public sealed record ServerSampleDto(double Cpu, double MemoryMb, int Players);
+public sealed record ServerSampleDto(double Cpu, double MemoryMb, int Players, DateTimeOffset? Time = null, bool PlayerCountKnown = true, bool RuntimeMetricsKnown = true);
 
 public sealed record ServerSummaryDto(
     Guid Id, string Name, ServerKind Kind, string Version, ServerState State, int Port, int MemoryMb,
@@ -25,7 +27,12 @@ public sealed record ServerSummaryDto(
     string? AdvertisedAddressOverride = null, string? ResolvedConnectionAddress = null,
     string? ConnectionAddressSource = null, string ConnectionRouteKind = "Unavailable",
     string? ConnectionNote = null, string AddressRevision = "", int? JavaMajor = null,
-    IReadOnlyList<ServerSampleDto>? Samples = null);
+    IReadOnlyList<ServerSampleDto>? Samples = null,
+    bool PlayerCountKnown = true, bool MaxPlayersKnown = true, bool RecoveryRequired = false,
+    string? RecoveryReason = null, int RequiredJavaMajor = 0, string? LaunchTarget = null,
+    string? InheritedAddress = null, string? JavaRuntimeId = null,
+    Guid? ActiveJobId = null, string? ActiveAction = null, bool RuntimeMetricsKnown = true,
+    DateTimeOffset? RuntimeSampleTime = null, DateTimeOffset? PlayerSampleTime = null);
 
 public sealed record CreateServerRequest(
     [property: Required, StringLength(48, MinimumLength = 2)] string Name,
@@ -43,13 +50,14 @@ public sealed record CreateServerRequest(
     string? CustomJarImportToken = null,
     string? ClientRequestId = null);
 
+public sealed record CheckImportRequest(string Token);
 public sealed record CustomJarImportDto(
     string Token, DateTimeOffset ExpiresAt, string FileName, long Size);
 public sealed record CustomJarCandidateDto(string Path, long Size);
 public sealed record ServerSoftwareDto(
     ServerKind Kind, string Version, string? Build, string? LoaderVersion, string? InstallerVersion,
     LaunchMode LaunchMode, string LaunchTarget, string JavaRuntimeId, int RequiredJavaMajor,
-    bool IsExperimental, IReadOnlyList<CustomJarCandidateDto> JarCandidates);
+    bool IsExperimental, IReadOnlyList<CustomJarCandidateDto> JarCandidates, string Revision);
 public sealed record ChangeServerSoftwareRequest(
     ServerKind Kind,
     [property: Required, StringLength(64)] string Version,
@@ -61,7 +69,8 @@ public sealed record ChangeServerSoftwareRequest(
     string? InstallerVersion = null,
     string? CustomJarImportToken = null,
     string? ExistingJarPath = null,
-    string? ClientRequestId = null);
+    string? ClientRequestId = null,
+    string? Revision = null);
 
 public sealed record CreateGateServerRequest(
     [property: Required, StringLength(48, MinimumLength = 2)] string Name,
@@ -83,7 +92,7 @@ public enum PropertyCompatibility { Supported, IntroducedLater, RemovedBefore, U
 public sealed record PropertyVersionRangeDto(string From, string? To);
 public sealed record ServerPropertyDto(
     string Key, string Value, string Type, bool Sensitive, string Section, bool Catalogued,
-    PropertyCompatibility Compatibility, IReadOnlyList<PropertyVersionRangeDto> SupportedRanges);
+    PropertyCompatibility Compatibility, IReadOnlyList<PropertyVersionRangeDto> SupportedRanges, string? SuggestedValue = null);
 public sealed record ServerPropertyDefinitionDto(
     string Key, string SuggestedValue, string Type, bool Sensitive, string Section,
     PropertyCompatibility Compatibility, IReadOnlyList<PropertyVersionRangeDto> SupportedRanges);
@@ -95,35 +104,44 @@ public sealed record SaveServerPropertiesRequest(
     IReadOnlyCollection<string>? AcknowledgedIncompatibleKeys = null);
 public sealed record RuntimeConfigurationDto(
     int InitialMemoryMb, int MaximumMemoryMb, int TotalMemoryMb, string JavaRuntimeId, string JvmArguments,
-    bool UseAikarFlags, bool StartOnBoot, bool CrashRecovery);
+    bool UseAikarFlags, bool StartOnBoot, bool CrashRecovery, string? Revision = null,
+    IReadOnlyList<string>? PresetArguments = null, IReadOnlyList<string>? LaunchArguments = null);
 public sealed record ServerIconDto(string Revision);
 public sealed record IconLibraryItemDto(string Revision, DateTimeOffset CreatedAt);
 public sealed record SelectServerIconRequest(string Revision);
 
-public sealed record FileEntryDto(string Name, string Path, bool IsDirectory, long Size, DateTimeOffset ModifiedAt);
-public sealed record FileContentDto(string Content, string Revision = "");
+public sealed record FileEntryDto(string Name, string Path, bool IsDirectory, long Size, DateTimeOffset ModifiedAt, bool CanEditText = true, string? ManagedBy = null);
+public sealed record FileContentDto(string Content, string Revision = "", string Encoding = "utf-8");
+public sealed record DeletePreviewDto(string Path, bool IsDirectory, long Size, int Files, DateTimeOffset ModifiedAt, string Revision);
+public sealed record FileRevisionDto(string Path, long Size, DateTimeOffset ModifiedAt, string Revision);
+public sealed record ArchivePreviewDto(string Destination, int Files, long Bytes, IReadOnlyList<FileRevisionDto> Replacements, string Revision);
 public sealed record SaveFileRequest(string Content, string? Revision = null);
 public sealed record CreateFileRequest(string Path, bool Directory);
 public sealed record MoveFileRequest(string Source, string Destination);
-public sealed record ExtractFileRequest(string Path, string Destination);
+public sealed record ExtractFileRequest(string Path, string Destination, string? PreviewRevision = null, bool ConfirmReplacements = false);
 
+public sealed record PlayerActionRequest(string? Reason);
 public sealed record PlayerDto(
     string Name, string? Uuid, bool Online, bool Whitelisted, bool Operator, bool Banned,
-    bool InventoryAvailable = false, DateTimeOffset? InventorySavedAt = null);
-public sealed record BackupDto(Guid Id, string FileName, long Size, DateTimeOffset CreatedAt, string Reason, string State, bool Pinned = false, DateTimeOffset? VerifiedAt = null, IReadOnlyList<string>? ExcludedPaths = null);
-public sealed record BackupSettingsDto(IReadOnlyList<string> ExcludedPaths);
-public sealed record SaveBackupSettingsRequest(IReadOnlyList<string?>? ExcludedPaths);
+    bool InventoryAvailable = false, DateTimeOffset? InventorySavedAt = null, bool CommandSent = false);
+public sealed record BackupDto(Guid Id, string FileName, long Size, DateTimeOffset CreatedAt, string Reason, string State, bool Pinned = false, DateTimeOffset? VerifiedAt = null, IReadOnlyList<string>? ExcludedPaths = null,
+    bool Available = true, bool RetentionProtected = false, bool CleanupCandidate = false);
+public sealed record BackupSettingsDto(IReadOnlyList<string> ExcludedPaths, string Revision,
+    int RetentionCount, int RetentionDays, long RetentionBytes);
+public sealed record SaveBackupSettingsRequest(IReadOnlyList<string?>? ExcludedPaths, string? Revision = null);
+public sealed record RetryJobRequest(Guid? ConfirmedBackupId);
 public sealed record PinBackupRequest(bool Pinned);
 public sealed record JobDto(
     Guid Id, string Type, JobState State, int Progress, string? Message, string? Error,
     Guid? ServerId, DateTimeOffset CreatedAt = default, DateTimeOffset UpdatedAt = default,
-    bool CanCancel = false, bool CanRetry = false, Guid? RetryOf = null);
+    bool CanCancel = false, bool CanRetry = false, Guid? RetryOf = null, string? RetryUnavailableReason = null, Guid? RestoreBackupId = null, Guid? ResultBackupId = null,
+    string? ErrorCode = null, IReadOnlyList<ExtensionReplacementDto>? Replacements = null);
 public sealed record ConsoleEventDto(Guid ServerId, long Sequence, DateTimeOffset Timestamp, string Stream, string Level, string Text);
 public sealed record CommandRequest(string Command);
 public sealed record ConfirmKillRequest(bool Confirm);
 
-public sealed record HostSampleDto(DateTimeOffset Time, double Cpu, double Memory);
-public sealed record HostStatusDto(double CpuPercent, long MemoryUsedBytes, long MemoryTotalBytes, long DiskUsedBytes, long DiskTotalBytes, DateTimeOffset SampleTime, IReadOnlyList<HostSampleDto> Samples);
+public sealed record HostSampleDto(DateTimeOffset Time, double? Cpu, double? Memory);
+public sealed record HostStatusDto(double CpuPercent, long MemoryUsedBytes, long MemoryTotalBytes, long DiskUsedBytes, long DiskTotalBytes, DateTimeOffset SampleTime, IReadOnlyList<HostSampleDto> Samples, bool CpuKnown = true);
 public sealed record SystemInfoDto(string Version, string DataDirectory, string InstancesDirectory, long MemoryAllocationLimitBytes);
 public sealed record PanelSettingsDto(
     bool KeepServersRunningOnPanelStop,
@@ -179,13 +197,15 @@ public sealed record UpdateGateConfigurationRequest(
 public sealed record GateInstallationDto(bool Installed, string? Version, string? LatestVersion, bool UpdateAvailable);
 public sealed record GateRuntimeDto(
     RuntimeProcessState State, bool DesiredRunning, int? ProcessId, DateTimeOffset? StartedAt,
-    int ActiveConnections, int OnlinePlayers, string? LastError);
+    int ActiveConnections, int OnlinePlayers, string? LastError, string? EffectiveVersion = null,
+    bool? ListenerReady = null, bool? ControlReady = null);
 public sealed record GateRouteDto(
     Guid ServerId, string ServerName, string BackendAddress, string? PublicHost,
     string? ConnectionAddress, string RouteKind, string? Note, string BackendKind = "Managed");
 public sealed record GateStatusDto(
     Guid ServerId, GateInstallationDto Installation, GateRuntimeDto Runtime, GateConfigurationDto Configuration,
-    IReadOnlyList<GateRouteDto> Routes, IReadOnlyList<string> Warnings, IReadOnlyList<string>? ConnectionProblems = null);
+    IReadOnlyList<GateRouteDto> Routes, IReadOnlyList<string> Warnings, IReadOnlyList<string>? ConnectionProblems = null, string? DefaultHostname = null,
+    int? ControlPort = null, int? HostMemoryLimitMb = null);
 public sealed record CheckGateBackendsRequest(
     string ExpectedRevision, GateMode Mode, GateForwardingMode ClassicForwardingMode,
     IReadOnlyList<Guid> BackendServerIds, GateClassicConfigurationDto? Classic = null,
@@ -244,6 +264,7 @@ public sealed record VelocityConfigurationDto(
 public sealed record UpdateVelocityConfigurationRequest(
     string ExpectedRevision, int Port, IReadOnlyList<VelocityBackendWriteDto> Servers, IReadOnlyList<string> Try,
     IReadOnlyList<VelocityForcedHostDto> ForcedHosts, string ForwardingMode, bool OnlineMode);
+public sealed record GenerateVelocitySecretRequest(bool ConfirmReplace = false);
 public sealed record VelocitySecretDto(string Secret);
 
 public enum ModParseStatus { Parsed, Partial, Invalid, Unrecognized }
@@ -266,6 +287,7 @@ public sealed record ExtensionIdentityDto(
     ExtensionIdentityStatus Status, string? ProjectId, string? VersionId, string? VersionNumber,
     DateTimeOffset? CheckedAt, ExtensionUpdateDto? Update)
 {
+    public string? VersionType { get; init; }
     /// <summary>The Modrinth project's icon, once the panel has looked the project up.</summary>
     public string? IconUrl { get; init; }
 }
@@ -280,12 +302,16 @@ public sealed record ApplyExtensionUpdateRequest(
     string FileName, string VersionId, string? InstalledVersionId = null,
     IReadOnlyList<ConfirmedExtensionReplacementDto>? Replace = null);
 /// <summary>A confirmed snapshot of updates, admitted in order in one request.</summary>
-public sealed record ApplyExtensionUpdatesRequest(IReadOnlyList<ApplyExtensionUpdateRequest>? Updates);
+public sealed record ApplyExtensionUpdatesRequest(IReadOnlyList<ApplyExtensionUpdateRequest>? Updates,
+    Guid? BatchId = null, Guid? PreviousBatchId = null);
 public sealed record ExtensionUpdateAdmissionErrorDto(string Code, string Message);
 /// <summary>The outcome of admitting one requested update: its queued job, or why it was not queued.</summary>
 public sealed record ExtensionUpdateAdmissionDto(
     string FileName, string VersionId, JobDto? Job, ExtensionUpdateAdmissionErrorDto? Error);
-public sealed record ExtensionUpdateAdmissionsDto(IReadOnlyList<ExtensionUpdateAdmissionDto> Results);
+public sealed record ExtensionUpdateAdmissionsDto(IReadOnlyList<ExtensionUpdateAdmissionDto> Results, Guid? BatchId = null);
+public sealed record ExtensionBatchItemDto(string FileName, string VersionId, string InstalledVersionId, Guid? JobId, ExtensionUpdateAdmissionErrorDto? Error);
+public sealed record ExtensionBatchDto(Guid BatchId, DateTimeOffset CreatedAt, IReadOnlyList<ExtensionBatchItemDto> Entries,
+    IReadOnlyList<JobDto> Jobs);
 /// <summary>One update the administrator was shown: the file and the version offered for it.</summary>
 public sealed record ExtensionUpdateSeenDto(string FileName, string VersionId);
 public sealed record MarkExtensionUpdatesSeenRequest(IReadOnlyList<ExtensionUpdateSeenDto> Updates);
@@ -308,7 +334,11 @@ public sealed record ExtensionReplacementDto(
 /// </summary>
 public sealed record ConfirmedExtensionReplacementDto(string FileName, string Sha512, string? IncomingSha512 = null);
 /// <summary>What installing a selection would replace; empty when it installs without replacing anything.</summary>
-public sealed record ExtensionReplacementPreviewDto(IReadOnlyList<ExtensionReplacementDto> Replacements);
+public sealed record ExtensionPlanItemDto(string Name, string? ProjectId, string? VersionId, string? Version,
+    string? FileName, string Action, long Size, string? Warning = null);
+public sealed record ExtensionPlanDto(IReadOnlyList<ExtensionPlanItemDto> Files, string Revision, string Platform,
+    string GameVersion, bool RestartRequired, bool NeedsOverride);
+public sealed record ExtensionReplacementPreviewDto(IReadOnlyList<ExtensionReplacementDto> Replacements, ExtensionPlanDto? Plan = null);
 public sealed record PluginInstallResultDto(
     string FileName, bool AlreadyInstalled, bool RestartRequired, ModFileDto Plugin)
 {
@@ -371,14 +401,16 @@ public sealed record InstallModrinthModRequest(
     IReadOnlyCollection<string>? SelectedDependencyProjectIds = null,
     bool Reinstall = false,
     IReadOnlyList<ConfirmedExtensionReplacementDto>? Replace = null,
-    IReadOnlyList<ConfirmedExtensionReplacementDto>? ProjectCopies = null);
+    IReadOnlyList<ConfirmedExtensionReplacementDto>? ProjectCopies = null,
+    string? PlanRevision = null, bool AllowMissingRequirements = false);
 public sealed record InstallModrinthPluginRequest(
     string ProjectId,
     string VersionId,
     IReadOnlyCollection<string>? SelectedDependencyProjectIds = null,
     bool Reinstall = false,
     IReadOnlyList<ConfirmedExtensionReplacementDto>? Replace = null,
-    IReadOnlyList<ConfirmedExtensionReplacementDto>? ProjectCopies = null);
+    IReadOnlyList<ConfirmedExtensionReplacementDto>? ProjectCopies = null,
+    string? PlanRevision = null, bool AllowMissingRequirements = false);
 
 public enum ModpackChangeStatus { Added, Modified, Removed }
 public sealed record ModpackChangeDto(
@@ -387,26 +419,36 @@ public sealed record ModpackChangesDto(
     ModpackSummaryDto? Modpack, DateTimeOffset ScannedAt, int Added, int Modified, int Removed,
     IReadOnlyList<ModpackChangeDto> Changes, string? Message = null);
 
-public sealed record ScheduleActionDto(string Action, string? Command = null);
+public sealed record ScheduleActionDto(string Action, string? Command = null, int DelaySeconds = 0);
+public sealed record ScheduleTimingRequest(string Frequency, string TimeZone, string? RunAt, int? IntervalMinutes,
+    string? TimeOfDay, IReadOnlyList<int>? DaysOfWeek, string? Cron, int? UtcOffsetMinutes = null);
+public sealed record SchedulePreviewDto(DateTimeOffset[] Occurrences, int[] OffsetChoices);
+public sealed record RunScheduleRequest(DateTimeOffset? ExpectedNextRunAt, string? Revision);
+public sealed record ScheduleStepDto(string Action, int DelaySeconds, string State, DateTimeOffset? StartedAt = null,
+    DateTimeOffset? FinishedAt = null, string? Error = null);
+public sealed record ScheduleRunDto(Guid Id, Guid ServerId, Guid ScheduleId, string Result, DateTimeOffset StartedAt,
+    DateTimeOffset? FinishedAt, string? Trigger, DateTimeOffset? ScheduledFor, IReadOnlyList<ScheduleStepDto> Steps);
 public sealed record ScheduleDto(
     Guid Id, string Name, string Frequency, string TimeZone, bool Enabled,
     DateTimeOffset? RunAt, int? IntervalMinutes, string? TimeOfDay,
     IReadOnlyList<int>? DaysOfWeek, string? Cron, IReadOnlyList<ScheduleActionDto> Actions,
     DateTimeOffset? NextRunAt, DateTimeOffset? LastRunAt, string? LastResult,
-    string? Action = null, string? Command = null);
+    string? Action = null, string? Command = null, string? Revision = null, bool IsRunning = false, bool Pending = false, bool Expired = false, int? UtcOffsetMinutes = null);
 
 public sealed record SaveScheduleRequest(
     [property: Required, StringLength(96, MinimumLength = 1)] string Name,
     [property: Required] string Frequency,
     string TimeZone,
     bool Enabled,
-    DateTimeOffset? RunAt,
+    string? RunAt,
     int? IntervalMinutes,
     string? TimeOfDay,
     IReadOnlyList<int>? DaysOfWeek,
     string? Cron,
     IReadOnlyList<ScheduleActionDto>? Actions,
     string? Action = null,
-    string? Command = null);
+    string? Command = null,
+    int? UtcOffsetMinutes = null,
+    string? Revision = null);
 
-public sealed record ToggleScheduleRequest(bool Enabled);
+public sealed record ToggleScheduleRequest(bool Enabled, string? Revision = null);

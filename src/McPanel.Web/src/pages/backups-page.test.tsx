@@ -4,19 +4,21 @@ import { Link } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
-import { BackupsPage } from "@/pages/operations-pages"
+import { BackupsPage } from "@/pages/backups-page"
 import { makeServer, renderDataRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({
   api: {
     server: vi.fn(),
+    lifecycle:vi.fn(),
     files: vi.fn(),
+    archivePlan:vi.fn(),job:vi.fn(),jobByRequest:vi.fn(),
     backups: vi.fn(),
     createBackup: vi.fn(),
     restoreBackup: vi.fn(),
     deleteBackup: vi.fn(),
     backupDownloadUrl: vi.fn(),
-    backupSettings: vi.fn(),
+    backupSettings: vi.fn(),backupTarget:vi.fn().mockResolvedValue({targetMinutes:null,graceMinutes:15,source:"Hourly default",overdue:false,revision:"auto/15"}),saveBackupTarget:vi.fn(),
     saveBackupSettings: vi.fn(),
   },
 }))
@@ -33,6 +35,8 @@ const renderPage = () => renderDataRoute("/servers/server-1/backups", [
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mockedApi.archivePlan.mockResolvedValue({sourceBytes:100,peakBytes:200,freeBytes:500,reserveBytes:10,inFlightBytes:10,ready:true,instances:[],omitted:[]})
+  mockedApi.job.mockResolvedValue({id:"job-12345678",type:"Backup",state:"Running",progress:5})
   mockedApi.backupSettings.mockResolvedValue({ excludedPaths: [] })
 })
 
@@ -43,6 +47,91 @@ describe("BackupsPage restore availability", () => {
     mockedApi.restoreBackup.mockResolvedValue({ id: "job-12345678", type: "Restore", state: "Queued", progress: 0 })
     mockedApi.deleteBackup.mockResolvedValue(undefined)
     mockedApi.backupDownloadUrl.mockReturnValue("/download/archive.zip")
+  })
+
+  it("cancels pending crash recovery from Backups and waits for Stopped before allowing restore", async () => {
+    const user = userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Crashed"))
+    mockedApi.lifecycle.mockImplementationOnce(async () => {
+      mockedApi.server.mockResolvedValue(server("Stopped"))
+      return {id:"stop", type:"Stop", state:"Completed", progress:100}
+    })
+    mockedApi.job.mockResolvedValueOnce({id:"stop", type:"Stop", state:"Completed", progress:100})
+    renderPage()
+    const keep = await screen.findByRole("button",{name:"Keep stopped"})
+    const restore = await screen.findByRole("button",{name:"Restore archive.zip"})
+    expect(restore).toHaveAttribute("aria-disabled","true")
+    await user.click(restore)
+    expect(mockedApi.archivePlan).not.toHaveBeenCalled()
+    expect(screen.getByRole("link",{name:"Inspect logs"})).toHaveAttribute("href","/servers/server-1/console")
+    await user.click(keep)
+    expect(mockedApi.lifecycle).toHaveBeenCalledWith("server-1","stop",expect.any(String))
+    await waitFor(()=>expect(restore).not.toHaveAttribute("aria-disabled","true"))
+    expect(restore).toBeEnabled()
+    expect(mockedApi.restoreBackup).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["Paper", "Off", 0],
+    ["Velocity", "Automatic · optional for proxies", null],
+  ] as const)("keeps the saved grace period when %s hides an invalid draft", async (kind, mode, targetMinutes) => {
+    mockedApi.server.mockResolvedValue(server("Stopped", kind))
+    mockedApi.saveBackupTarget.mockResolvedValue({ targetMinutes, graceMinutes: 15, revision: "r2", source: mode, overdue: false })
+    const user = userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole("button", { name: "Edit target" }))
+    const select = screen.getByRole("combobox", { name: "Overdue warnings" })
+    await user.click(select)
+    await user.click(await screen.findByRole("option", { name: "Custom maximum age" }))
+    const grace = screen.getByLabelText("Grace period in minutes")
+    await user.clear(grace)
+    await user.type(grace, "10081")
+    const save = screen.getByRole("button", { name: "Save target" })
+    expect(save).toBeDisabled()
+    await user.click(select)
+    await user.click(await screen.findByRole("option", { name: mode }))
+    expect(grace).not.toBeInTheDocument()
+    expect(save).toBeEnabled()
+    await user.click(save)
+    await waitFor(() => expect(mockedApi.saveBackupTarget).toHaveBeenCalledWith("server-1", {
+      targetMinutes, graceMinutes: 15, revision: "auto/15",
+    }))
+  })
+
+  it("saves a separate verified-copy target and protects the current revision",async()=>{
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.saveBackupTarget.mockResolvedValue({targetMinutes:1440,graceMinutes:15,revision:"1440/15",source:"Custom maximum age",overdue:false})
+    const user=userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole("button",{name:"Edit target"}))
+    await user.click(screen.getByRole("combobox",{name:"Overdue warnings"}))
+    await user.click(await screen.findByRole("option",{name:"Custom maximum age"}))
+    const age=screen.getByRole("spinbutton",{name:"Maximum age in minutes"})
+    await user.clear(age)
+    expect(screen.getByRole("button",{name:"Save target"})).toBeDisabled()
+    await user.type(age,"1440")
+    await user.click(screen.getByRole("button",{name:"Save target"}))
+    await waitFor(()=>expect(mockedApi.saveBackupTarget).toHaveBeenCalledWith("server-1",{targetMinutes:1440,graceMinutes:15,revision:"auto/15"}))
+    expect(mockedApi.createBackup).not.toHaveBeenCalled()
+  })
+  it("blocks a capture that would use the recovery reserve",async()=>{
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.archivePlan.mockResolvedValueOnce({peakBytes:300,sourceBytes:120,freeBytes:350,reserveBytes:60,inFlightBytes:10,ready:false,instances:[],omitted:[]})
+    const user=userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole("button",{name:"Create backup"}))
+    expect(await screen.findByText(/Free 20 B more/)).toBeVisible()
+    expect(screen.getByRole("button",{name:"Start backup"})).toBeDisabled()
+  })
+  it("requires deliberate unpinning before deletion",async()=>{
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.backups.mockResolvedValue([{id:"p",fileName:"safety.zip",size:244,createdAt:"2026-07-20T00:00:00Z",reason:"Pre-restore safety",state:"Completed",pinned:true}])
+    renderPage()
+    const user=userEvent.setup()
+    await user.click(await screen.findByRole("button",{name:"More actions for safety.zip"}))
+    expect(await screen.findByRole("menuitem",{name:"Unpin before deleting"})).toHaveAttribute("aria-disabled","true")
+    await user.click(screen.getByRole("menuitem",{name:"Unpin"}))
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("Unpin this recovery copy?")
   })
 
   it("disables restore with a reason unless the server is stopped", async () => {
@@ -72,9 +161,27 @@ describe("BackupsPage restore availability", () => {
     renderPage()
 
     await user.click(await screen.findByRole("button", { name: "Create backup" }))
-    await waitFor(() => expect(mockedApi.createBackup).toHaveBeenCalledWith("server-1"))
+    expect(mockedApi.createBackup).not.toHaveBeenCalled()
+    await waitFor(()=>expect(screen.getByRole("button",{name:"Start backup"})).toBeEnabled())
+    await user.click(screen.getByRole("button",{name:"Start backup"}))
+    await waitFor(() => expect(mockedApi.createBackup).toHaveBeenCalledWith("server-1",expect.any(String)))
   })
 
+  it("recovers an accepted restore without sending a second request",async()=>{
+    const user=userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.restoreBackup.mockRejectedValueOnce(Object.assign(new Error("Gateway timeout"),{code:"OUTCOME_UNKNOWN"}))
+    const receipt={id:"known-job",serverId:"server-1",restoreBackupId:"backup-1",type:"Restore",state:"Completed",progress:100} as const
+    mockedApi.jobByRequest.mockResolvedValueOnce(receipt)
+    mockedApi.job.mockResolvedValue(receipt)
+    renderPage()
+    await user.click(await screen.findByRole("button",{name:"Restore archive.zip"}))
+    await waitFor(()=>expect(screen.getByRole("button",{name:"Restore backup"})).toBeEnabled())
+    await user.click(screen.getByRole("button",{name:"Restore backup"}))
+    expect(await screen.findByRole("link",{name:"View job"})).toHaveAttribute("href","/activity?job=known-job")
+    expect(mockedApi.restoreBackup).toHaveBeenCalledTimes(1)
+    expect(mockedApi.jobByRequest).toHaveBeenCalledWith(mockedApi.restoreBackup.mock.calls[0][2])
+  })
   it("allows a stopped server backup to be restored", async () => {
     mockedApi.server.mockResolvedValue(server("Stopped"))
     const user = userEvent.setup()
@@ -83,9 +190,10 @@ describe("BackupsPage restore availability", () => {
     const restore = await screen.findByRole("button", { name: "Restore archive.zip" })
     expect(restore).toBeEnabled()
     await user.click(restore)
+    await waitFor(()=>expect(screen.getByRole("button",{name:"Restore backup"})).toBeEnabled())
     await user.click(await screen.findByRole("button", { name: "Restore backup" }))
 
-    await waitFor(() => expect(mockedApi.restoreBackup).toHaveBeenCalledWith("server-1", "backup-1"))
+    await waitFor(() => expect(mockedApi.restoreBackup).toHaveBeenCalledWith("server-1", "backup-1",expect.any(String)))
   })
 })
 
@@ -249,6 +357,21 @@ describe("BackupsPage excluded paths", () => {
     expect(boxes[0]).not.toBeChecked()
     expect(boxes[1]).not.toBeChecked()
     expect(screen.getByRole("button", { name: "Save exclusions" })).toBeDisabled()
+  })
+
+  it("preserves another tab’s new exclusions when reviewing a conflict",async()=>{
+    mockedApi.backupSettings.mockResolvedValueOnce({excludedPaths:[],revision:"old"}).mockResolvedValue({excludedPaths:["logs"],revision:"new"})
+    mockedApi.saveBackupSettings.mockRejectedValueOnce(Object.assign(new Error("Another editor changed this list"),{code:"BACKUP_EXCLUSIONS_CHANGED"}))
+    const user=userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole("button",{name:"Browse files"}))
+    await user.click(await screen.findByRole("checkbox",{name:"Exclude bluemap from backups"}))
+    await user.click(screen.getByRole("button",{name:"Save exclusions"}))
+    await user.click(await screen.findByRole("button",{name:"Merge and review"}))
+    expect(screen.getByRole("checkbox",{name:"Exclude logs from backups"})).toBeChecked()
+    expect(mockedApi.saveBackupSettings).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole("button",{name:"Save exclusions"}))
+    await waitFor(()=>expect(mockedApi.saveBackupSettings).toHaveBeenLastCalledWith("server-1",["bluemap","logs"],"new"))
   })
 
   it("lists the paths a restore keeps in its confirmation", async () => {

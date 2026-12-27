@@ -690,22 +690,27 @@ public sealed partial class ServerImportService(
             { throw Usage("IMPORT_JAVA_NOT_FOUND", exception.Message, "java-runtime", exception); }
         }
 
-        var requiredJava = RequiredJava(request.Kind, version);
-        if (runtime.Major < requiredJava)
-            throw Usage("IMPORT_JAVA_INCOMPATIBLE", $"Minecraft {version} requires Java {requiredJava} or newer.", "java-runtime");
-        if (request.Kind == ServerKind.Forge && requiredJava == 8 && runtime.Major != 8)
-            throw Usage("IMPORT_JAVA_INCOMPATIBLE", $"Legacy Forge for Minecraft {version} requires Java 8.", "java-runtime");
-        var totalLimitMb = request.MemoryMb;
+        var requiredJava = MinecraftJavaVersion.Required(request.Kind, version);
+        if (!MinecraftJavaVersion.Compatible(request.Kind, requiredJava, runtime.Major))
+            throw Usage("IMPORT_JAVA_INCOMPATIBLE", request.Kind == ServerKind.Forge && requiredJava == 8
+                ? $"Legacy Forge for Minecraft {version} requires Java 8." : $"Minecraft {version} requires Java {requiredJava} or newer.", "java-runtime");
 
         return new(name, request.Kind, version, loaderVersion, launchTarget, launchMode, runtime,
-            requiredJava, request.MemoryMb, totalLimitMb, request.Port, request.JvmArguments ?? "");
+            requiredJava, request.MemoryMb, request.MemoryMb, request.Port, request.JvmArguments ?? "");
     }
 
     private static async Task<int?> ReadPropertiesPortAsync(string root, CancellationToken cancellationToken)
     {
         var propertiesPath = Path.Combine(root, "server.properties");
         if (!File.Exists(propertiesPath))
-            throw Invalid("IMPORT_PROPERTIES_MISSING", "The source root must contain server.properties. Archives with a containing folder are not supported.");
+        {
+            var inner = Directory.EnumerateDirectories(root).Take(2).ToArray();
+            var suggestion = inner.Length==1 && !File.GetAttributes(inner[0]).HasFlag(FileAttributes.ReparsePoint) &&
+                File.Exists(Path.Combine(inner[0],"server.properties"))
+                ? $" Extract the archive and use the inner folder “{Path.GetFileName(inner[0])}” as the source."
+                : " Archives with a containing folder are not supported.";
+            throw Invalid("IMPORT_PROPERTIES_MISSING","The source root must contain server.properties." + suggestion);
+        }
         RejectManagedLink(propertiesPath, root);
         PropertiesDocument properties;
         try { properties = PropertiesDocument.Parse(await File.ReadAllTextAsync(propertiesPath, cancellationToken)); }
@@ -1012,18 +1017,6 @@ public sealed partial class ServerImportService(
             return match.Success ? match.Groups[1].Value : null;
         }
         catch { return null; }
-    }
-
-    private static int RequiredJava(ServerKind kind, string version) =>
-        kind == ServerKind.Paper ? DistributionCatalogService.InferPaperJava(version) : InferJava(version);
-
-    private static int InferJava(string version)
-    {
-        var pieces = version.Split('-', '+')[0].Split('.');
-        if (pieces.Length > 0 && int.TryParse(pieces[0], out var calendar) && calendar >= 26) return 25;
-        if (pieces.Length < 2 || !int.TryParse(pieces[1], out var minor)) return 21;
-        var patch = pieces.Length > 2 && int.TryParse(pieces[2], out var parsed) ? parsed : 0;
-        return minor > 20 || minor == 20 && patch >= 5 ? 21 : minor >= 18 ? 17 : minor == 17 ? 16 : 8;
     }
 
     private static void ValidateLauncherKind(ServerKind kind, string target, LaunchMode mode)

@@ -171,6 +171,18 @@ both services, restore both directories, and set the data tree owner to
 
 ## Updates and removal
 
+This build uses state database schema **7**. It stores backup alert settings,
+alert delivery attempts, job outcomes and extension batch results. The panel
+makes a verified database snapshot under `schema-backups` next to the state
+database before migrating an existing older schema. The console schema is
+unchanged. Keep a protected copy of the complete data and configuration trees
+as well, including any off-host recovery configuration.
+
+An older panel that supports only schema 6 will reject a migrated database.
+If rollback becomes necessary, use matching application and database versions.
+Preserve the newer state and reconcile changes made since the snapshot before
+restoring. A database snapshot does not contain world or plugin files.
+
 ```bash
 mcpanel update
 ```

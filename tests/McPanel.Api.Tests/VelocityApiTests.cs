@@ -249,9 +249,18 @@ public sealed partial class ApiValidationRegressionTests
         await File.WriteAllTextAsync(marker, "fixture");
         File.SetUnixFileMode(marker, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
         var endpoint = $"/api/v1/servers/{_serverId}/files";
+        using var deletion = new HttpRequestMessage(HttpMethod.Delete, endpoint + "?path=velocity.toml");
+        if (!move)
+        {
+            using var unconfirmed = await SendJsonAsync(HttpMethod.Delete, endpoint + "?path=velocity.toml", "{}");
+            await AssertProblemAsync(unconfirmed, HttpStatusCode.Conflict, "FILE_REVISION_CONFLICT");
+            var preview = await _client!.GetFromJsonAsync<DeletePreviewDto>(endpoint + "/delete-preview?path=velocity.toml");
+            deletion.Headers.Add("X-File-Revision", preview!.Revision);
+            deletion.Headers.Add("X-XSRF-TOKEN", await GetAntiforgeryAsync());
+        }
         using var response = move
             ? await SendJsonAsync(HttpMethod.Post, endpoint + "/move", """{"source":"velocity.toml","destination":"old.toml"}""")
-            : await SendJsonAsync(HttpMethod.Delete, endpoint + "?path=velocity.toml", "{}");
+            : await _client!.SendAsync(deletion);
         response.EnsureSuccessStatusCode();
         Assert.False(File.Exists(config));
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(marker));
@@ -391,13 +400,13 @@ public sealed partial class ApiValidationRegressionTests
             await WaitForServerAsync(x => x.State == ServerState.Running && !x.RestartRequired);
             var failing = VelocityServiceWith(new FailingSave());
             var original = await failing.RevealSecretAsync(_serverId, default);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => failing.GenerateSecretAsync(_serverId, default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failing.GenerateSecretAsync(_serverId, default, confirmReplace:true));
             Assert.True(original == await failing.RevealSecretAsync(_serverId, default));
             Assert.False((await failing.GetAsync(_serverId, default)).RestartRequired);
 
             using var cancellation = new CancellationTokenSource();
             var cancelling = VelocityServiceWith(new CancellingSave(cancellation));
-            var rotated = await cancelling.GenerateSecretAsync(_serverId, cancellation.Token);
+            var rotated = await cancelling.GenerateSecretAsync(_serverId, cancellation.Token,confirmReplace:true);
             Assert.True(cancellation.IsCancellationRequested);
             Assert.True(rotated != original && rotated == await cancelling.RevealSecretAsync(_serverId, default));
             Assert.True((await cancelling.GetAsync(_serverId, default)).RestartRequired);

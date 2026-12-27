@@ -265,8 +265,17 @@ public sealed class ExtensionIndexServiceTests : IDisposable
             // The browser disconnects once the snapshot is accepted: the response is lost, the admission is not.
             using var aborted = new CancellationTokenSource();
             await aborted.CancelAsync();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => installer.QueueUpdatesAsync(fixture.ServerId, false,
-                new([new("sodium-0.5.jar", "sodium-new", "sodium-old")]), aborted.Token));
+            var request = new ApplyExtensionUpdatesRequest([new("sodium-0.5.jar", "sodium-new", "sodium-old")],Guid.NewGuid());
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => installer.QueueUpdatesAsync(fixture.ServerId,false,request,aborted.Token));
+            var receipt = await installer.BatchAsync(fixture.ServerId,false,request.BatchId,default);
+            Assert.Equal("sodium-0.5.jar",Assert.Single(receipt!.Entries).FileName);
+            var admitted = Assert.Single(receipt.Jobs);
+            var repeat = await installer.QueueUpdatesAsync(fixture.ServerId,false,request,default);
+            Assert.Equal(admitted.Id,Assert.Single(repeat.Results).Job!.Id);
+            Assert.Null(await installer.BatchAsync(fixture.ServerId,true,request.BatchId,default));
+            var retry = request with { BatchId = Guid.NewGuid(), PreviousBatchId = request.BatchId };
+            Assert.Equal("BATCH_CHANGED",(await Assert.ThrowsAsync<PanelException>(() =>
+                installer.QueueUpdatesAsync(fixture.ServerId,false,retry,default))).Code);
             Assert.Equal(2, await JobCountAsync(fixture));
             Assert.Equal("NOT_FOUND", (await Assert.ThrowsAsync<PanelException>(() => installer.QueueUpdatesAsync(
                 Guid.NewGuid(), false, new([new("sodium-0.5.jar", "sodium-new", "sodium-old")]), aborted.Token))).Code);
@@ -1038,6 +1047,8 @@ public sealed class ExtensionIndexServiceTests : IDisposable
         {
             // One preview lists both the library bump and the file it would overwrite.
             var preview = await installer.PreviewInstallAsync(fixture.ServerId, false, "sodium", "sodium-new", ["lib-c"], false, CancellationToken.None);
+            Assert.Contains(preview.Plan!.Files, f => f.ProjectId == "lib-c" && f.Action == "Add");
+            Assert.Contains(preview.Plan.Files, f => f.ProjectId == "lib-a" && f.Action == "Replace");
             var replacements = preview.Replacements.OrderBy(x => x.Installed.FileName, StringComparer.Ordinal).ToList();
             Assert.Equal(["lib-a-2.jar", "lib-a.jar"], replacements.Select(x => x.Installed.FileName).ToArray());
             Assert.Equal(["same-file-name", "dependency-version"], replacements.Select(x => x.Reason).ToArray());

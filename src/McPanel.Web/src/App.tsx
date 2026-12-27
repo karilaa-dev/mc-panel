@@ -1,21 +1,30 @@
-import { lazy, useEffect } from "react"
+import { lazy, Suspense, useEffect, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { createBrowserRouter, RouterProvider, Navigate, Route, Routes } from "react-router-dom"
+import { createBrowserRouter, RouterProvider, Route, Routes } from "react-router-dom"
 import { Button, Loader, Toasty, TooltipProvider } from "@cloudflare/kumo"
 import { WifiOffIcon } from "@/components/icons"
-import { AuthScreen } from "@/components/auth-screen"
+import { UnavailableRoute } from "@/components/route-content"
 import { AppShell } from "@/components/app-shell"
 import { EmptyState } from "@/components/feedback"
 import { errorMessage } from "@/lib/errors"
 import { api } from "@/lib/api"
+import { clearPendingRequests } from "@/lib/pending-requests"
 import type { AuthStatusDto } from "@/lib/contracts"
 import { toastManager } from "@/lib/toast"
 
+const AuthScreen = lazy(() => import("@/components/auth-screen").then((module) => ({ default: module.AuthScreen })))
+
 const pageModules = {
   activity: () => import("@/pages/activity-page"),
-  core: () => import("@/pages/core-pages"),
+  dashboard: () => import("@/pages/dashboard-page"),
+  createServer: () => import("@/pages/create-server-page"),
+  overview: () => import("@/pages/overview-page"),
+  serverSettings: () => import("@/pages/server-settings-pages"),
   mods: () => import("@/pages/mods-page"),
-  operations: () => import("@/pages/operations-pages"),
+  console: () => import("@/pages/console-page"),
+  files: () => import("@/pages/files-page"),
+  players: () => import("@/pages/players-page"),
+  backups: () => import("@/pages/backups-page"),
   management: () => import("@/pages/management-pages"),
   gateProxy: () => import("@/pages/gate-proxy-page"),
   gateBackends: () => import("@/pages/gate-backends-page"),
@@ -23,39 +32,31 @@ const pageModules = {
 }
 
 const ActivityPage = lazy(() => pageModules.activity().then((module) => ({ default: module.ActivityPage })))
-const DashboardPage = lazy(() => pageModules.core().then((module) => ({ default: module.DashboardPage })))
-const CreateServerPage = lazy(() => pageModules.core().then((module) => ({ default: module.CreateServerPage })))
-const ServerCreationPage = lazy(() => pageModules.core().then((module) => ({ default: module.ServerCreationPage })))
-const ServerOverviewPage = lazy(() => pageModules.core().then((module) => ({ default: module.ServerOverviewPage })))
-const ServerPropertiesPage = lazy(() => pageModules.core().then((module) => ({ default: module.ServerPropertiesPage })))
-const ServerIconPage = lazy(() => pageModules.core().then((module) => ({ default: module.ServerIconPage })))
-const RuntimeSettingsPage = lazy(() => pageModules.core().then((module) => ({ default: module.RuntimeSettingsPage })))
+const DashboardPage = lazy(() => pageModules.dashboard().then((module) => ({ default: module.DashboardPage })))
+const CreateServerPage = lazy(() => pageModules.createServer().then((module) => ({ default: module.CreateServerPage })))
+const ServerCreationPage = lazy(() =>
+  pageModules.createServer().then((module) => ({ default: module.ServerCreationPage }))
+)
+const ServerOverviewPage = lazy(() => pageModules.overview().then((module) => ({ default: module.ServerOverviewPage })))
+const ServerPropertiesPage = lazy(() =>
+  pageModules.serverSettings().then((module) => ({ default: module.ServerPropertiesPage }))
+)
+const ServerIconPage = lazy(() => pageModules.serverSettings().then((module) => ({ default: module.ServerIconPage })))
+const RuntimeSettingsPage = lazy(() =>
+  pageModules.serverSettings().then((module) => ({ default: module.RuntimeSettingsPage }))
+)
 const ModsPage = lazy(() => pageModules.mods().then((module) => ({ default: module.ModsPage })))
 const PluginsPage = lazy(() => pageModules.mods().then((module) => ({ default: module.PluginsPage })))
-const ConsolePage = lazy(() => pageModules.operations().then((module) => ({ default: module.ConsolePage })))
-const FilesPage = lazy(() => pageModules.operations().then((module) => ({ default: module.FilesPage })))
-const PlayersPage = lazy(() => pageModules.operations().then((module) => ({ default: module.PlayersPage })))
-const BackupsPage = lazy(() => pageModules.operations().then((module) => ({ default: module.BackupsPage })))
+const ConsolePage = lazy(() => pageModules.console().then((module) => ({ default: module.ConsolePage })))
+const FilesPage = lazy(() => pageModules.files().then((module) => ({ default: module.FilesPage })))
+const PlayersPage = lazy(() => pageModules.players().then((module) => ({ default: module.PlayersPage })))
+const BackupsPage = lazy(() => pageModules.backups().then((module) => ({ default: module.BackupsPage })))
 const SchedulesPage = lazy(() => pageModules.management().then((module) => ({ default: module.SchedulesPage })))
 const JavaPage = lazy(() => pageModules.management().then((module) => ({ default: module.JavaPage })))
 const PanelSettingsPage = lazy(() => pageModules.management().then((module) => ({ default: module.PanelSettingsPage })))
 const GateProxyPage = lazy(() => pageModules.gateProxy().then((module) => ({ default: module.GateProxyPage })))
 const GateBackendsPage = lazy(() => pageModules.gateBackends().then((module) => ({ default: module.GateBackendsPage })))
 const VelocityBackendsPage = lazy(() => pageModules.velocityBackends().then((module) => ({ default: module.VelocityBackendsPage })))
-
-/** Warm every page chunk once the browser is idle so later navigation never waits on code. */
-function usePreloadPages(enabled: boolean) {
-  useEffect(() => {
-    if (!enabled) return
-    const load = () => { for (const load of Object.values(pageModules)) void load().catch(() => undefined) }
-    if ("requestIdleCallback" in window) {
-      const handle = window.requestIdleCallback(load, { timeout: 4_000 })
-      return () => window.cancelIdleCallback(handle)
-    }
-    const handle = globalThis.setTimeout(load, 1_500)
-    return () => globalThis.clearTimeout(handle)
-  }, [enabled])
-}
 
 function LoadingScreen() {
   return (
@@ -89,25 +90,62 @@ function sessionScreen(loading: boolean, status?: AuthStatusDto) {
 
 function AppRoutes() {
   const queryClient = useQueryClient()
+  const [expired, setExpired] = useState(false)
   useEffect(() => {
-    const expired = () => { queryClient.setQueryData(["auth-status"], { authenticated: false, setupRequired: false }); queryClient.removeQueries({ predicate: query => query.queryKey[0] !== "auth-status" }); void queryClient.invalidateQueries({ queryKey: ["auth-status"] }) }
-    window.addEventListener("mcpanel-session-expired", expired)
-    return () => window.removeEventListener("mcpanel-session-expired", expired)
+    const onExpiry = () => {
+      clearPendingRequests()
+      const previous = queryClient.getQueryData<AuthStatusDto>(["auth-status"])
+      if (!previous?.authenticated) return
+      if (previous.admin?.username)
+        window.dispatchEvent(new CustomEvent("mcpanel-preserve-form", { detail: previous.admin.username }))
+      setExpired(true)
+      queryClient.setQueryData(["auth-status"], { authenticated: false, setupRequired: false })
+      queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== "auth-status" })
+      queryClient.getMutationCache().clear()
+    }
+    window.addEventListener("mcpanel-session-expired", onExpiry)
+    return () => window.removeEventListener("mcpanel-session-expired", onExpiry)
   }, [queryClient])
   const auth = useQuery({
     queryKey: ["auth-status"],
-    queryFn: api.authStatus,
+    queryFn: async ({ signal }) => {
+      // Start the requested route chunk during authentication, without requesting private data.
+      if (window.location.pathname === "/" && !queryClient.getQueryData(["auth-status"])) {
+        const connection = (navigator as Navigator & {connection?: {saveData?:boolean; effectiveType?:string}}).connection
+        if (!connection?.saveData && !connection?.effectiveType?.includes("2g")) void pageModules.dashboard().catch(() => {})
+      }
+      const status = await api.authStatus({ signal })
+      if (!status.authenticated) window.dispatchEvent(new Event("mcpanel-session-expired"))
+      return status
+    },
     retry: false,
     staleTime: 30_000,
     refetchInterval: 30_000,
   })
   const session = sessionScreen(auth.isLoading, auth.data)
-  usePreloadPages(session.phase === "authenticated")
 
   if (session.phase === "loading") return <LoadingScreen />
   // A failed background refresh keeps the app on screen; only a failed first load blocks it.
-  if (session.phase === "unavailable") return <UnavailableScreen message={errorMessage(auth.error, "Could not reach MC Panel.")} onRetry={() => void auth.refetch()} />
-  if (session.phase === "setup" || session.phase === "login") return <AuthScreen status={session.status} />
+  if (session.phase === "unavailable")
+    return (
+      <UnavailableScreen
+        message={errorMessage(auth.error, "Could not reach MC Panel.")}
+        onRetry={() => void auth.refetch()}
+      />
+    )
+  if (session.phase === "setup" || session.phase === "login")
+    return (
+      <AuthScreen
+        status={session.status}
+        expired={expired}
+        onSignedIn={async () => {
+          const result = await auth.refetch()
+          if (!result.data?.authenticated || result.error)
+            throw new Error("Sign-in could not be verified. Check your connection and try again.")
+          setExpired(false)
+        }}
+      />
+    )
 
   return (
     <Routes>
@@ -132,7 +170,7 @@ function AppRoutes() {
         <Route path="servers/:serverId/schedules" element={<SchedulesPage />} />
         <Route path="java" element={<JavaPage />} />
         <Route path="panel-settings" element={<PanelSettingsPage />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
+        <Route path="*" element={<UnavailableRoute />} />
       </Route>
     </Routes>
   )
@@ -140,14 +178,14 @@ function AppRoutes() {
 
 const router = createBrowserRouter([{ path: "*", element: <AppRoutes /> }])
 
-export function App() {
+export default function App() {
   return (
     <Toasty toastManager={toastManager}>
       <TooltipProvider>
-        <RouterProvider router={router} />
+        <Suspense fallback={<LoadingScreen />}>
+          <RouterProvider router={router} />
+        </Suspense>
       </TooltipProvider>
     </Toasty>
   )
 }
-
-export default App

@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import { defaultGateClassicConfiguration } from "@/lib/contracts"
 import { GateBackendsPage } from "@/pages/gate-backends-page"
-import { makeGateStatus, makeServer, renderRoute } from "@/test-helpers"
+import {makeGateStatus,makeServer,renderRoute,createTestQueryClient} from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({ api: { gate: vi.fn(), servers: vi.fn(), saveGate: vi.fn(), checkGateBackends: vi.fn() } }))
 const mockedApi = vi.mocked(api)
@@ -24,6 +24,25 @@ describe("GateBackendsPage", () => {
     mockedApi.checkGateBackends.mockResolvedValue([{ serverId: lobby.id, serverName: lobby.name, backendKind: "Managed", problems: [], warnings: [] }])
   })
 
+  it("retains hostname edits through a failed refresh and a new proxy revision",async()=>{
+    const user=userEvent.setup()
+    const client=createTestQueryClient()
+    renderRoute("/servers/gate-1/backends","/servers/:serverId/backends",<GateBackendsPage/>,{client})
+    const host=await screen.findByRole("textbox",{name:"Hostname for Lobby"})
+    await user.type(host,"draft.example")
+    mockedApi.servers.mockRejectedValueOnce(new Error("Offline"))
+    await client.invalidateQueries({queryKey:["servers"]})
+    expect(await screen.findByText("Could not refresh servers")).toBeVisible()
+    expect(host).toHaveValue("draft.example")
+    expect(screen.getByRole("button",{name:"Save backends"})).toBeDisabled()
+    mockedApi.gate.mockResolvedValue({...status,configuration:{...status.configuration,listenerPort:25599,revision:"remote"}})
+    await Promise.all([client.invalidateQueries({queryKey:["gate","gate-1"]}),client.invalidateQueries({queryKey:["servers"]})])
+    await waitFor(()=>expect(screen.getByRole("button",{name:"Save backends"})).toBeEnabled())
+    expect(host).toHaveValue("draft.example")
+    await user.click(screen.getByRole("button",{name:"Save backends"}))
+    await waitFor(()=>expect(mockedApi.saveGate).toHaveBeenCalledWith("gate-1",expect.objectContaining({expectedRevision:"remote",listenerPort:25599,backendHostnames:{"server-1":"draft.example"}})))
+  })
+
   it("checks unsaved backend selections and shows actionable problems", async () => {
     mockedApi.gate.mockResolvedValue({ ...status, configuration: { ...status.configuration, backendServerIds: [], defaultServerId: null } })
     mockedApi.checkGateBackends.mockResolvedValue([{ serverId: lobby.id, serverName: lobby.name, backendKind: "Managed", problems: ["Disable proxies.velocity.enabled for Lite."], warnings: [] }])
@@ -36,9 +55,10 @@ describe("GateBackendsPage", () => {
     expect(screen.getByRole("radio", { name: "Default backend for Lobby" })).toBeChecked()
     expect(await screen.findByText("Disable proxies.velocity.enabled for Lite.")).toBeVisible()
     expect(screen.getByText("Needs changes")).toBeVisible()
-    expect(mockedApi.checkGateBackends).toHaveBeenCalledWith("gate-1", expect.objectContaining({ mode: "Lite", backendServerIds: ["server-1"] }))
+    expect(mockedApi.checkGateBackends).toHaveBeenCalledWith("gate-1", expect.objectContaining({ mode: "Lite", backendServerIds: ["server-1"] }), expect.any(AbortSignal))
     expect(mockedApi.saveGate).not.toHaveBeenCalled()
     await user.click(screen.getByRole("button", { name: "Remove Lobby" }))
+    await user.click(screen.getByRole("button",{name:"Remove from draft"}))
     expect(screen.queryByText("Disable proxies.velocity.enabled for Lite.")).not.toBeInTheDocument()
   })
 
@@ -74,7 +94,10 @@ describe("GateBackendsPage", () => {
     expect(within(table).queryByText("online-mode")).not.toBeInTheDocument()
     expect(within(table).queryByText("enforce-secure-profile")).not.toBeInTheDocument()
     expect(screen.queryByText("Healthy backend")).not.toBeInTheDocument()
-    expect(screen.queryByText("Backend is running. Restart it if you change saved files.")).not.toBeInTheDocument()
+    expect(screen.getByText("Backend is running. Restart it if you change saved files.")).not.toBeVisible()
+    await userEvent.click(screen.getByText(/All affected backends/))
+    expect(screen.getByText("Backend is running. Restart it if you change saved files.")).toBeVisible()
+    expect(screen.getByRole("link",{name:"Open Healthy backend"})).toHaveAttribute("href","/servers/third")
     expect(screen.getByText("1 other backend has no mismatches.")).toBeVisible()
   })
 
@@ -128,12 +151,14 @@ describe("GateBackendsPage", () => {
   })
 
   it("omits removed destinations from the saved hostname assignments", async () => {
-    const second = { ...lobby, id: "server-2", name: "Survival" }
+    const second = { ...lobby, id: "server-2", name: "Survival", port:25567 }
     mockedApi.servers.mockResolvedValue([gateServer, lobby, second])
     mockedApi.gate.mockResolvedValue({ ...status, configuration: { ...status.configuration, backendServerIds: [lobby.id, second.id], backendHostnames: { [lobby.id]: "lobby.example.com", [second.id]: "survival.example.com" } } })
     const user = userEvent.setup()
     renderPage()
     await user.click(await screen.findByRole("button", { name: "Remove Survival" }))
+    expect(screen.getByText(/survival.example.com · dedicated rule removed/)).toBeVisible()
+    await user.click(screen.getByRole("button",{name:"Remove from draft"}))
     expect(screen.queryByRole("textbox", { name: "Hostname for Survival" })).not.toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: "Save backends" }))
     await waitFor(() => expect(mockedApi.saveGate).toHaveBeenCalledWith("gate-1", expect.objectContaining({ backendHostnames: { "server-1": "lobby.example.com" } })))
@@ -143,6 +168,8 @@ describe("GateBackendsPage", () => {
     mockedApi.gate.mockResolvedValue({ ...status, configuration: { ...status.configuration, externalBackends: [external] } })
     const user = userEvent.setup()
     renderPage()
+    expect(await screen.findByRole("button",{name:"Save backends"})).toBeDisabled()
+    mockedApi.saveGate.mockImplementationOnce(async(_,request)=>({...status,configuration:{...status.configuration,...request,revision:"v2"}}))
     await user.click(await screen.findByRole("radio", { name: "Default backend for Remote" }))
     expect(screen.getByRole("radio", { name: "Default backend for Lobby" })).not.toBeChecked()
     await user.click(screen.getByRole("button", { name: "Save backends" }))
@@ -155,16 +182,18 @@ describe("GateBackendsPage", () => {
   })
 
   it("requires a new default after removing it and allows removed panel servers to be added again", async () => {
-    const second = { ...lobby, id: "server-2", name: "Survival" }
+    const second = { ...lobby, id: "server-2", name: "Survival", port:25567 }
     mockedApi.servers.mockResolvedValue([gateServer, lobby, second])
     mockedApi.gate.mockResolvedValue({ ...status, configuration: { ...status.configuration, backendServerIds: [lobby.id, second.id] } })
     const user = userEvent.setup()
     renderPage()
     await user.click(await screen.findByRole("button", { name: "Remove Lobby" }))
-    expect(screen.getByRole("button", { name: "Save backends" })).toBeDisabled()
-    expect(screen.getByText("Choose a default backend in the list before saving.")).toBeVisible()
+    expect(screen.getByRole("button",{name:"Remove from draft"})).toBeDisabled()
+    await user.click(screen.getByRole("combobox",{name:"Replacement default"}))
+    await user.click(await screen.findByRole("option",{name:"Survival"}))
+    await user.click(screen.getByRole("button",{name:"Remove from draft"}))
     expect(screen.queryByRole("group", { name: "Backend Lobby" })).not.toBeInTheDocument()
-    await user.click(screen.getByRole("radio", { name: "Default backend for Survival" }))
+    expect(screen.getByRole("radio", { name: "Default backend for Survival" })).toBeChecked()
     expect(screen.getByRole("button", { name: "Save backends" })).toBeEnabled()
     await user.click(screen.getByRole("button", { name: "Add backend" }))
     await user.click(screen.getByRole("combobox", { name: "Server" }))
@@ -187,12 +216,15 @@ describe("GateBackendsPage", () => {
     await user.type(screen.getByLabelText("Backend address"), "remote.internal")
     await user.click(screen.getByRole("button", { name: "Add backend" }))
     expect(screen.getByRole("radio", { name: "Default backend for Remote" })).toBeChecked()
+    mockedApi.saveGate.mockImplementationOnce(async(_,request)=>({...status,configuration:{...status.configuration,...request,revision:"v2"}}))
     await user.click(screen.getByRole("button", { name: "Save backends" }))
     await waitFor(() => expect(mockedApi.saveGate).toHaveBeenCalled())
     const request = mockedApi.saveGate.mock.calls[0][1]
     expect(request.defaultExternalBackendId).toBe(request.externalBackends[0].id)
     expect(request.defaultServerId).toBeNull()
     await user.click(screen.getByRole("button", { name: "Remove Remote" }))
+    expect(screen.getByText(/This is the last backend/)).toBeVisible()
+    await user.click(screen.getByRole("button",{name:"Remove from draft"}))
     expect(screen.getByRole("button", { name: "Save backends" })).toBeDisabled()
     expect(screen.getByText("No backends yet")).toBeVisible()
   })

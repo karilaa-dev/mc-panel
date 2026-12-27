@@ -128,8 +128,10 @@ public sealed class PersistentRuntimeTests : IAsyncLifetime
         _engine.RecoveryDelay = TimeSpan.FromSeconds(1);
         await _engine.CommandAsync(id, "crash", CancellationToken.None);
         for (var i = 0; i < 100 && Assert.Single(_engine.Snapshot()).State != RuntimeProcessState.Crashed; i++) await Task.Delay(10);
-        await _engine.StopAsync(id, false, CancellationToken.None);
+        var prepared = await _engine.StopAsync(id, false, CancellationToken.None);
+        Assert.Equal(RuntimeProcessState.Stopped, prepared.State);
         await Task.Delay(1200);
+        Assert.Equal(RuntimeProcessState.Stopped, Assert.Single(_engine.Snapshot()).State);
         Assert.Null(Assert.Single(_engine.Snapshot()).ProcessId);
     }
 

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using McPanel.Api.Configuration;
 using McPanel.Api.Contracts;
 using McPanel.Api.Data;
@@ -8,7 +9,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace McPanel.Api.Services;
 
-public sealed class ModrinthModInstallerService(
+public sealed partial class ModrinthModInstallerService(
     PanelPaths paths,
     ModrinthService modrinth,
     ValidatedDownloadClient downloads,
@@ -31,24 +32,25 @@ public sealed class ModrinthModInstallerService(
 
     public Task<JobDto> QueueAsync(Guid serverId, InstallModrinthModRequest request, CancellationToken cancellationToken) =>
         QueueInstallAsync(serverId, false, "InstallMod", request?.ProjectId, request?.VersionId,
-            request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, request?.Replace, request?.ProjectCopies, request, cancellationToken);
+            request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, request?.Replace, request?.ProjectCopies, request, cancellationToken, request?.PlanRevision, request?.AllowMissingRequirements == true);
 
     public Task<JobDto> QueuePluginAsync(Guid serverId, InstallModrinthPluginRequest request, CancellationToken cancellationToken) =>
         QueueInstallAsync(serverId, true, "InstallPlugin", request?.ProjectId, request?.VersionId,
-            request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, request?.Replace, request?.ProjectCopies, request, cancellationToken);
+            request?.SelectedDependencyProjectIds, request?.Reinstall ?? false, request?.Replace, request?.ProjectCopies, request, cancellationToken, request?.PlanRevision, request?.AllowMissingRequirements == true);
 
     private Task<JobDto> QueueInstallAsync(
         Guid serverId, bool plugin, string jobType, string? projectId, string? versionId,
         IReadOnlyCollection<string>? selectedDeps, bool reinstall,
         IReadOnlyList<ConfirmedExtensionReplacementDto>? replace,
-        IReadOnlyList<ConfirmedExtensionReplacementDto>? projectCopies, object? rawRequest, CancellationToken cancellationToken)
+        IReadOnlyList<ConfirmedExtensionReplacementDto>? projectCopies, object? rawRequest, CancellationToken cancellationToken, string? planRevision, bool allowMissingRequirements)
     {
         if (rawRequest is null || string.IsNullOrWhiteSpace(projectId) || string.IsNullOrWhiteSpace(versionId))
             throw PanelProblems.Validation("A Modrinth project and version are required.");
         return operations.EnqueueAsync(jobType, serverId,
             (_, jobId, token) => RunAsync(serverId, InstallAsync(
                 serverId, projectId, versionId, selectedDeps, plugin, null, jobId, token, reinstall,
-                ExtensionConflicts.Confirmations(replace), projectCopies: ProjectCopies(projectCopies)), token),
+                ExtensionConflicts.Confirmations(replace), projectCopies: ProjectCopies(projectCopies),
+                planRevision: planRevision, allowMissingRequirements: allowMissingRequirements), token),
             cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(rawRequest));
     }
 
@@ -75,10 +77,10 @@ public sealed class ModrinthModInstallerService(
     {
         if (string.IsNullOrWhiteSpace(projectId) || string.IsNullOrWhiteSpace(versionId))
             throw PanelProblems.Validation("A Modrinth project and version are required.");
-        var preview = new List<ExtensionReplacementDto>();
+        var preview = new Preview();
         await InstallAsync(serverId, projectId, versionId, selectedDependencyProjectIds, plugin, null, Guid.NewGuid(),
             cancellationToken, reinstall, null, preview);
-        return new(ExtensionConflicts.Distinct(preview));
+        return new(ExtensionConflicts.Distinct(preview.Conflicts), preview.Plan);
     }
 
     /// <summary>What applying one offered update would replace besides the file it was found for.</summary>
@@ -86,10 +88,10 @@ public sealed class ModrinthModInstallerService(
         Guid serverId, bool plugin, ApplyExtensionUpdateRequest request, CancellationToken cancellationToken)
     {
         var update = await PrepareUpdateAsync(serverId, plugin, request, cancellationToken);
-        var preview = new List<ExtensionReplacementDto>();
+        var preview = new Preview();
         await InstallAsync(serverId, update.ProjectId, update.VersionId, null, plugin, update.Source, Guid.NewGuid(),
             cancellationToken, false, null, preview);
-        return new(ExtensionConflicts.Distinct(preview));
+        return new(ExtensionConflicts.Distinct(preview.Conflicts), preview.Plan);
     }
 
     /// <summary>
@@ -143,9 +145,7 @@ public sealed class ModrinthModInstallerService(
 
     private async Task<string?> UpdateCompatibilityKeyAsync(Guid serverId, bool plugin, CancellationToken cancellationToken)
     {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
-                     ?? throw PanelProblems.NotFound("Server");
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
         if (ExtensionIndexService.Folder(server.Kind) != (plugin ? "plugins" : "mods"))
             throw PanelProblems.Validation($"This server does not use {(plugin ? "plugins" : "mods")}.");
         return ExtensionIndexService.CompatibilityKey(server);
@@ -172,27 +172,78 @@ public sealed class ModrinthModInstallerService(
         // Finish admitting the accepted snapshot even if the client leaves. The request handler
         // still observes admission errors; only writing its response depends on the connection.
         var compatibilityKey = await UpdateCompatibilityKeyAsync(serverId, plugin, CancellationToken.None);
-        var result = await AdmitUpdatesAsync(serverId, plugin, updates, compatibilityKey, operations.Stopping);
+        var result = await AdmitUpdatesAsync(serverId, plugin, updates, compatibilityKey, operations.Stopping, request.BatchId ?? Guid.NewGuid(), request.PreviousBatchId);
         requestAborted.ThrowIfCancellationRequested();
         return result;
     }
 
     private sealed record BatchJob(JobEntity Job, Func<IServiceProvider, Guid, CancellationToken, Task> Action);
 
-    private async Task<ExtensionUpdateAdmissionsDto> AdmitUpdatesAsync(
-        Guid serverId, bool plugin, IReadOnlyList<ApplyExtensionUpdateRequest> updates, string? compatibilityKey, CancellationToken stopping)
+    public async Task<ExtensionBatchDto?> BatchAsync(Guid serverId, bool plugin, Guid? batchId, CancellationToken token)
     {
+        await using var db = await stateFactory.CreateDbContextAsync(token);
+        var folder = plugin ? "plugins" : "mods";
+        var query = db.ExtensionBatches.AsNoTracking().Where(b => b.ServerId == serverId && b.Folder == folder);
+        if (batchId.HasValue) query = query.Where(b => b.Id == batchId);
+        var record = await query.OrderByDescending(b => b.CreatedAt).ThenBy(b => b.Id).FirstOrDefaultAsync(token);
+        return record is null ? null : await ReadBatchAsync(db, record, token);
+    }
+
+    private static async Task<ExtensionBatchDto> ReadBatchAsync(StateDbContext db, ExtensionBatchEntity record, CancellationToken token)
+    {
+        var entries = JsonSerializer.Deserialize<ExtensionBatchItemDto[]>(record.EntriesJson) ?? [];
+        var ids = entries.Where(x => x.JobId.HasValue).Select(x => x.JobId!.Value).ToList();
+        var jobs = await db.Jobs.AsNoTracking().Where(j => j.ServerId == record.ServerId && ids.Contains(j.Id)).ToListAsync(token);
+        return new(record.Id, record.CreatedAt, entries, jobs.Select(OperationQueue.Map).ToList());
+    }
+
+    private async Task<ExtensionUpdateAdmissionsDto> AdmitUpdatesAsync(
+        Guid serverId, bool plugin, IReadOnlyList<ApplyExtensionUpdateRequest> updates, string? compatibilityKey,
+        CancellationToken stopping, Guid batchId, Guid? previousBatchId)
+    {
+        if (batchId == Guid.Empty) throw PanelProblems.Validation("Choose a valid batch identifier.");
         var results = new List<ExtensionUpdateAdmissionDto>(updates.Count);
         var batch = new List<BatchJob>(updates.Count);
         var requested = new HashSet<string>(StringComparer.Ordinal);
         var folder = plugin ? "plugins" : "mods";
-        Dictionary<string, ExtensionFileEntity> installed;
-        await using (var db = await stateFactory.CreateDbContextAsync(CancellationToken.None))
+        var fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            JsonSerializer.SerializeToUtf8Bytes(new { updates, previousBatchId })));
+        // The request may disconnect during admission. Commit the receipt and all its job IDs together.
+        await using var db = await stateFactory.CreateDbContextAsync(CancellationToken.None);
+        await using var transaction = await db.Database.BeginTransactionAsync(CancellationToken.None);
+        var existing = await db.ExtensionBatches.AsNoTracking().SingleOrDefaultAsync(b => b.Id == batchId);
+        if (existing is not null)
         {
-            installed = await db.ExtensionFiles.AsNoTracking()
-                .Where(file => file.ServerId == serverId && file.Folder == folder)
-                .ToDictionaryAsync(file => file.FileName, StringComparer.Ordinal);
+            if (existing.ServerId != serverId || existing.Folder != folder || existing.RequestHash != fingerprint)
+                throw PanelProblems.Conflict("BATCH_CHANGED", "That batch ID is already associated with another update plan.");
+            var receipt = await ReadBatchAsync(db, existing, CancellationToken.None);
+            var jobs = receipt.Jobs.ToDictionary(j => j.Id);
+            // New admissions always precede earlier, unchanged entries when this is a retry.
+            return new(receipt.Entries.Take(updates.Count).Select(row => new ExtensionUpdateAdmissionDto(
+                row.FileName, row.VersionId, row.JobId.HasValue ? jobs.GetValueOrDefault(row.JobId.Value) : null, row.Error)).ToList(), batchId);
         }
+        ExtensionBatchDto? previous = null;
+        if (previousBatchId.HasValue)
+        {
+            var source = await db.ExtensionBatches.AsNoTracking().SingleOrDefaultAsync(b =>
+                b.Id == previousBatchId && b.ServerId == serverId && b.Folder == folder)
+                ?? throw PanelProblems.NotFound("Previous update batch");
+            if (await db.ExtensionBatches.AnyAsync(b => b.ServerId == serverId && b.Folder == folder &&
+                    b.Id != source.Id && b.CreatedAt >= source.CreatedAt))
+                throw PanelProblems.Conflict("BATCH_CHANGED", "Another batch was already submitted. Reload the latest results before retrying.");
+            previous = await ReadBatchAsync(db, source, CancellationToken.None);
+            var failed = previous.Jobs.Where(j => j.State is JobState.Failed or JobState.Canceled).Select(j => j.Id).ToHashSet();
+            foreach (var update in updates)
+            {
+                var old = previous.Entries.FirstOrDefault(x => x.FileName == update.FileName);
+                if (old is null || old.VersionId != update.VersionId || old.InstalledVersionId != update.InstalledVersionId ||
+                    (old.JobId is Guid id ? !failed.Contains(id) : old.Error is null))
+                    throw PanelProblems.Conflict("BATCH_CHANGED", "Only confirmed unsuccessful updates can be retried. Review the current batch.");
+            }
+        }
+        var installed = await db.ExtensionFiles.AsNoTracking()
+            .Where(file => file.ServerId == serverId && file.Folder == folder)
+            .ToDictionaryAsync(file => file.FileName, StringComparer.Ordinal);
         foreach (var update in updates)
         {
             ExtensionUpdateAdmissionDto Error(string code, string message) =>
@@ -210,7 +261,10 @@ public sealed class ModrinthModInstallerService(
             try
             {
                 var prepared = PrepareUpdate(serverId, plugin, update, compatibilityKey, installed.GetValueOrDefault(update.FileName));
-                var (job, dto) = await operations.CreateQueuedAsync(prepared.Type, serverId, prepared.InputJson, stopping);
+                var job = OperationQueue.CreatePending(prepared.Type, serverId);
+                job.InputJson = prepared.InputJson;
+                var dto = OperationQueue.Map(job);
+                db.Jobs.Add(job);
                 batch.Add(new(job, prepared.Action));
                 results.Add(new(update.FileName, update.VersionId, dto, null));
             }
@@ -228,8 +282,21 @@ public sealed class ModrinthModInstallerService(
                 results.Add(Error("UPDATE_NOT_QUEUED", "The update could not be queued. Check Activity, then try again."));
             }
         }
+        var entries = results.Select((row, i) => new ExtensionBatchItemDto(row.FileName, row.VersionId,
+            updates[i].InstalledVersionId!, row.Job?.Id, row.Error)).ToList();
+        if (previous != null) entries.AddRange(previous.Entries.Where(e => !requested.Contains(e.FileName)));
+        db.ExtensionBatches.Add(new()
+        {
+            Id = batchId,
+            ServerId = serverId,
+            Folder = folder,
+            RequestHash = fingerprint,
+            EntriesJson = JsonSerializer.Serialize(entries)
+        });
+        await db.SaveChangesAsync(CancellationToken.None);
+        await transaction.CommitAsync(CancellationToken.None);
         if (batch.Count > 0) _ = Task.Run(() => RunBatchAsync(serverId, batch, stopping), CancellationToken.None);
-        return new(results);
+        return new(results, batchId);
     }
 
     /// <summary>
@@ -395,8 +462,9 @@ public sealed class ModrinthModInstallerService(
         bool plugin, UpdateSource? update, Guid jobId,
         CancellationToken cancellationToken, bool reinstall = false,
         IReadOnlyDictionary<string, (string Installed, string Incoming)>? confirmations = null,
-        List<ExtensionReplacementDto>? preview = null,
-        IReadOnlyDictionary<string, (string Installed, string Incoming)>? projectCopies = null)
+        Preview? preview = null,
+        IReadOnlyDictionary<string, (string Installed, string Incoming)>? projectCopies = null,
+        string? planRevision = null, bool allowMissingRequirements = false)
     {
         var artifact = plugin ? "plugin" : "mod";
         var folder = plugin ? "plugins" : "mods";
@@ -414,10 +482,11 @@ public sealed class ModrinthModInstallerService(
             var resolved = plugin
                 ? await modrinth.ResolvePluginAsync(serverId, projectId, versionId, cancellationToken)
                 : await modrinth.ResolveModAsync(serverId, projectId, versionId, cancellationToken);
-            var (_, version, file) = resolved;
+            var (initialServer, version, file) = resolved;
             // Icons are looked up after the install, outside the server lock.
             var installed = await modrinth.InstalledArtifactsAsync(serverId, plugin, cancellationToken, describeProjects: false);
             var retained = new List<(string ProjectId, string VersionId)>();
+            var requirements = new List<ModrinthDependencyDto>();
             IReadOnlyList<(ModrinthVersion Version, ModrinthFile File)> selectedDependencies;
             if (update is not null)
             {
@@ -425,14 +494,22 @@ public sealed class ModrinthModInstallerService(
                 // unpinned requirements and reject pins to another version.
                 selectedDependencies = await modrinth.ResolveDependenciesAsync(
                     serverId, version, await modrinth.RequiredDependencyProjectIdsAsync(version, cancellationToken),
-                    plugin, cancellationToken, keepInstalled: installed, retained: retained, replacePinned: true);
+                    plugin, cancellationToken, keepInstalled: installed, retained: retained, replacePinned: true, requirements: requirements);
             }
             else
                 selectedDependencies = await modrinth.ResolveDependenciesAsync(
-                    serverId, version, selectedDependencyProjectIds, plugin, cancellationToken);
+                    serverId, version, selectedDependencyProjectIds, plugin, cancellationToken, requirements: requirements);
             var plan = Plan(version, file, selectedDependencies, installed, update, reinstall, confirmations);
             // Fail before downloading anything when an unconfirmed dependency replacement is already known.
             if (!previewing && plan.Conflicts.Count > 0) throw ReplaceRequired(artifact, plan.Conflicts);
+            void VerifyReview(ExtensionPlanDto review)
+            {
+                if (planRevision is not null && planRevision != review.Revision)
+                    throw PanelProblems.Conflict("INSTALL_PLAN_CHANGED", "The resolved versions or installed files changed. Review the new install plan.");
+                if (review.NeedsOverride && (planRevision is null || !allowMissingRequirements))
+                    throw PanelProblems.Conflict("MISSING_REQUIREMENTS", "The plan leaves a requirement unsatisfied. Review the skipped files in Browse before installing.");
+            }
+            if (!previewing) VerifyReview(DescribePlan(initialServer, false, version, file, selectedDependencies, requirements, installed, plan));
             var installables = plan.Installables;
             long combinedSize = 0;
             try
@@ -612,11 +689,14 @@ public sealed class ModrinthModInstallerService(
                     }
                 }
             }
-            if (previewing)
+            var review = DescribePlan(server, running, version, file, selectedDependencies, requirements, currentInstalled, plan);
+            if (preview is not null)
             {
-                preview!.AddRange(conflicts);
+                preview.Conflicts.AddRange(conflicts);
+                preview.Plan = review;
                 return;
             }
+            VerifyReview(review);
             if (conflicts.Count > 0) throw ReplaceRequired(artifact, conflicts);
             if (activations.Count == 0 && replaced.Count == 0)
             {

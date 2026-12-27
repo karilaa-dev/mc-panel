@@ -1,4 +1,5 @@
 /* eslint-disable react-refresh/only-export-components */
+import { readPreference, writePreference } from "@/lib/preferences"
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 
 export type Theme = "dark" | "light" | "system"
@@ -15,6 +16,8 @@ interface ThemeProviderState {
   theme: Theme
   resolvedTheme: ResolvedTheme
   setTheme: (theme: Theme) => void
+  shortcut: boolean
+  setShortcut: (enabled: boolean) => void
 }
 
 const COLOR_SCHEME_QUERY = "(prefers-color-scheme: dark)"
@@ -43,14 +46,19 @@ export function ThemeProvider({
   disableTransitionOnChange = true,
 }: ThemeProviderProps) {
   const [theme, setThemeState] = useState<Theme>(() => {
-    const stored = localStorage.getItem(storageKey)
+    const stored = readPreference(storageKey)
     return isTheme(stored) ? stored : defaultTheme
   })
+  const [shortcut, updateShortcut] = useState(() => readPreference("theme-shortcut") === "true")
+  const setShortcut = useCallback((enabled: boolean) => {
+    writePreference("theme-shortcut", String(enabled))
+    updateShortcut(enabled)
+  }, [])
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(getSystemTheme)
   const resolvedTheme: ResolvedTheme = theme === "system" ? systemTheme : theme
 
   const setTheme = useCallback((next: Theme) => {
-    localStorage.setItem(storageKey, next)
+    writePreference(storageKey, next)
     setThemeState(next)
   }, [storageKey])
 
@@ -70,23 +78,24 @@ export function ThemeProvider({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat || event.metaKey || event.ctrlKey || event.altKey || isEditableTarget(event.target) || event.key.toLowerCase() !== "d") return
+      if (!shortcut || event.defaultPrevented || event.repeat || event.metaKey || event.ctrlKey || event.altKey || isEditableTarget(event.target) || event.key.toLowerCase() !== "d") return
       setTheme(resolvedTheme === "dark" ? "light" : "dark")
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [resolvedTheme, setTheme])
+  }, [resolvedTheme, setTheme, shortcut])
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (event.storageArea !== localStorage || event.key !== storageKey) return
+      if (event.key === "theme-shortcut") updateShortcut(event.newValue === "true")
+      if (event.key !== storageKey) return
       setThemeState(isTheme(event.newValue) ? event.newValue : defaultTheme)
     }
     window.addEventListener("storage", onStorage)
     return () => window.removeEventListener("storage", onStorage)
   }, [defaultTheme, storageKey])
 
-  const value = useMemo(() => ({ theme, resolvedTheme, setTheme }), [theme, resolvedTheme, setTheme])
+  const value = useMemo(() => ({ theme, resolvedTheme, setTheme, shortcut, setShortcut }), [theme, resolvedTheme, setTheme, shortcut, setShortcut])
   return <ThemeProviderContext.Provider value={value}>{children}</ThemeProviderContext.Provider>
 }
 

@@ -17,6 +17,7 @@ import { Modal, ModalClose } from "@/components/modal"
 import { useSaveBackupSettings } from "@/hooks/use-save-backup-settings"
 import { api } from "@/lib/api"
 import {
+  criticalExclusions,
   backupExclusionPathError,
   exclusionState,
   MAX_BACKUP_EXCLUSIONS,
@@ -32,28 +33,47 @@ export function BackupExclusionsModal({
   serverId,
   open,
   savedPaths,
+  revision,
   onOpenChange,
 }: {
   serverId: string
   open: boolean
   savedPaths: string[]
+  revision?:string
   onOpenChange: (open: boolean) => void
 }) {
   const queryClient = useQueryClient()
   const listId = useId()
   const [path, setPath] = useState("")
-  const [draft, setDraft] = useState<string[]>()
+  const [draft, setSelection] = useState<string[]>()
+  const [base,setBase]=useState<{revision?:string;paths:string[]}>()
+  function setDraft(next?:string[]){
+    setBase(previous=>next?(previous??{revision,paths:savedPaths}):undefined)
+    setSelection(next)
+  }
+  const changed=!!base && base.revision!==revision
   const [selectionError, setSelectionError] = useState<string>()
 
   const normalizedSaved = useMemo(() => normalizeExcludedPaths(savedPaths), [savedPaths])
   const current = useMemo(() => normalizeExcludedPaths(draft ?? normalizedSaved), [draft, normalizedSaved])
   const dirty = !sameExcludedPaths(current, normalizedSaved)
+  const flagged=criticalExclusions(current)
+  function mergeSelection(){
+    if(!base)return
+    const added=current.filter(p=>!base.paths.includes(p))
+    const removed=base.paths.filter(p=>!current.includes(p))
+    const merged=normalizeExcludedPaths([...savedPaths.filter(p=>!removed.includes(p)),...added])
+    if(merged.length>MAX_BACKUP_EXCLUSIONS){setSelectionError("Remove more exclusions before merging.");return}
+    setBase({revision,paths:savedPaths})
+    setSelection(merged)
+    save.reset()
+  }
   const segments = path.split("/").filter(Boolean)
 
   const filesQueryKey = ["files", serverId, path]
   const files = useQuery({
     queryKey: filesQueryKey,
-    queryFn: () => api.files(serverId, path),
+    queryFn: ({signal}) => api.files(serverId, path, signal),
     enabled: open,
   })
 
@@ -120,14 +140,24 @@ export function BackupExclusionsModal({
           <Button
             variant="primary"
             loading={save.isPending}
-            disabled={!dirty || saving}
-            onClick={() => save.mutate({ paths: current, message: "Backup exclusions saved" })}
+            disabled={!dirty || saving || changed}
+            onClick={() => save.mutate({paths:current,revision:base?.revision, message: "Backup exclusions saved" })}
           >
             Save exclusions
           </Button>
         </>
       }
     >
+      {changed&&<div className="grid gap-2 rounded-lg bg-kumo-elevated p-3 text-sm" role="alert">
+        <p>Exclusions changed since you started editing. Check the saved paths before merging your selections.</p>
+        <p className="wrap-anywhere">Saved now · {savedPaths.join(", ")||"No exclusions"}</p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={mergeSelection}>Merge and review</Button>
+          <Button size="sm" onClick={()=>{setDraft(undefined);save.reset()}}>Use saved paths</Button>
+        </div>
+      </div>}
+      {flagged.length>0 && <p className="text-sm text-kumo-danger wrap-anywhere">Review important files that will stay live during restore · {flagged.join(", ")}</p>}
+      <p className="text-sm text-kumo-subtle">Full exports still include these files. A restore keeps the paths excluded at capture time, even if you edit this list later.</p>
       <div className="flex flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
           <nav

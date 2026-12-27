@@ -102,6 +102,7 @@ builder.Services.AddHttpClient("minecraft-profile", client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd(panelOptions.PaperUserAgent);
 }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, AutomaticDecompression = System.Net.DecompressionMethods.All });
 
+builder.Services.AddSingleton(new WriteReceipts(TimeProvider.System));
 builder.Services.AddSingleton<AsyncKeyedLock>(); builder.Services.AddSingleton<SafePathResolver>(); builder.Services.AddSingleton<SessionAudience>();
 builder.Services.AddSingleton<InstancePermissionService>();
 builder.Services.AddSingleton<CustomJarService>(); builder.Services.AddSingleton<SoftwareActivationService>();
@@ -114,6 +115,7 @@ builder.Services.AddSingleton<GateApiClient>(); builder.Services.AddSingleton<Ga
 builder.Services.AddSingleton<VelocityProxyService>();
 builder.Services.AddHostedService<GateConfigurationReconciler>();
 builder.Services.AddSingleton<ServerExportService>();
+builder.Services.AddSingleton<ExportCatalog>();
 builder.Services.AddSingleton<InstanceExportService>();
 builder.Services.AddSingleton<RecoveryBundleService>(); builder.Services.AddHostedService(sp => sp.GetRequiredService<RecoveryBundleService>());
 builder.Services.AddSingleton<JobRecoveryService>();
@@ -124,7 +126,7 @@ builder.Services.AddSingleton<IServerProcessStatus>(sp => sp.GetRequiredService<
 builder.Services.AddSingleton<HostMetricsService>(); builder.Services.AddHostedService(sp => sp.GetRequiredService<HostMetricsService>());
 builder.Services.AddSingleton<SchedulerService>(); builder.Services.AddHostedService(sp => sp.GetRequiredService<SchedulerService>());
 builder.Services.AddSingleton<ExtensionIndexService>(); builder.Services.AddHostedService<ExtensionUpdateMonitor>();
-builder.Services.AddSingleton<ModrinthService>(); builder.Services.AddSingleton<ModpackService>(); builder.Services.AddSingleton<ModrinthModInstallerService>(); builder.Services.AddSingleton<PluginFileInstallerService>();
+builder.Services.AddSingleton<ModrinthService>(); builder.Services.AddSingleton<ModpackService>(); builder.Services.AddSingleton<ModpackRepairService>(); builder.Services.AddSingleton<ModrinthModInstallerService>(); builder.Services.AddSingleton<PluginFileInstallerService>();
 builder.Services.AddSingleton<ServerInstallerService>(); builder.Services.AddSingleton<PropertiesService>(); builder.Services.AddSingleton<ServerIconService>(); builder.Services.AddSingleton<FileManagerService>(); builder.Services.AddSingleton<ModMetadataService>();
 builder.Services.AddSingleton<ServerSoftwareService>();
 builder.Services.AddSingleton<BackupService>(); builder.Services.AddSingleton<PlayerService>(); builder.Services.AddSingleton<PlayerInventoryService>(); builder.Services.AddSingleton<ServerQueryService>(); builder.Services.AddSingleton<AdminAuthService>();
@@ -187,7 +189,7 @@ app.Use(async (context, next) =>
     }
     finally
     {
-        if (mutation)
+        if (mutation && !(HttpMethods.IsPost(context.Request.Method) && context.Request.Path == "/api/v1/schedules/preview"))
         {
             try
             {
@@ -205,6 +207,7 @@ app.Use(async (context, next) =>
         await context.RequestServices.GetRequiredService<IAntiforgery>().ValidateRequestAsync(context);
     await next(context);
 });
+app.Use(WriteReceipts.TrackAsync);
 app.MapPanelApi("/api/v1");
 app.MapOperationalEndpoints();
 app.MapHub<PanelHub>("/hubs/panel").RequireAuthorization();
@@ -258,6 +261,9 @@ static async Task InitializeAsync(IServiceProvider services)
             scope.ServiceProvider.GetService<InstancePermissionService>(),
             scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger<ModrinthModInstallerService>(),
             CancellationToken.None);
+        await ExtractionTransaction.RecoverAsync(scope.ServiceProvider.GetRequiredService<PanelPaths>(), state,
+            scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger<ExtractionTransaction>(),
+            CancellationToken.None, persistent: services.GetRequiredService<PersistentRuntimeClient>().Enabled);
         var staleJobs = await state.Jobs.Where(JobLifecycle.Active).ToListAsync();
         foreach (var job in staleJobs) { job.State = JobState.Interrupted; job.Progress = 100; job.Message = "Interrupted"; job.Error = "The panel restarted before this operation completed."; }
         var interruptedUpdates = await state.Servers.Where(x => x.State == ServerState.Updating).ToListAsync();

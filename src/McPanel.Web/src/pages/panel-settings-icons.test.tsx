@@ -39,7 +39,7 @@ describe("Panel settings icon explorer", () => {
     const user = userEvent.setup()
     renderPage()
     await user.click(screen.getByRole("tab", { name: "Icons" }))
-    await user.click(await screen.findByRole("button", { name: "Delete panel icon 1" }))
+    await user.click(await screen.findByRole("button", { name: /^Delete panel icon .+ · bbbbbb$/ }))
     await user.click(screen.getByRole("button", { name: "Delete icon" }))
     await waitFor(() => expect(mockedApi.deletePanelIcon).toHaveBeenCalledWith(revision))
   })

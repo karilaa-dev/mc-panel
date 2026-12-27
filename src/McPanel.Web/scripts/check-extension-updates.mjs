@@ -79,6 +79,7 @@ async function checkLargeBatch(browser, theme, width, height) {
         : mod(name(index), `Mod ${index} with a fairly long display name`, '1.0.0', identified(`mod${index}-1`, '1.0.0', { versionId: `mod${index}-2`, versionNumber: '2.0.0', versionName: null, publishedAt: null, seen: true })));
     }
     else if (p === '/servers/one/mods/updates/preview') body = { replacements: [] };
+    else if (p === '/servers/one/mods/updates/batch' && req.method() === 'GET') return route.fulfill({json:{batch:null}});
     else if (p === '/servers/one/mods/updates/batch') {
       batches++;
       const { updates } = req.postDataJSON();
@@ -190,16 +191,18 @@ async function checkBulkReplacement(browser, theme, width, height) {
       body = { replacements: fileName === 'mod-01.jar' ? [replacement('lib-1.0.jar', 'lib-2.0.jar', 'dependency-version')]
         : fileName === 'mod-02.jar' && calls > 1 ? [replacement('lib-legacy.jar', 'lib-2.0.jar', 'same-plugin-id')] : [] };
     }
+    else if (p === '/servers/one/mods/updates/batch' && req.method() === 'GET') return route.fulfill({json:{batch:null}});
     else if (p === '/servers/one/mods/updates/batch') {
       const request = req.postDataJSON();
-      batchRequests.push(request);
+      assert.match(request.batchId,/^[a-f\d-]{36}$/, 'Every batch has a recovery identifier');
+      batchRequests.push({updates:request.updates});
       body = { results: request.updates.map(({ fileName, versionId }) => ({ fileName, versionId, job: { id: `job-${fileName}`, type: 'InstallMod', state: 'Queued', progress: 0, serverId: 'one' }, error: null })) };
     }
     else if (p.startsWith('/jobs/job-')) {
       const fileName = p.slice('/jobs/job-'.length);
       if (fileName === 'mod-02.jar' && !failedOnce) {
         failedOnce = true;
-        body = { id: `job-${fileName}`, type: 'InstallMod', state: 'Failed', progress: 100, serverId: 'one', error: 'Shared Library 1.0.0 (lib-legacy.jar) is already installed and would be replaced by Shared Library 2.0.0 (lib-2.0.jar). Confirm the replacement to continue.' };
+        body = { id: `job-${fileName}`, type: 'InstallMod', state: 'Failed', progress: 100, serverId: 'one', errorCode:'EXTENSION_REPLACE_REQUIRED', replacements:[replacement('lib-legacy.jar','lib-2.0.jar','same-plugin-id')],error: 'Shared Library 1.0.0 (lib-legacy.jar) is already installed and would be replaced by Shared Library 2.0.0 (lib-2.0.jar). Confirm the replacement to continue.' };
       } else {
         updated.add(fileName);
         body = { id: `job-${fileName}`, type: 'InstallMod', state: 'Completed', progress: 100, serverId: 'one' };
@@ -286,9 +289,11 @@ await withBrowser(async (browser) => {
         if (request.fileName === 'lithium-0.14.jar') lithiumApplied = true; else applied = true;
         body = { id: 'job', type: 'InstallMod', state: 'Completed', progress: 100, serverId: 'one', message: 'Mod updated' };
       }
-      else if (p === '/servers/one/mods/updates/batch') {
+      else if (p === '/servers/one/mods/updates/batch' && req.method() === 'GET') return route.fulfill({json:{batch:null}});
+    else if (p === '/servers/one/mods/updates/batch') {
         const request = req.postDataJSON();
-        batchRequests.push(request);
+        assert.match(request.batchId,/^[a-f\d-]{36}$/, 'Every batch has a recovery identifier');
+      batchRequests.push({updates:request.updates});
         if (request.updates.some(update => update.fileName === 'lithium-0.14.jar')) lithiumApplied = true;
         body = { results: request.updates.map(({ fileName, versionId }) => ({ fileName, versionId, job: { id: 'job', type: 'InstallMod', state: 'Queued', progress: 0, serverId: 'one' }, error: null })) };
       }

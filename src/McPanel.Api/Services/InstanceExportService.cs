@@ -17,7 +17,7 @@ public sealed class InstanceExportService(PanelPaths paths, IDbContextFactory<St
 {
     public string FilePath(Guid job) => Path.Combine(paths.Data, "exports", $"instances-{job:N}.zip");
 
-    public async Task<JobDto> QueueAsync(InstanceExportRequest request, CancellationToken token)
+    public async Task<JobDto> QueueAsync(InstanceExportRequest request, CancellationToken token, string? clientRequestId = null)
     {
         if (request.All && request.ServerIds is { Length: > 0 } || !request.All && request.ServerIds is not { Length: > 0 })
             throw new PanelException(400, "INVALID_SELECTION", "Choose all instances or provide the IDs of selected instances.");
@@ -25,8 +25,9 @@ public sealed class InstanceExportService(PanelPaths paths, IDbContextFactory<St
         var ids = request.All ? await db.Servers.Select(x => x.Id).ToArrayAsync(token) : request.ServerIds!.Distinct().ToArray();
         if (ids.Length == 0) throw new PanelException(400, "EMPTY_SELECTION", "There are no instances to export.");
         if (await db.Servers.CountAsync(x => ids.Contains(x.Id), token) != ids.Length) throw PanelProblems.NotFound("Selected instance");
+        Array.Sort(ids);
         // Freeze 'all' at acceptance; newly created instances do not silently join this job.
-        return await jobs.EnqueueAsync("InstancesExport", null, (_, job, ct) => CreateAsync(ids, job, ct), token,
+        return await jobs.EnqueueAsync("InstancesExport", null, (_, job, ct) => CreateAsync(ids, job, ct), token, clientRequestId,
             inputJson: JsonSerializer.Serialize(new InstanceExportRequest(false, ids)));
     }
 
@@ -43,8 +44,8 @@ public sealed class InstanceExportService(PanelPaths paths, IDbContextFactory<St
             if (servers.Length != ids.Length) throw PanelProblems.NotFound("Selected instance");
             if (servers.Any(x => x.RecoveryRequired || x.State is not (ServerState.Stopped or ServerState.Running)))
                 throw PanelProblems.Conflict("EXPORT_BUSY", "Finish installation, updates, or repairs on the selected instances before exporting.");
-            var bytes = servers.Sum(x => checked(ArchiveIO.Measure(paths.Instance(x.Id)).Bytes + ArchiveIO.Measure(paths.ServerModpack(x.Id)).Bytes));
-            using var reservation = ArchiveIO.ReserveSpace(paths.Data, checked(bytes * 3 + 64 * 1024 * 1024), options.Value.ReservedDiskBytes);
+            var sizes = servers.ToDictionary(x=>x.Id,x=>ArchiveBudget.Source(paths,x.Id));
+            using var reservation = ArchiveIO.ReserveSpace(paths.Data, ArchiveBudget.Export(sizes.Values.Sum()), options.Value.ReservedDiskBytes);
             Directory.CreateDirectory(stage); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(stage, (UnixFileMode)448); File.SetUnixFileMode(Path.GetDirectoryName(file)!, (UnixFileMode)448); }
             var capturedAt = DateTimeOffset.UtcNow;
@@ -55,7 +56,7 @@ public sealed class InstanceExportService(PanelPaths paths, IDbContextFactory<St
                 if (server.Kind == ServerKind.Gate) await ArchiveIO.CopyAsync(paths.Instance(server.Id), target, token);
                 else
                 {
-                    var backup = await backups.CreateLockedAsync(server.Id, job, "Instance export", token);
+                    var backup = await backups.CreateLockedAsync(server.Id, job, "Instance export", token, reservedSourceBytes: checked(sizes[server.Id] + 4 * 1024 * 1024 / servers.Length));
                     await backups.ExtractForRecoveryAsync(Path.Combine(paths.ServerBackups(server.Id), backup.FileName), target, token);
                 }
                 InstancePermissionService.ProtectExportedSecrets(server.Kind, target, paths.Instance(server.Id));
@@ -130,6 +131,7 @@ public sealed class InstanceExportService(PanelPaths paths, IDbContextFactory<St
             server.State = ServerState.Stopped; server.ProcessId = null; server.StartedAt = null;
             server.StartOnBoot = false; server.CrashRecovery = false; server.CrashAttempts = 0;
             server.BackupExclusionsJson = BackupExclusions.Sanitize(server.BackupExclusionsJson);
+            BackupDeadlines.ResetForImport(server);
             if (server.IconRevision is { } revision && !ValidIcon(revision)) throw new InvalidDataException("Invalid instance icon revision.");
         }
         var moved = new List<(string Source, string Destination, bool Directory)>(); var committed = false;

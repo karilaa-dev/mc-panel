@@ -242,7 +242,7 @@ public sealed class ServerImportServiceTests : IAsyncLifetime
         var inspection = await _service.InspectAsync(source, CancellationToken.None);
         var validation = await _service.ValidateAsync(source, new ServerImportRequest(
             "Forge world", ServerKind.Forge, "1.20.1", "47.3.0",
-            Path.GetRelativePath(source, launcher), "/usr/bin/java", 2048, 25574, "", true), CancellationToken.None);
+            Path.GetRelativePath(source, launcher), TestSupport.JavaExecutable, 2048, 25574, "", true), CancellationToken.None);
 
         Assert.Equal(ServerKind.Forge, inspection.SuggestedKind);
         Assert.Equal("1.20.1", inspection.SuggestedVersion);
@@ -421,7 +421,7 @@ public sealed class ServerImportServiceTests : IAsyncLifetime
     }
 
     private ServerImportRequest Request(string name, int port) => new(
-        name, ServerKind.Vanilla, "1.20.4", null, "server.jar", "/usr/bin/java", 4096, port, "", true);
+        name, ServerKind.Vanilla, "1.20.4", null, "server.jar", TestSupport.JavaExecutable, 4096, port, "", true);
 
     private string CreateVanillaSource(string name, int port)
     {

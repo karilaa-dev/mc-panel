@@ -17,7 +17,7 @@ export type UpdateTarget = {
 /** How one confirmed update ended, as far as the browser could observe. */
 export type UpdateOutcome =
   | { target: UpdateTarget; status: "completed" }
-  | { target: UpdateTarget; status: "failed" | "unknown"; message: string }
+  | { target: UpdateTarget; status: "failed" | "unknown"; message: string;errorCode?:string|null;decisions?:ExtensionReplacementDto[]|null }
 
 /**
  * Single and bulk updates of one server's mods or plugins share this mutation key, so a remounted
@@ -53,7 +53,7 @@ export async function trackUpdateJobs(
   const outcomes = new Map<string, UpdateOutcome>()
   const settle = (target: UpdateTarget, job: JobDto) => outcomes.set(target.fileName, job.state === "Completed"
     ? { target, status: "completed" }
-    : { target, status: "failed", message: job.error ?? (job.state === "Failed" ? "The update failed." : `The update was ${job.state.toLowerCase()}.`) })
+    : { target, status: job.state==="Interrupted"?"unknown":"failed",errorCode:job.errorCode,decisions:job.replacements, message: job.error ?? (job.state === "Failed" ? "The update failed." : `The update was ${job.state.toLowerCase()}.`) })
   let pending = queued.filter(({ target, job }) => {
     if (!isTerminalJob(job.state)) return true
     settle(target, job)

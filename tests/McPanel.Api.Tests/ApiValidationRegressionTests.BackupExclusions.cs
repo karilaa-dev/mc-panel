@@ -95,13 +95,19 @@ public sealed partial class ApiValidationRegressionTests
     [Fact]
     public async Task Backup_settings_round_trip_normalized_paths_and_reject_invalid_input()
     {
+        var service = _factory!.Services.GetRequiredService<BackupService>();
+        var revision = (await service.GetSettingsAsync(_serverId,default)).Revision;
         using (var saved = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/backups/settings",
-                   JsonSerializer.Serialize(new { excludedPaths = new[] { "bluemap/", "bluemap/web", "logs/latest.log" } })))
+                   JsonSerializer.Serialize(new { revision, excludedPaths = new[] { "bluemap/", "bluemap/web", "logs/latest.log" } })))
         {
             Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
             using var body = JsonDocument.Parse(await saved.Content.ReadAsStringAsync());
             Assert.Equal(["bluemap", "logs/latest.log"], body.RootElement.GetProperty("excludedPaths").EnumerateArray().Select(x => x.GetString()));
         }
+        using (var stale = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/backups/settings",
+                   JsonSerializer.Serialize(new { revision, excludedPaths = new[] { "new" } })))
+            await AssertProblemAsync(stale,HttpStatusCode.Conflict,"BACKUP_EXCLUSIONS_CHANGED");
+
         using (var invalidSpace = await SendJsonAsync(HttpMethod.Put, $"/api/v1/servers/{_serverId}/backups/settings",
                    JsonSerializer.Serialize(new { excludedPaths = new[] { "maps /" } })))
             await AssertProblemAsync(invalidSpace, HttpStatusCode.BadRequest, "BACKUP_EXCLUSION_INVALID");

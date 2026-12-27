@@ -391,6 +391,50 @@ public sealed partial class VelocityProxyService(
         return await ToDtoAsync(db, server, bytes, cancellationToken);
     }
 
+    public async Task<IReadOnlyList<GateBackendCheckDto>> CheckBackendsAsync(
+        Guid serverId, UpdateVelocityConfigurationRequest request, CancellationToken token)
+    {
+        if (request is null || request.Servers is null || request.Try is null || request.ForcedHosts is null)
+            throw PanelProblems.Validation("A complete routing draft is required.");
+        var routing = NormalizeRouting(request);
+        var mode = request.ForwardingMode?.ToUpperInvariant() switch
+        {
+            "MODERN" => GateForwardingMode.Velocity,
+            "BUNGEEGUARD" => GateForwardingMode.BungeeGuard,
+            "LEGACY" => GateForwardingMode.Legacy,
+            "NONE" => GateForwardingMode.None,
+            _ => throw PanelProblems.Validation("Choose a valid forwarding mode.")
+        };
+        await using var db = await stateFactory.CreateDbContextAsync(token);
+        _ = await RequireVelocityAsync(db, serverId, tracking: false, token);
+        var config = await ReadConfigAsync(serverId, token);
+        if (Revision(config) != request.ExpectedRevision)
+            throw PanelProblems.Conflict("CONFIGURATION_CHANGED", "velocity.toml changed. Refresh and review the draft.");
+        var secret = "";
+        if (mode is GateForwardingMode.Velocity or GateForwardingMode.BungeeGuard)
+        {
+            var root = paths.Instance(serverId);
+            var path = ResolveSecret(root, Decode(config));
+            if (HasSecret(path)) secret = (await ReadSecretAsync(root, path, token)).Trim();
+        }
+        // Velocity implements the same four identity protocols as Gate Classic.
+        var profile = new GateSettingsEntity
+        {
+            ServerId = serverId,
+            Mode = GateMode.Classic,
+            ClassicForwardingMode = mode,
+            ClassicConfigJson = GateConfigurationService.SerializeClassic(GateConfigurationService.DefaultClassic() with { OnlineMode = request.OnlineMode })
+        };
+        var ports = routing.Servers.Select(item => LocalPort(item.Value)).OfType<int>().Distinct().ToArray();
+        var local = await db.Servers.AsNoTracking().Where(server => server.Kind != ServerKind.Gate &&
+            server.Kind != ServerKind.Velocity && ports.Contains(server.Port)).ToListAsync(token);
+        var checks = (await new GateBackendCompatibilityService(paths, secret).CheckAsync(profile, local, token)).ToList();
+        foreach (var entry in routing.Servers)
+            if (LocalPort(entry.Value) is not { } port || !local.Any(server => server.Port == port))
+                checks.Add(GateBackendCompatibilityService.External(profile, Guid.Empty, entry.Key, "Velocity"));
+        return checks;
+    }
+
     public async Task<VelocityConfigurationDto> UpdateAsync(Guid serverId, UpdateVelocityConfigurationRequest request, CancellationToken cancellationToken)
     {
         if (request is null || string.IsNullOrWhiteSpace(request.ExpectedRevision) || request.Servers is null || request.Try is null || request.ForcedHosts is null || request.ForwardingMode is null)
@@ -511,7 +555,7 @@ public sealed partial class VelocityProxyService(
         return new VelocitySecretDto(secret);
     }
 
-    public async Task<VelocitySecretDto> GenerateSecretAsync(Guid serverId, CancellationToken cancellationToken)
+    public async Task<VelocitySecretDto> GenerateSecretAsync(Guid serverId, CancellationToken cancellationToken, bool confirmReplace = false)
     {
         using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
@@ -520,6 +564,7 @@ public sealed partial class VelocityProxyService(
             throw PanelProblems.Conflict("SERVER_BUSY", "The forwarding secret cannot be changed in the proxy's current state.");
         var root = paths.Instance(serverId);
         var path = ResolveSecret(root, Decode(await ReadConfigAsync(serverId, cancellationToken)));
+        if (!confirmReplace && HasSecret(path)) throw PanelProblems.Conflict("SECRET_EXISTS", "A forwarding secret is already configured. Refresh and confirm replacement.");
         var secret = await CommitAsync(db, serverId, null, path, () =>
         {
             server.RestartRequired |= server.State == ServerState.Running;

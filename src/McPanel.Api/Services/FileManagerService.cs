@@ -10,7 +10,7 @@ using Microsoft.Extensions.Options;
 
 namespace McPanel.Api.Services;
 
-public sealed class FileManagerService(
+public sealed partial class FileManagerService(
     PanelPaths paths,
     SafePathResolver resolver,
     IOptions<PanelOptions> options,
@@ -33,11 +33,16 @@ public sealed class FileManagerService(
             var info = new FileInfo(path);
             var isDirectory = (info.Attributes & FileAttributes.Directory) != 0;
             if ((info.Attributes & FileAttributes.ReparsePoint) != 0) return null;
-            return new FileEntryDto(info.Name, resolver.Relative(root, path), isDirectory, isDirectory ? 0 : info.Length, info.LastWriteTimeUtc);
+            return new FileEntryDto(info.Name, resolver.Relative(root, path), isDirectory, isDirectory ? 0 : info.Length, info.LastWriteTimeUtc,
+                !isDirectory && info.Length <= options.Value.MaxTextFileBytes,
+                ManagedPropertyFile(root, path, access.IsGate, access.Velocity) ? "properties" : null);
         }).Where(x => x is not null).Select(x => x!).OrderByDescending(x => x.IsDirectory).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    public async Task<string> ReadTextAsync(Guid serverId, string relativePath, CancellationToken cancellationToken)
+    public async Task<string> ReadTextAsync(Guid serverId, string relativePath, CancellationToken cancellationToken) =>
+        (await ReadSnapshotAsync(serverId, relativePath, cancellationToken)).Content;
+
+    public async Task<FileContentDto> ReadSnapshotAsync(Guid serverId, string relativePath, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(relativePath)) throw PanelProblems.Validation("A file path is required.");
         var access = RequireAccess(serverId);
@@ -48,17 +53,19 @@ public sealed class FileManagerService(
         if (info.Length > options.Value.MaxTextFileBytes) throw new PanelException(413, "FILE_TOO_LARGE", "The file is too large for the text editor.");
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         using var reader = new StreamReader(stream, new UTF8Encoding(false, true), true);
-        try { return await reader.ReadToEndAsync(cancellationToken); }
+        try
+        {
+            var content = await reader.ReadToEndAsync(cancellationToken);
+            if (content.Contains('\0')) throw PanelProblems.Validation("This file contains binary data. Download it instead.");
+            var encoding = reader.CurrentEncoding.WebName;
+            if (encoding == "utf-8" && stream.Length > Encoding.UTF8.GetByteCount(content)) encoding += " with BOM";
+            return new FileContentDto(content, Revision(encoding, content), encoding);
+        }
         catch (DecoderFallbackException) { throw PanelProblems.Validation("The file is not valid UTF-8 text."); }
     }
 
-    public async Task<FileContentDto> ReadSnapshotAsync(Guid serverId, string relativePath, CancellationToken token)
-    {
-        var content = await ReadTextAsync(serverId, relativePath, token);
-        return new(content, Revision(content));
-    }
-
-    private static string Revision(string content) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content))).ToLowerInvariant();
+    private static string Revision(string encoding, string content) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(encoding + "\0" + content))).ToLowerInvariant();
 
     public async Task WriteTextAsync(Guid serverId, string relativePath, string content, CancellationToken cancellationToken, string? expectedRevision = null)
     {
@@ -69,7 +76,7 @@ public sealed class FileManagerService(
         RejectProtectedGatePath(mutation, target);
         if (expectedRevision is not null)
         {
-            if (!File.Exists(target) || Revision(await ReadTextAsync(serverId, relativePath, cancellationToken)) != expectedRevision)
+            if (!File.Exists(target) || (await ReadSnapshotAsync(serverId, relativePath, cancellationToken)).Revision != expectedRevision)
                 throw PanelProblems.Conflict("FILE_REVISION_CONFLICT", "This file changed since it was opened. Your draft is preserved; reload the current file before saving.");
         }
         await DurableFile.WriteAtomicTextAsync(target, content, cancellationToken, tempSuffix: "mcpanel");
@@ -88,7 +95,7 @@ public sealed class FileManagerService(
         if (permissions is not null) await permissions.NormalizeMutationAsync(serverId, path, CancellationToken.None);
     }
 
-    public async Task UploadAsync(Guid serverId, string relativeDirectory, IFormFile file, CancellationToken cancellationToken, bool overwrite = false)
+    public async Task UploadAsync(Guid serverId, string relativeDirectory, IFormFile file, CancellationToken cancellationToken, bool overwrite = false, string? expectedRevision = null)
     {
         if (file.Length > options.Value.MaxUploadBytes) throw new PanelException(413, "FILE_TOO_LARGE", "The uploaded file exceeds the configured limit.");
         var fileName = Path.GetFileName(file.FileName);
@@ -105,17 +112,11 @@ public sealed class FileManagerService(
         try
         {
             await using var source = file.OpenReadStream();
-            await using var destination = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
-            var buffer = new byte[128 * 1024];
-            long total = 0;
-            int read;
-            while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
-            {
-                total += read;
-                if (total > options.Value.MaxUploadBytes) throw new PanelException(413, "FILE_TOO_LARGE", "The uploaded file exceeds the configured limit.");
-                await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            }
-            await destination.FlushAsync(cancellationToken);
+            await ArchiveIO.CopyToNewFileAsync(source, temporary, options.Value.MaxUploadBytes,
+                () => new PanelException(413, "FILE_TOO_LARGE", "The uploaded file exceeds the configured limit."), cancellationToken);
+            if (overwrite && (!File.Exists(target) || string.IsNullOrEmpty(expectedRevision) ||
+                (await DescribeAsync(mutation.Root, target, cancellationToken)).Revision != expectedRevision))
+                throw PanelProblems.Conflict("FILE_REVISION_CONFLICT", "The replacement target changed. Review its current version before replacing it.");
             File.Move(temporary, target, overwrite);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
@@ -154,96 +155,65 @@ public sealed class FileManagerService(
         if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, [source, destination], CancellationToken.None);
     }
 
-    public async Task DeleteAsync(Guid serverId, string relativePath, CancellationToken cancellationToken)
+    public async Task<DeletePreviewDto> PreviewDeleteAsync(Guid serverId, string relativePath, CancellationToken token)
     {
-        if (string.IsNullOrWhiteSpace(relativePath)) throw PanelProblems.Validation("The server root cannot be deleted through the file manager.");
-        using var mutation = await AcquireMutationAsync(serverId, cancellationToken);
+        using var mutation = await AcquireMutationAsync(serverId, token);
+        return await InspectDeletionAsync(mutation, relativePath, token);
+    }
+
+    // Hash only the selected subtree, with stable ordering and unambiguous record boundaries.
+    private async Task<DeletePreviewDto> InspectDeletionAsync(MutationLease mutation, string relativePath, CancellationToken token)
+    {
         var path = resolver.Resolve(mutation.Root, relativePath, false);
+        var relative = resolver.Relative(mutation.Root, path);
+        if (relative == ".") throw PanelProblems.Validation("The server root cannot be deleted through the file manager.");
         RejectProtectedGatePath(mutation, path);
         RejectProtectedContainer(mutation, path);
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var pending = new Stack<string>();
+        pending.Push(path);
+        long size = 0;
+        var files = 0;
+        var modified = File.GetLastWriteTimeUtc(path);
+        while (pending.TryPop(out var entry))
+        {
+            token.ThrowIfCancellationRequested();
+            var attributes = File.GetAttributes(entry);
+            if (attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw PanelProblems.Validation("Cannot confirm a deletion containing symbolic links.");
+            var directory = attributes.HasFlag(FileAttributes.Directory);
+            var name = resolver.Relative(mutation.Root, entry);
+            var timestamp = File.GetLastWriteTimeUtc(entry);
+            string? content = null;
+            if (directory)
+            {
+                foreach (var child in Directory.EnumerateFileSystemEntries(entry).Order(StringComparer.Ordinal))
+                    pending.Push(child);
+            }
+            else
+            {
+                var snapshot = await DescribeAsync(mutation.Root, entry, token);
+                content = snapshot.Revision;
+                size += snapshot.Size;
+                files++;
+            }
+            digest.AppendData(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { name, timestamp, content }));
+        }
+        return new(relative, Directory.Exists(path), size, files, modified, Convert.ToHexString(digest.GetHashAndReset()));
+    }
+
+    public async Task DeleteAsync(Guid serverId, string relativePath, CancellationToken cancellationToken, string? expectedRevision = null)
+    {
+        using var mutation = await AcquireMutationAsync(serverId, cancellationToken);
+        var current = await InspectDeletionAsync(mutation, relativePath, cancellationToken);
+        if (current.Revision != expectedRevision)
+            throw PanelProblems.Conflict("FILE_REVISION_CONFLICT", "Deletion needs a fresh confirmation. Review the current contents before deleting.");
+        var path = resolver.Resolve(mutation.Root, current.Path, false);
         if (File.Exists(path)) File.Delete(path);
         else if (Directory.Exists(path)) Directory.Delete(path, true);
         else throw PanelProblems.NotFound("Path");
         if (permissions is not null && path == mutation.Velocity?.ConfigPath)
             await permissions.NormalizeMutationAsync(serverId, path, CancellationToken.None);
-    }
-
-    public async Task ExtractAsync(Guid serverId, string archiveRelative, string destinationRelative, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(archiveRelative) || destinationRelative is null) throw PanelProblems.Validation("Archive and destination paths are required.");
-        using var mutation = await AcquireMutationAsync(serverId, cancellationToken);
-        var root = mutation.Root;
-        var archivePath = resolver.Resolve(root, archiveRelative, false);
-        RejectProtectedGatePath(mutation, archivePath);
-        var destination = resolver.Resolve(root, destinationRelative);
-        RejectProtectedGatePath(mutation, destination);
-        if (!File.Exists(archivePath)) throw PanelProblems.NotFound("Archive");
-        var stage = Path.Combine(paths.Staging, $"extract-{serverId:N}-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(stage);
-        try
-        {
-            using var archive = ZipFile.OpenRead(archivePath);
-            if (archive.Entries.Count > options.Value.MaxArchiveEntries) throw new PanelException(400, "ZIP_LIMIT_EXCEEDED", "The archive contains too many entries.");
-            long declared = 0;
-            foreach (var entry in archive.Entries)
-            {
-                if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
-                    throw new PanelException(400, "PATH_OUTSIDE_SERVER", "Archives containing symbolic links are rejected.");
-                declared = checked(declared + entry.Length);
-                if (declared > options.Value.MaxExtractedBytes || entry.CompressedLength > 0 && entry.Length > Math.Max(100L * entry.CompressedLength, 100L * 1024 * 1024))
-                    throw new PanelException(400, "ZIP_LIMIT_EXCEEDED", "The archive expands beyond the safe extraction limit.");
-                _ = resolver.Resolve(stage, entry.FullName.Replace('/', Path.DirectorySeparatorChar));
-            }
-            long actual = 0;
-            foreach (var entry in archive.Entries)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var output = resolver.Resolve(stage, entry.FullName.Replace('/', Path.DirectorySeparatorChar));
-                if (entry.FullName.EndsWith('/')) { Directory.CreateDirectory(output); continue; }
-                Directory.CreateDirectory(Path.GetDirectoryName(output)!);
-                await using var source = entry.Open();
-                await using var target = new FileStream(output, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, true);
-                actual = await CopyWithLimitAsync(source, target, actual, options.Value.MaxExtractedBytes, cancellationToken);
-            }
-            if (mutation.IsGate || mutation.Velocity is not null) ValidateProtectedActivation(mutation, stage, destination);
-            ValidateActivation(stage, destination);
-            var changedPaths = Directory.EnumerateFileSystemEntries(stage, "*", SearchOption.AllDirectories)
-                .Select(path => Path.Combine(destination, Path.GetRelativePath(stage, path)))
-                .Append(destination)
-                .ToArray();
-            if (!Directory.Exists(destination)) Directory.Move(stage, destination);
-            else ActivateDirectory(stage, destination);
-            if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, changedPaths, CancellationToken.None);
-        }
-        catch (Exception exception) when (exception is InvalidDataException or NotSupportedException)
-        {
-            throw PanelProblems.Validation("The archive is not a valid ZIP file.");
-        }
-        finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
-    }
-
-    private static Task<long> CopyWithLimitAsync(Stream source, Stream target, long total, long limit, CancellationToken cancellationToken) =>
-        ArchiveIO.CopyWithLimitAsync(source, target, total, limit,
-            () => new PanelException(400, "ZIP_LIMIT_EXCEEDED", "The archive expands beyond the safe extraction limit."),
-            cancellationToken);
-
-    private static void ActivateDirectory(string source, string destination)
-    {
-        if (Directory.Exists(destination) && (File.GetAttributes(destination) & FileAttributes.ReparsePoint) != 0)
-            throw new PanelException(400, "PATH_OUTSIDE_SERVER", "Extraction cannot merge through a symbolic link.");
-        Directory.CreateDirectory(destination);
-        foreach (var file in Directory.EnumerateFiles(source)) File.Move(file, Path.Combine(destination, Path.GetFileName(file)), true);
-        foreach (var directory in Directory.EnumerateDirectories(source))
-        {
-            var target = Path.Combine(destination, Path.GetFileName(directory));
-            if (Directory.Exists(target))
-            {
-                if ((File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0)
-                    throw new PanelException(400, "PATH_OUTSIDE_SERVER", "Extraction cannot merge through a symbolic link.");
-                ActivateDirectory(directory, target); Directory.Delete(directory);
-            }
-            else Directory.Move(directory, target);
-        }
     }
 
     private static void ValidateActivation(string source, string destination)
@@ -322,6 +292,7 @@ public sealed class FileManagerService(
                 ?? throw PanelProblems.NotFound("Server");
             var processRunning = processStatus.IsRunning(serverId);
             var stateMatchesProcess = ServerLifecycle.IsStable(server.State, processRunning);
+            if (server.RecoveryRequired) throw PanelProblems.Conflict("RECOVERY_REQUIRED", "Complete server recovery before changing files.");
             if (!stateMatchesProcess)
                 throw PanelProblems.Conflict("SERVER_BUSY", "Files cannot be changed while the server is changing state.");
 
@@ -342,15 +313,24 @@ public sealed class FileManagerService(
         {
             var relative = Path.GetRelativePath(source, entry);
             var target = Path.GetFullPath(Path.Combine(destination, relative));
-            RejectProtected(mutation.Root, mutation.IsGate, mutation.Velocity, target);
+            RejectProtectedGatePath(mutation, target);
         }
     }
 
     private static void RejectProtectedGatePath(ServerFileAccess access, string path) =>
         RejectProtected(access.Root, access.IsGate, access.Velocity, path);
 
-    private static void RejectProtectedGatePath(MutationLease mutation, string path) =>
+    // The properties editor owns the port, advertised route and restart invariants.
+    private static bool ManagedPropertyFile(string root, string path, bool gate, VelocitySecretScope? velocity) =>
+        !gate && velocity is null && string.Equals(Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar)[0],
+            "server.properties", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    private static void RejectProtectedGatePath(MutationLease mutation, string path)
+    {
         RejectProtected(mutation.Root, mutation.IsGate, mutation.Velocity, path);
+        if (ManagedPropertyFile(mutation.Root, path, mutation.IsGate, mutation.Velocity))
+            throw PanelProblems.Conflict("MANAGED_CONFIGURATION", "Change server.properties in the Properties editor to keep ports and restart status consistent.");
+    }
 
     private static void RejectProtected(string root, bool isGate, VelocitySecretScope? velocity, string path)
     {

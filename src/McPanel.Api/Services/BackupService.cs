@@ -29,12 +29,14 @@ public sealed partial class BackupService(
 
     public async Task<IReadOnlyList<BackupDto>> ListAsync(Guid serverId, CancellationToken cancellationToken)
     {
-        await EnsureServerAsync(serverId, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        await db.RequireServerKindAsync(serverId, cancellationToken);
         var rows = await db.Backups.AsNoTracking().Where(x => x.ServerId == serverId).OrderByDescending(x => x.CreatedAt)
             .ToListAsync(cancellationToken);
+        var (protectedId, cleanup) = RetentionPlan(serverId, rows);
         return rows.Select(x => new BackupDto(x.Id, x.FileName, x.Size, x.CreatedAt, x.Reason, x.State, x.Pinned, x.VerifiedAt,
-            BackupExclusions.ReadOrEmpty(x.ExcludedPathsJson))).ToList();
+            BackupExclusions.ReadOrEmpty(x.ExcludedPathsJson), File.Exists(Path.Combine(paths.ServerBackups(serverId), x.FileName)),
+            x.Id == protectedId, cleanup.Contains(x.Id))).ToList();
     }
 
     public async Task<BackupSettingsDto> GetSettingsAsync(Guid serverId, CancellationToken cancellationToken)
@@ -42,8 +44,12 @@ public sealed partial class BackupService(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var json = await db.Servers.AsNoTracking().Where(x => x.Id == serverId).Select(x => new { x.BackupExclusionsJson })
             .SingleOrDefaultAsync(cancellationToken) ?? throw PanelProblems.NotFound("Server");
-        return new BackupSettingsDto(BackupExclusions.ReadOrEmpty(json.BackupExclusionsJson));
+        return Settings(json.BackupExclusionsJson);
     }
+
+    private BackupSettingsDto Settings(string? json) => new(BackupExclusions.ReadOrEmpty(json),
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(json ?? "[]"))),
+        Math.Max(1, options.Value.BackupRetentionCount), Math.Max(1, options.Value.BackupRetentionDays), Math.Max(0, options.Value.BackupRetentionBytes));
 
     // Not under the server lock: a running backup already read its list, and the next capture reads the new one.
     public async Task<BackupSettingsDto> SaveSettingsAsync(Guid serverId, SaveBackupSettingsRequest request, CancellationToken cancellationToken)
@@ -58,22 +64,35 @@ public sealed partial class BackupService(
             { throw new PanelException(400, "BACKUP_EXCLUSION_INVALID", $"“{path}” is or passes through a symbolic link. Exclude a real file or folder."); }
         }
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(request.Revision))
+            throw new PanelException(428, "BACKUP_REVISION_REQUIRED", "Reload the current backup exclusions before saving.");
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var server = await db.Servers.FindAsync([serverId], cancellationToken) ?? throw PanelProblems.NotFound("Server");
+        if (Settings(server.BackupExclusionsJson).Revision != request.Revision)
+            throw PanelProblems.Conflict("BACKUP_EXCLUSIONS_CHANGED", "Another administrator changed backup exclusions. Review the latest paths and try again.");
         server.BackupExclusionsJson = BackupExclusions.Write(excluded);
         server.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(cancellationToken);
-        return new BackupSettingsDto(excluded);
+        await transaction.CommitAsync(cancellationToken);
+        return Settings(server.BackupExclusionsJson);
     }
 
-    public async Task<JobDto> QueueCreateAsync(Guid serverId, string reason, CancellationToken cancellationToken)
+    public async Task<JobDto> QueueCreateAsync(Guid serverId, string reason, CancellationToken cancellationToken, string? clientRequestId = null)
     {
         using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
-        await EnsureCreateAllowedAsync(serverId, cancellationToken);
-        return await operations.EnqueueAsync("Backup", serverId, (_, jobId, token) => CreateAsync(serverId, jobId, reason, token), cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(new { reason }));
+        var input = JsonSerializer.Serialize(new { reason });
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        if (!string.IsNullOrWhiteSpace(clientRequestId) &&
+            await OperationQueue.ExistingRequestAsync(db, clientRequestId.Trim(), "Backup", serverId, input, cancellationToken) is { } existing)
+            return existing;
+        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken) ?? throw PanelProblems.NotFound("Server");
+        EnsureCreateAllowed(server.State, supervisor.IsRunning(serverId));
+        return await operations.EnqueueAsync("Backup", serverId, (_, jobId, token) => CreateAsync(serverId, jobId, reason, token),
+            cancellationToken, clientRequestId, inputJson: input);
     }
 
-    public Task<JobDto> QueueRestoreAsync(Guid serverId, Guid backupId, CancellationToken cancellationToken) =>
-        operations.EnqueueAsync("Restore", serverId, (_, jobId, token) => RestoreAsync(serverId, backupId, jobId, token), cancellationToken, inputJson: System.Text.Json.JsonSerializer.Serialize(new { backupId }));
+    public Task<JobDto> QueueRestoreAsync(Guid serverId, Guid backupId, CancellationToken cancellationToken, string? clientRequestId = null) =>
+        operations.EnqueueAsync("Restore", serverId, (_, jobId, token) => RestoreAsync(serverId, backupId, jobId, token), cancellationToken, clientRequestId, inputJson: System.Text.Json.JsonSerializer.Serialize(new { backupId }));
 
     public async Task RunScheduledAsync(Guid serverId, CancellationToken cancellationToken)
     {
@@ -137,7 +156,7 @@ public sealed partial class BackupService(
     /// so exported archives always stay complete.
     /// </param>
     internal async Task<BackupEntity> CreateLockedAsync(Guid serverId, Guid jobId, string reason, CancellationToken cancellationToken,
-        IReadOnlyCollection<string>? excludedPaths = null)
+        IReadOnlyCollection<string>? excludedPaths = null, long? reservedSourceBytes = null, bool pin = false)
     {
         var excluded = new HashSet<string>(BackupExclusions.Normalize(excludedPaths ?? []), StringComparer.Ordinal);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
@@ -152,7 +171,13 @@ public sealed partial class BackupService(
         var modpackMeasured = ArchiveIO.Measure(paths.ServerModpack(serverId));
         if (measured.Bytes > options.Value.MaxBackupBytes || measured.Entries > options.Value.MaxBackupEntries)
             throw new PanelException(409, "BACKUP_LIMIT_EXCEEDED", "The server exceeds the configured trusted backup limits.");
-        using var diskReservation = ArchiveIO.ReserveSpace(paths.Data, checked((measured.Bytes + modpackMeasured.Bytes) * 2 + 16 * 1024 * 1024), options.Value.ReservedDiskBytes);
+        var sourceBytes = checked(measured.Bytes + modpackMeasured.Bytes);
+        // Export already reserved staging, backup and final archive. Recheck under the
+        // instance lock and require a new estimate if the input has grown substantially.
+        if (reservedSourceBytes is { } budget && sourceBytes > budget)
+            throw PanelProblems.Conflict("EXPORT_CHANGED", "The instance grew during export planning. Refresh the storage estimate and retry.");
+        using var diskReservation = reservedSourceBytes.HasValue ? null :
+            ArchiveIO.ReserveSpace(paths.Data, ArchiveBudget.Backup(sourceBytes), options.Value.ReservedDiskBytes);
         var capturedAt = DateTimeOffset.UtcNow;
         var id = Guid.NewGuid();
         var stage = Path.Combine(paths.Staging, $"backup-{serverId:N}-{id:N}");
@@ -270,9 +295,12 @@ public sealed partial class BackupService(
                     ExcludedPathsJson = BackupExclusions.Write(excluded.Order(StringComparer.Ordinal).ToArray()),
                     Sha256 = await ArchiveIO.Sha256Async(destination, cancellationToken),
                     VerifiedAt = DateTimeOffset.UtcNow,
-                    Pinned = reason.Contains("restore", StringComparison.OrdinalIgnoreCase)
+                    Pinned = pin || reason.Contains("restore", StringComparison.OrdinalIgnoreCase)
                 };
-                db.Backups.Add(backup); await db.SaveChangesAsync(cancellationToken);
+                var sourceJob = await db.Jobs.SingleOrDefaultAsync(j => j.Id == jobId && (j.Type == "Backup" || j.Type == "ModpackRepair") && j.ServerId == serverId, cancellationToken);
+                if (sourceJob != null) sourceJob.ResultBackupId = backup.Id;
+                db.Backups.Add(backup);
+                await db.SaveChangesAsync(cancellationToken);
                 committed = true;
                 try { await console.AppendAsync(serverId, "system", $"Backup {fileName} completed.", cancellationToken); }
                 catch (Exception exception) { logger?.LogWarning(exception, "Backup committed; console logging failed"); }
@@ -308,6 +336,7 @@ public sealed partial class BackupService(
         var server = await db.Servers.FindAsync([serverId], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         if (server.State != ServerState.Stopped || supervisor.IsRunning(serverId)) throw PanelProblems.Conflict("SERVER_NOT_STOPPED", "Stop the server before restoring a backup.");
         var backup = await db.Backups.AsNoTracking().SingleOrDefaultAsync(x => x.ServerId == serverId && x.Id == backupId, cancellationToken) ?? throw PanelProblems.NotFound("Backup");
+        if (server.RecoveryRequired) throw PanelProblems.Conflict("RECOVERY_REQUIRED", "Resolve the recovery incident before restoring.");
         var backupMetadata = ReadSoftwareMetadata(backup);
         // The paths this capture left out keep their live content, whatever the instance's settings say now.
         var excluded = ReadExcludedPaths(backup);
@@ -382,8 +411,7 @@ public sealed partial class BackupService(
                 }
                 catch (Exception rollbackException)
                 {
-                    server.RequireRecovery("Interrupted recovery could not restore the original files. Recovery artifacts have been preserved.");
-                    server.ProcessId = null;
+                    ServerLifecycle.RollbackFailed(server);
                     try { await db.SaveChangesAsync(CancellationToken.None); } catch { }
                     throw new AggregateException(
                         "The backup restore failed and the original server could not be fully recovered.",
@@ -491,20 +519,7 @@ public sealed partial class BackupService(
                 if (serverId is { } id)
                 {
                     unrecovered.Add(id);
-                    try
-                    {
-                        var server = await state.Servers.SingleOrDefaultAsync(
-                            entity => entity.Id == id, cancellationToken);
-                        if (server is not null)
-                        {
-                            server.RequireRecovery("Interrupted recovery could not restore the original files. Recovery artifacts have been preserved.");
-                            server.ProcessId = null;
-                            server.UpdatedAt = DateTimeOffset.UtcNow;
-                            await state.SaveChangesAsync(cancellationToken);
-                        }
-                    }
-                    catch (Exception stateException) when (stateException is not OperationCanceledException)
-                    { logger?.LogError(stateException, "Could not block server {ServerId} after backup restore recovery failed", id); }
+                    await ServerLifecycle.BlockAfterRollbackFailureAsync(state, id, logger, cancellationToken);
                 }
                 logger?.LogError(exception,
                     "Could not recover backup restore journal {Journal}; preserving it for recovery", journal);
@@ -834,22 +849,9 @@ public sealed partial class BackupService(
         }
     }
 
-    private async Task EnsureServerAsync(Guid id, CancellationToken cancellationToken)
-    {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        if (!await db.Servers.AnyAsync(x => x.Id == id, cancellationToken)) throw PanelProblems.NotFound("Server");
-    }
-
-    private async Task EnsureCreateAllowedAsync(Guid id, CancellationToken cancellationToken)
-    {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Server");
-        EnsureCreateAllowed(server.State, supervisor.IsRunning(id));
-    }
-
     private static void EnsureCreateAllowed(ServerState state, bool processRunning)
     {
-        if ((state == ServerState.Running && processRunning) || (state == ServerState.Stopped && !processRunning)) return;
+        if (ServerLifecycle.IsRunningOrStopped(state, processRunning)) return;
         throw PanelProblems.Conflict("SERVER_BUSY", "The server cannot be backed up in its current state.");
     }
 

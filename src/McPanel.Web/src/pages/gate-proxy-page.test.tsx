@@ -1,13 +1,13 @@
-import { screen, waitFor } from "@testing-library/react"
+import { act,fireEvent,screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import { defaultGateClassicConfiguration } from "@/lib/contracts"
 import { GateProxyPage } from "@/pages/gate-proxy-page"
-import { makeGateStatus, makeServer, renderRoute } from "@/test-helpers"
+import {makeGateStatus, makeServer, renderRoute, renderDataRoute} from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({ api: {
-  gateVersions: vi.fn(), gate: vi.fn(), server: vi.fn(), updateGate: vi.fn(), saveGate: vi.fn(),
+  servers:vi.fn().mockResolvedValue([]),job:vi.fn(),gateVersions: vi.fn(), gate: vi.fn(), server: vi.fn(), updateGate: vi.fn(), saveGate: vi.fn(),
   revealGateSecret: vi.fn(), generateGateSecret: vi.fn(),
   checkGateBackends: vi.fn(),
 } }))
@@ -26,6 +26,74 @@ describe("GateProxyPage", () => {
     mockedApi.generateGateSecret.mockResolvedValue({ secret: "generated-secret", generatedAt: "2026-08-08T00:00:00Z" })
   })
 
+  it("rebases untouched fields, resolves an overlapping listener and guards a server switch",async()=>{
+    const user=userEvent.setup()
+    const {client,router}=renderDataRoute("/servers/gate-1/gate",[
+      {path:"/servers/:serverId/gate",element:<GateProxyPage/>},{path:"/servers/:id",element:<p>Another server</p>},
+    ])
+    const port=await screen.findByRole("spinbutton",{name:"Listener port"})
+    fireEvent.change(port,{target:{value:"25590"}})
+    const refreshed=makeGateStatus({configuration:{startOnBoot:true,revision:"other"}})
+    await act(async()=>{client.setQueryData(["gate","gate-1"],refreshed)})
+    await waitFor(()=>expect(screen.getByRole("switch",{name:"Start on boot"})).toBeChecked())
+    expect(port).toHaveValue(25590)
+    const concurrent=makeGateStatus({configuration:{startOnBoot:true,listenerPort:25601,revision:"remote"}})
+    await act(async()=>{client.setQueryData(["gate","gate-1"],concurrent)})
+    expect(await screen.findByRole("heading",{name:"Saved configuration changed"})).toBeVisible()
+    expect(screen.getByRole("button",{name:"Save settings"})).toBeDisabled()
+    expect(screen.getByText("25601")).toBeVisible()
+    await user.click(screen.getByRole("button",{name:"Keep my edit"}))
+    await user.click(screen.getByRole("tab",{name:"Players"}))
+    expect(router.state.location.search).toBe("?tab=players")
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    await act(async()=>{await router.navigate("/servers/another")})
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("Discard unsaved changes?")
+    await user.click(screen.getByRole("button",{name:"Keep editing"}))
+    await user.click(screen.getByRole("button",{name:"Save settings"}))
+    await waitFor(()=>expect(mockedApi.saveGate).toHaveBeenCalledWith("gate-1",expect.objectContaining({listenerPort:25590,startOnBoot:true,expectedRevision:"remote"})))
+  })
+  it("retains a new edit made while another listener value was being saved",async()=>{
+    const user=userEvent.setup()
+    let resolve!:(value:typeof status)=>void
+    mockedApi.saveGate.mockImplementationOnce(()=>new Promise(done=>{resolve=done}))
+    renderPage()
+    const port=await screen.findByRole("spinbutton",{name:"Listener port"})
+    fireEvent.change(port,{target:{value:"25590"}})
+    await user.click(screen.getByRole("button",{name:"Save settings"}))
+    fireEvent.change(port,{target:{value:"25591"}})
+    await act(async()=>resolve(makeGateStatus({configuration:{listenerPort:25590,revision:"saved"}})))
+    expect(port).toHaveValue(25591)
+    expect(screen.queryByText("Saved configuration changed")).not.toBeInTheDocument()
+    await user.click(screen.getByRole("button",{name:"Save settings"}))
+    await waitFor(()=>expect(mockedApi.saveGate).toHaveBeenLastCalledWith("gate-1",expect.objectContaining({listenerPort:25591,expectedRevision:"saved"})))
+  })
+  it("finds invalid override JSON from a different tab and expands its advanced section",async()=>{
+    const user=userEvent.setup()
+    mockedApi.gate.mockResolvedValue(makeGateStatus({configuration:{classic:{...defaultGateClassicConfiguration,bedrockEnabled:true}}}))
+    renderPage()
+    await user.click(await screen.findByRole("tab",{name:"Compatibility"}))
+    await user.click(screen.getByRole("button",{name:"Show bedrock overrides"}))
+    fireEvent.change(screen.getByRole("textbox",{name:"Geyser config overrides"}),{target:{value:"{"}})
+    await user.click(screen.getByRole("tab",{name:"Maintenance"}))
+    expect(screen.getByRole("button",{name:"Save settings"})).toBeDisabled()
+    await user.click(screen.getByRole("button",{name:"Review first field"}))
+    const json=screen.getByRole("textbox",{name:"Geyser config overrides"})
+    expect(json).toHaveFocus()
+    expect(json).toHaveAttribute("aria-invalid","true")
+    fireEvent.change(json,{target:{value:"{}"}})
+    expect(screen.getByRole("button",{name:"Save settings"})).toBeDisabled()
+    fireEvent.change(json,{target:{value:'{"debug-mode":true}'}})
+    expect(screen.getByRole("button",{name:"Save settings"})).toBeEnabled()
+  })
+  it("distinguishes the installed release, effective version and unhealthy control check",async()=>{
+    mockedApi.gate.mockResolvedValue(makeGateStatus({runtime:{...status.runtime,state:"Running",effectiveVersion:"0.70.0",listenerReady:true,controlReady:false}}))
+    renderPage()
+    await userEvent.click(await screen.findByRole("tab",{name:"Maintenance"}))
+    expect(screen.getByText("Installed · 0.71.1")).toBeVisible()
+    expect(screen.getByText("Running · 0.70.0")).toBeVisible()
+    expect(screen.getByText("TCP 25565 · Open")).toBeVisible()
+    expect(screen.getByText("Control API · Unavailable")).toBeVisible()
+  })
   it("keeps backend management off the settings page and removes acknowledgement checkboxes", async () => {
     renderPage()
 
@@ -37,6 +105,7 @@ describe("GateProxyPage", () => {
   })
 
   it("queues the selected Gate version after confirmation", async () => {
+    mockedApi.job.mockResolvedValue({id:"version-job",type:"GateUpdate",state:"Completed",progress:100})
     mockedApi.updateGate.mockResolvedValue({ id: "version-job", type: "GateUpdate", state: "Queued", progress: 0 })
     const user = userEvent.setup()
     renderPage()
@@ -47,6 +116,7 @@ describe("GateProxyPage", () => {
     expect(await screen.findByRole("alertdialog")).toHaveTextContent("Install Gate 0.72.6?")
     await user.click(screen.getByRole("button", { name: "Queue version change" }))
     await waitFor(() => expect(mockedApi.updateGate).toHaveBeenCalledWith("gate-1", true, "0.72.6"))
+    expect(await screen.findByRole("link",{name:"View version job"})).toHaveAttribute("href","/activity?job=version-job")
   })
 
   it("checks proposed forwarding settings before they are saved", async () => {
@@ -54,7 +124,7 @@ describe("GateProxyPage", () => {
     renderPage()
     await user.click(await screen.findByRole("tab", { name: "Players" }))
     await user.click(screen.getByRole("button", { name: "Legacy" }))
-    await waitFor(() => expect(mockedApi.checkGateBackends).toHaveBeenCalledWith("gate-1", expect.objectContaining({ mode: "Classic", classicForwardingMode: "Legacy" })))
+    await waitFor(() => expect(mockedApi.checkGateBackends).toHaveBeenCalledWith("gate-1", expect.objectContaining({ mode: "Classic", classicForwardingMode: "Legacy" }), expect.any(AbortSignal)))
     expect(mockedApi.saveGate).not.toHaveBeenCalled()
   })
 
@@ -95,6 +165,9 @@ describe("GateProxyPage", () => {
 
     await waitFor(() => expect(mockedApi.generateGateSecret).toHaveBeenCalledWith("gate-1", "velocity", false))
     expect(await screen.findByDisplayValue("generated-secret")).toBeVisible()
+    await user.click(screen.getByText("BungeeGuard"))
+    expect(screen.queryByDisplayValue("generated-secret")).not.toBeInTheDocument()
+    expect(screen.getByText("BungeeGuard secret")).toBeVisible()
   })
 
   it("confirms before replacing an existing forwarding secret", async () => {
@@ -113,7 +186,11 @@ describe("GateProxyPage", () => {
   it("saves proxy settings without changing backend membership", async () => {
     const user = userEvent.setup()
     renderPage()
-    await user.click(await screen.findByRole("button", { name: "Save settings" }))
+    const button = await screen.findByRole("button", { name: "Save settings" })
+    expect(button).toBeDisabled()
+    fireEvent.change(screen.getByRole("spinbutton",{name:"RAM limit (MiB)"}),{target:{value:"1024"}})
+    expect(button).toBeEnabled()
+    await user.click(button)
     await waitFor(() => expect(mockedApi.saveGate).toHaveBeenCalledWith("gate-1", expect.objectContaining({ backendServerIds: ["server-1"], externalBackends: [], classic: defaultGateClassicConfiguration })))
   })
 
@@ -212,6 +289,7 @@ describe("GateProxyPage", () => {
     const user = userEvent.setup()
     renderPage()
     await user.click(await screen.findByRole("tab", { name: "Network" }))
+    fireEvent.change(screen.getByRole("textbox",{name:"Connection timeout"}),{target:{value:"8s"}})
     await user.click(screen.getByRole("button", { name: "Save settings" }))
     await waitFor(() => expect(mockedApi.saveGate).toHaveBeenCalled())
     expect(screen.getByRole("tab", { name: "Network" })).toHaveAttribute("aria-selected", "true")

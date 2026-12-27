@@ -8,7 +8,7 @@ import { Toggle } from "@cloudflare/kumo/primitives/toggle"
 import { ToggleGroup } from "@cloudflare/kumo/primitives/toggle-group"
 
 /** An info button that explains a setting on hover or focus. */
-export function HelpTooltip({ label, children }: { label: string; children: ReactNode }) {
+function HelpTooltip({ label, children }: { label: string; children: ReactNode }) {
   return <Tooltip
     side="right"
     content={<span className="block max-w-xs text-pretty">{children}</span>}
@@ -127,24 +127,25 @@ export function ChoiceCards<T extends string>({ value, onValueChange, options, c
     >
       {options.map((option, index) => {
         const descriptionId = `${baseId}-${index}`
+        const selected=option.value===value
         return (
-          <Toggle
-            key={option.value}
-            value={option.value}
-            disabled={option.disabled}
-            aria-label={option.title}
-            aria-describedby={option.description ? descriptionId : undefined}
-            className={cn(
-              "group relative flex min-h-16 cursor-pointer flex-col items-start gap-1 rounded-lg bg-kumo-base px-3.5 py-3 text-left ring ring-kumo-line transition-[box-shadow,background-color]",
-              "hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none",
-              "data-[pressed]:bg-kumo-base data-[pressed]:ring-2 data-[pressed]:ring-kumo-brand",
-              "data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50",
-            )}
-          >
-            <span className="flex items-center gap-2 pr-6 text-base font-medium text-kumo-default">{option.icon}{option.title}</span>
+          <div key={option.value} className={cn(
+            "relative flex min-h-16 min-w-0 flex-col items-start gap-1 rounded-lg bg-kumo-base px-3.5 py-3 text-left ring ring-kumo-line transition-[box-shadow,background-color]",
+            "has-focus-visible:ring-2 has-focus-visible:ring-kumo-brand",
+            selected && "ring-2 ring-kumo-brand",
+            option.disabled ? "opacity-50" : "hover:bg-kumo-tint",
+          )}>
+            <Toggle
+              value={option.value}
+              disabled={option.disabled}
+              aria-describedby={option.description ? descriptionId : undefined}
+              className="flex cursor-pointer items-center gap-2 pr-6 text-left text-base font-medium text-kumo-default after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none data-[disabled]:cursor-not-allowed"
+            >
+              {option.icon}{option.title}
+            </Toggle>
             {option.description && <span id={descriptionId} className="text-sm text-pretty text-kumo-subtle">{option.description}</span>}
-            <CircleCheckFilledIcon size={20} aria-hidden="true" className="absolute top-3 right-3 text-(--color-kumo-brand) opacity-0 transition-opacity group-data-[pressed]:opacity-100" />
-          </Toggle>
+            {selected&&<CircleCheckFilledIcon size={20} aria-hidden="true" className="pointer-events-none absolute top-3 right-3 text-(--color-kumo-brand)" />}
+          </div>
         )
       })}
     </ToggleGroup>

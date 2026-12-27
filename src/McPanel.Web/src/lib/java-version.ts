@@ -1,6 +1,10 @@
 import type { CatalogDto, JavaRuntimeDto, ServerKind } from "@/lib/contracts"
 
-export function recommendedJavaMajor(version: string, kind?: ServerKind, velocityJava?: Record<string, number> | null) {
+export function recommendedJavaMajor(
+  version: string,
+  kind?: ServerKind,
+  velocityJava?: Record<string, number> | null
+) {
   // Velocity versions are not Minecraft versions; Fill publishes each one's minimum Java.
   if (kind === "Velocity") return velocityJava?.[version] ?? 17
   const match = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(version)
@@ -29,23 +33,88 @@ export function catalogVersions(catalog: CatalogDto | undefined, kind: ServerKin
   return catalog[kind.toLowerCase() as "vanilla" | "paper" | "fabric" | "forge"]
 }
 
-export function catalogBuilds(catalog: CatalogDto | undefined, kind: ServerKind, version: string, experimental = true) {
-  const builds = kind === "Paper" ? (catalog?.paperBuilds[version] ?? [])
-    : kind === "Velocity" ? (catalog?.velocityBuilds?.[version] ?? []) : []
-  return experimental ? builds : builds.filter((build) => !build.experimental)
+export type BuildSelection = { build?: string; loaderVersion?: string; installerVersion?: string }
+type BuildField = {
+  key: keyof BuildSelection
+  label: string
+  placeholder?: string
+  choices: { value: string; label: string }[]
 }
 
-export function catalogLoaderBuilds(catalog: CatalogDto | undefined, kind: ServerKind, version: string, experimental = true) {
-  const builds = kind === "Forge" ? (catalog?.forgeBuilds[version] ?? [])
-    : kind === "NeoForge" ? (catalog?.neoForgeBuilds[version] ?? []) : []
-  return experimental ? builds : builds.filter((build) => !build.experimental)
+// Select only the active distribution's fields. The UI and request use the same resolved values.
+export function resolveBuild(
+  catalog: CatalogDto | undefined,
+  kind: ServerKind,
+  version: string,
+  selected: BuildSelection,
+  { creating = false, experimental = true } = {}
+) {
+  const fields: BuildField[] = []
+  const channel = (value: string, item: { channel: string; experimental: boolean }) => ({
+    value,
+    label: `${value} · ${item.channel}${creating && item.experimental ? " (experimental)" : ""}`,
+  })
+  const visible = (item: { experimental: boolean }) => experimental || !item.experimental
+
+  if (kind === "Paper" || kind === "Velocity") {
+    const builds = kind === "Paper" ? catalog?.paperBuilds[version] : catalog?.velocityBuilds?.[version]
+    const choices = (builds ?? []).filter(visible).map((item) => channel(item.id, item))
+    fields.push({ key: "build", label: `${kind} build`, choices })
+  } else if (kind === "Forge" || kind === "NeoForge") {
+    const loaders = kind === "Forge" ? catalog?.forgeBuilds[version] : catalog?.neoForgeBuilds[version]
+    fields.push({
+      key: "loaderVersion",
+      label: `${kind} ${creating ? "version" : "loader"}`,
+      placeholder: creating ? `Choose ${kind} version` : undefined,
+      choices: (loaders ?? []).filter(visible).map((item) => channel(item.version, item)),
+    })
+  } else if (kind === "Fabric") {
+    const choices = (items: CatalogDto["fabricLoaders"] = []) =>
+      items
+        .filter((item) => experimental || item.stable)
+        .map((item) => ({
+          value: item.version,
+          label: item.version + (creating && !item.stable ? " (unstable)" : ""),
+        }))
+    fields.push(
+      {
+        key: "loaderVersion",
+        label: "Fabric loader",
+        choices: choices(catalog?.fabricLoaders),
+        placeholder: creating ? "Choose loader" : undefined,
+      },
+      {
+        key: "installerVersion",
+        label: "Fabric installer",
+        choices: choices(catalog?.fabricInstallers),
+        placeholder: creating ? "Choose installer" : undefined,
+      }
+    )
+  }
+
+  const values: BuildSelection = {}
+  let stale = false
+  let ready = true
+  for (const { key, choices } of fields) {
+    const value = pickOrFirst(choices, selected[key], (item) => item.value)
+    if (selected[key] && selected[key] !== value) stale = true
+    // Paper and Velocity can resolve a default build when the catalog lists no builds.
+    if (!value && key === "build") continue
+    if (!value) ready = false
+    values[key] = value
+  }
+  return { values, ready, stale, fields }
 }
 
 export function compatibleJavaRuntimes(runtimes: JavaRuntimeDto[], kind: ServerKind, requiredJava: number) {
-  return runtimes.filter((runtime) => kind === "Forge" && requiredJava === 8
-    ? runtime.major === 8 : runtime.major >= requiredJava)
+  return runtimes.filter(
+    (runtime) =>
+      runtime.available !== false &&
+      (kind === "Forge" && requiredJava === 8 ? runtime.major === 8 : runtime.major >= requiredJava)
+  )
 }
 
-export function pickOrFirst<T>(items: readonly T[], selected: string, getKey: (item: T) => string) {
-  return items.some((item) => getKey(item) === selected) ? selected : (items[0] ? getKey(items[0]) : "")
+export function pickOrFirst<T>(items: readonly T[], selected: string | undefined, getKey: (item: T) => string) {
+  if (selected && items.some((item) => getKey(item) === selected)) return selected
+  return items.length ? getKey(items[0]) : ""
 }

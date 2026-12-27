@@ -7,7 +7,7 @@ import type { VelocityConfigurationDto } from "@/lib/contracts"
 import { VelocityBackendsPage } from "@/pages/velocity-backends-page"
 import { createTestQueryClient, makeServer, renderRoute } from "@/test-helpers"
 
-vi.mock("@/lib/api", () => ({ api: { velocity: vi.fn(), servers: vi.fn(), saveVelocity: vi.fn(), revealVelocitySecret: vi.fn(), generateVelocitySecret: vi.fn() } }))
+vi.mock("@/lib/api", () => ({ api: { checkVelocityBackends:vi.fn().mockResolvedValue([]),velocity: vi.fn(), servers: vi.fn(), saveVelocity: vi.fn(), revealVelocitySecret: vi.fn(), generateVelocitySecret: vi.fn() } }))
 const mockedApi = vi.mocked(api)
 const proxy = makeServer({ id: "proxy-1", name: "Edge", kind: "Velocity", version: "3.5.1", memoryMb: 1024 })
 const gate = makeServer({ id: "gate-1", name: "Other Gate", kind: "Gate", version: "0.71.1", port: 25570, memoryMb: 1024 })
@@ -126,7 +126,7 @@ describe("VelocityBackendsPage", () => {
     expect(screen.getByRole("button", { name: "Save configuration" })).toBeDisabled()
     await user.click(reload)
     expect(port).toHaveValue(25580)
-    expect(screen.getByRole("button", { name: "Save configuration" })).toBeEnabled()
+    expect(screen.getByRole("button", { name: "Save configuration" })).toBeDisabled()
   })
 
   it("renames and removes backends everywhere they are referenced", async () => {
@@ -142,6 +142,10 @@ describe("VelocityBackendsPage", () => {
     await user.type(name, "hub")
     await user.click(screen.getByRole("button", { name: "Move events up" }))
     await user.click(screen.getByRole("button", { name: "Remove events" }))
+    expect(screen.getByText(/events.example.com · dedicated rule removed/)).toBeVisible()
+    await user.click(screen.getByRole("combobox",{name:"Replacement default"}))
+    await user.click(await screen.findByRole("option",{name:"hub"}))
+    await user.click(screen.getByRole("button",{name:"Remove from draft"}))
     await user.click(screen.getByRole("button", { name: "Save configuration" }))
 
     await waitFor(() => expect(mockedApi.saveVelocity).toHaveBeenCalledWith("proxy-1", expect.objectContaining({
@@ -165,6 +169,26 @@ describe("VelocityBackendsPage", () => {
     await waitFor(() => expect(mockedApi.saveVelocity).toHaveBeenCalledWith("proxy-1", expect.objectContaining({
       try: ["home"], forcedHosts: [{ hostname: "h.example.com", servers: ["h", "home"] }],
     })))
+  })
+
+  it("recognizes local IPv6, previews a draft host and opens backend checks without leaking copied secrets",async()=>{
+    mockedApi.velocity.mockResolvedValue({...config,servers:[{name:"local",address:"[::1]:25566"}],try:["local"]})
+    mockedApi.checkVelocityBackends.mockResolvedValue([{serverId:lobby.id,serverName:"Survival World",backendKind:"Managed",
+      problems:["Wrong mode"],warnings:[],settings:[{file:"server.properties",setting:"online-mode",expectedValue:"false",currentValue:"true",status:"Problem",message:"Review player authentication"}]}])
+    const user=userEvent.setup()
+    renderPage()
+    expect(await screen.findByText(/Panel server Survival World/)).toBeVisible()
+    expect(await screen.findByRole("link",{name:"server.properties"})).toHaveAttribute("href","/servers/server-1/properties")
+    await user.click(screen.getByRole("button",{name:"Add backend"}))
+    await user.click(screen.getByRole("tab",{name:"Panel server"}))
+    expect(screen.getByText(/Every panel server is already a backend/)).toBeVisible()
+    await user.type(screen.getByRole("textbox",{name:"Sample hostname"}),"play.example")
+    expect(screen.getByText("1. local · [::1]:25566")).toBeVisible()
+    await user.click(screen.getByRole("button",{name:"Reveal"}))
+    expect(await screen.findByDisplayValue("abc123")).toBeVisible()
+    await user.click(screen.getByRole("button",{name:"Copy"}))
+    await waitFor(()=>expect(screen.queryByDisplayValue("abc123")).not.toBeInTheDocument())
+    expect(screen.getByLabelText("Forwarding secret value")).toHaveAttribute("type","password")
   })
 
   it("blocks saving invalid names and reveals the forwarding secret on request", async () => {

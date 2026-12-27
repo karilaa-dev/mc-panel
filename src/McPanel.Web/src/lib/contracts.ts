@@ -29,6 +29,9 @@ export interface JavaRuntimeDto {
   vendor: string
   architecture: string
   isCustom: boolean
+  verifiedAt?: string
+  available?: boolean
+  serverIds?: string[]
 }
 
 export interface ServerSummaryDto {
@@ -44,7 +47,37 @@ export interface ServerSummaryDto {
   maxPlayers: number
   cpuPercent: number
   javaMajor?: number | null
-  samples?: Array<{ cpu: number; memoryMb: number; players: number }> | null
+  playerCountKnown?: boolean
+  maxPlayersKnown?: boolean
+  runtimeMetricsKnown?: boolean
+  runtimeSampleTime?: string | null
+  playerSampleTime?: string | null
+  recoveryRequired?: boolean
+  recoveryReason?: string | null
+  javaRuntimeId?: string
+  activeJobId?: string | null
+  activeAction?:
+    | "start"
+    | "stop"
+    | "update"
+    | "restart"
+    | "backup"
+    | "restore"
+    | "serverexport"
+    | "modpackrepair"
+    | "gateupdate"
+    | null
+  requiredJavaMajor?: number
+  launchTarget?: string | null
+  inheritedAddress?: string | null
+  samples?: Array<{
+    cpu: number
+    memoryMb: number
+    players: number
+    time?: string
+    playerCountKnown?: boolean
+    runtimeMetricsKnown?: boolean
+  }> | null
   memoryUsedMb: number
   memoryPeakMb?: number
   swapUsedMb?: number
@@ -72,13 +105,14 @@ export interface IconLibraryItemDto {
 }
 
 export interface HostStatusDto {
+  cpuKnown?: boolean
   cpuPercent: number
   memoryUsedBytes: number
   memoryTotalBytes: number
   diskUsedBytes: number
   diskTotalBytes: number
   sampleTime: string
-  samples: Array<{ time: string; cpu: number; memory: number }>
+  samples: Array<{ time: string; cpu: number | null; memory: number | null }>
 }
 
 export interface SystemInfoDto {
@@ -95,6 +129,7 @@ export interface PanelSettingsDto {
 }
 
 export interface ServerPropertyDto {
+  suggestedValue?: string | null
   key: string
   value: string
   type: "boolean" | "integer" | "text"
@@ -105,11 +140,11 @@ export interface ServerPropertyDto {
   supportedRanges: PropertyVersionRangeDto[]
 }
 
-export type PropertyCompatibility = "Supported" | "IntroducedLater" | "RemovedBefore" | "UnknownVersion"
-export type PropertySection =
+type PropertyCompatibility = "Supported" | "IntroducedLater" | "RemovedBefore" | "UnknownVersion"
+type PropertySection =
   | "General" | "World" | "Gameplay" | "Players & permissions" | "Network & status"
   | "Security" | "Resource packs" | "Remote administration" | "Performance" | "Other"
-export interface PropertyVersionRangeDto { from: string; to?: string | null }
+interface PropertyVersionRangeDto { from: string; to?: string | null }
 export interface ServerPropertyDefinitionDto {
   key: string
   suggestedValue: string
@@ -127,6 +162,9 @@ export interface ServerPropertiesDto {
 }
 
 export interface RuntimeConfigurationDto {
+  revision?: string
+  presetArguments?: string[]
+  launchArguments?: string[]
   initialMemoryMb: number
   maximumMemoryMb: number
   totalMemoryMb: number
@@ -137,7 +175,23 @@ export interface RuntimeConfigurationDto {
   crashRecovery: boolean
 }
 
+export interface FileRevisionDto {
+  path: string
+  size: number
+  modifiedAt: string
+  revision: string
+}
+export interface ArchivePreviewDto {
+  destination: string
+  files: number
+  bytes: number
+  revision: string
+  replacements: FileRevisionDto[]
+}
+
 export interface FileEntryDto {
+  canEditText?: boolean
+  managedBy?: "properties" | null
   name: string
   path: string
   isDirectory: boolean
@@ -152,6 +206,7 @@ export interface PlayerDto {
   whitelisted: boolean
   operator: boolean
   banned: boolean
+  commandSent?: boolean
   inventoryAvailable?: boolean
   inventorySavedAt?: string | null
 }
@@ -307,7 +362,7 @@ interface GateConfigurationFields {
   externalBackends: GateExternalBackendDto[]
   classic: GateClassicConfigurationDto
 }
-export interface GateConfigurationDto extends GateConfigurationFields {
+interface GateConfigurationDto extends GateConfigurationFields {
   minimumMemoryMb?: number
   hasVelocitySecret: boolean
   hasBungeeGuardSecret: boolean
@@ -328,7 +383,7 @@ export interface GateBackendCheckDto {
   settings?: GateBackendSettingCheckDto[]
   runtimeNote?: string | null
 }
-export interface GateBackendSettingCheckDto {
+interface GateBackendSettingCheckDto {
   file: string
   setting: string
   currentValue: string
@@ -336,7 +391,7 @@ export interface GateBackendSettingCheckDto {
   status: "Passed" | "Problem" | "Warning" | "Unknown" | "Info"
   message: string
 }
-export interface GateRouteDto {
+interface GateRouteDto {
   serverId: string
   serverName: string
   backendAddress: string
@@ -347,6 +402,9 @@ export interface GateRouteDto {
   backendKind?: "Managed" | "External"
 }
 export interface GateStatusDto {
+  defaultHostname?: string | null
+  controlPort?: number | null
+  hostMemoryLimitMb?: number | null
   connectionProblems?: string[]
   serverId: string
   installation: { installed: boolean; version?: string | null; latestVersion?: string | null; updateAvailable: boolean }
@@ -357,6 +415,9 @@ export interface GateStatusDto {
     startedAt?: string | null
     activeConnections: number
     onlinePlayers: number
+    effectiveVersion?: string | null
+    listenerReady?: boolean | null
+    controlReady?: boolean | null
     lastError?: string | null
   }
   configuration: GateConfigurationDto
@@ -414,6 +475,9 @@ export interface PlayerInventoryBackupPreviewDto {
 }
 
 export interface BackupDto {
+  available?: boolean
+  retentionProtected?: boolean
+  cleanupCandidate?: boolean
   pinned?: boolean
   verifiedAt?: string
   id: string
@@ -426,19 +490,89 @@ export interface BackupDto {
   excludedPaths?: string[]
 }
 
-export interface BackupSettingsDto { excludedPaths: string[] }
+export interface BackupSettingsDto {
+  excludedPaths: string[]
+  revision?: string
+  retentionCount?: number
+  retentionDays?: number
+  retentionBytes?: number
+}
+type ArchiveOperation = "Backup" | "Restore" | "ServerExport" | "InstancesExport"
+export interface ArchivePlanRequest {
+  operation: ArchiveOperation
+  serverIds: string[]
+  backupId?: string
+}
+export interface ArchivePlanDto {
+  sourceBytes: number
+  peakBytes: number
+  freeBytes: number
+  reserveBytes: number
+  inFlightBytes: number
+  ready: boolean
+  instances: {
+    id: string
+    name: string
+    bytes: number
+    retainedBackup: boolean
+    cleanup: string[]
+    excludedPaths: string[]
+    blocker?: string
+    velocity?: boolean
+  }[]
+  omitted: { id: string; name: string; proxy: string; defaultRoute: boolean; missingProxy: boolean }[]
+}
+export interface ExportRecord {
+  id: string
+  type: string
+  serverIds: string[]
+  names: string[]
+  createdAt: string
+  size?: number | null
+  verifiedAt?: string | null
+  checkJobId?: string | null
+  checkState?: JobDto["state"] | null
+}
+export interface BackupDeadline {
+  targetMinutes: number | null
+  graceMinutes: number
+  revision: string
+  lastCopyAt?: string | null
+  dueAt?: string | null
+  deadline?: string | null
+  source: string
+  overdue: boolean
+}
+export interface RecoveryStatus {
+  remoteDeadline?: string
+  graceMinutes?: number
+  configured: boolean
+  intervalMinutes: number
+  lastLocalAt?: string
+  lastVerifiedAt?: string
+  nextAt?: string
+  retryId?: string
+  freeBytes?: number
+  reservedBytes?: number
+  inFlightBytes?: number
+  usedBytes?: number
+  points: Array<{
+    id: string
+    createdAt: string
+    size: number
+    sha256?: string
+    available?: boolean
+    verifiedAt?: string
+    replicatedAt?: string
+    error?: string
+    includesInstances?: boolean
+  }>
+}
 
 export type ScheduleFrequency = "Once" | "Interval" | "Daily" | "Weekly" | "Cron"
 export type ScheduleActionType = "Start" | "Stop" | "Restart" | "Backup" | "InventoryBackup" | "Update" | "Command"
 
-export interface ScheduleActionDto {
-  action: ScheduleActionType
-  command?: string
-}
-
-export interface ScheduleDto {
-  id: string
-  name: string
+export interface ScheduleTiming {
   frequency: ScheduleFrequency
   timeZone: string
   runAt?: string
@@ -446,6 +580,37 @@ export interface ScheduleDto {
   timeOfDay?: string
   daysOfWeek?: number[]
   cron?: string
+  utcOffsetMinutes?: number
+}
+export interface ScheduleRunDto {
+  id: string
+  startedAt: string
+  finishedAt?: string
+  result: string
+  trigger?: string
+  scheduledFor?: string
+  steps?: Array<{
+    action: ScheduleActionType
+    state: string
+    delaySeconds: number
+    startedAt?: string
+    finishedAt?: string
+    error?: string
+  }>
+}
+export interface ScheduleActionDto {
+  delaySeconds?: number
+  action: ScheduleActionType
+  command?: string
+}
+
+export interface ScheduleDto extends ScheduleTiming {
+  id: string
+  name: string
+  revision?: string
+  pending?: boolean
+  isRunning?: boolean
+  expired?: boolean
   actions: ScheduleActionDto[]
   enabled: boolean
   nextRunAt?: string
@@ -455,7 +620,7 @@ export interface ScheduleDto {
 
 export type ScheduleWriteDto = Omit<
   ScheduleDto,
-  "id" | "nextRunAt" | "lastRunAt" | "lastResult"
+  "id" | "nextRunAt" | "lastRunAt" | "lastResult" | "isRunning" | "pending" | "expired"
 >
 
 export interface JobDto {
@@ -470,6 +635,11 @@ export interface JobDto {
   updatedAt?: string
   canCancel?: boolean
   canRetry?: boolean
+  restoreBackupId?: string | null
+  resultBackupId?: string | null
+  errorCode?: string | null
+  replacements?: ExtensionReplacementDto[] | null
+  retryUnavailableReason?: string | null
   retryOf?: string | null
 }
 
@@ -482,19 +652,19 @@ export interface ConsoleEventDto {
   text: string
 }
 
-export interface PaperBuildDto {
+interface PaperBuildDto {
   id: string
   channel: string
   experimental: boolean
   downloadName?: string
 }
 
-export interface FabricVersionDto {
+interface FabricVersionDto {
   version: string
   stable: boolean
 }
 
-export interface LoaderBuildDto {
+interface LoaderBuildDto {
   version: string
   channel: string
   experimental: boolean
@@ -521,14 +691,14 @@ export interface CatalogDto {
 
 export type VelocityForwardingMode = "NONE" | "LEGACY" | "BUNGEEGUARD" | "MODERN"
 
-export interface VelocityBackendDto {
+interface VelocityBackendDto {
   name: string
   address: string
   serverId?: string | null
   serverName?: string | null
 }
 
-export interface VelocityForcedHostDto {
+interface VelocityForcedHostDto {
   hostname: string
   servers: string[]
 }
@@ -561,7 +731,7 @@ export interface VelocitySecretDto {
 
 export type ModParseStatus = "Parsed" | "Partial" | "Invalid" | "Unrecognized"
 
-export interface ModDeclarationDto {
+interface ModDeclarationDto {
   id?: string | null
   name?: string | null
   version?: string | null
@@ -585,9 +755,9 @@ export interface ModFileDto {
   iconRevision?: string | null
 }
 
-export type ExtensionIdentityStatus = "Pending" | "Identified" | "Unlisted"
+type ExtensionIdentityStatus = "Pending" | "Identified" | "Unlisted"
 
-export interface ExtensionUpdateDto {
+interface ExtensionUpdateDto {
   versionId: string
   versionNumber: string
   versionName?: string | null
@@ -596,8 +766,9 @@ export interface ExtensionUpdateDto {
   seen: boolean
 }
 
-export interface ExtensionIdentityDto {
+interface ExtensionIdentityDto {
   status: ExtensionIdentityStatus
+  versionType?: string | null
   projectId?: string | null
   versionId?: string | null
   versionNumber?: string | null
@@ -642,6 +813,37 @@ export interface ConfirmedExtensionReplacementDto {
 
 export interface ExtensionReplacementPreviewDto {
   replacements: ExtensionReplacementDto[]
+  plan?: ExtensionPlanDto
+}
+
+export interface ExtensionPlanDto {
+  platform: string
+  gameVersion: string
+  revision: string
+  restartRequired: boolean
+  needsOverride: boolean
+  files: Array<{
+    name: string
+    projectId?: string | null
+    versionId?: string | null
+    version?: string | null
+    fileName?: string | null
+    action: "Add" | "Keep" | "Replace" | "Skip"
+    size: number
+    warning?: string | null
+  }>
+}
+export interface ExtensionBatchDto {
+  batchId: string
+  createdAt: string
+  entries: Array<{
+    fileName: string
+    versionId: string
+    installedVersionId: string
+    jobId?: string | null
+    error?: { code: string; message: string } | null
+  }>
+  jobs: JobDto[]
 }
 
 /** One requested update's admission: its queued job, or why it was not queued. */
@@ -676,7 +878,7 @@ export interface PluginInstallResultDto {
   replacedFiles?: string[]
 }
 
-export interface ModpackSummaryDto {
+interface ModpackSummaryDto {
   name: string
   version: string
   projectId?: string | null
@@ -782,7 +984,21 @@ export interface CreateModpackServerRequest extends CreateServerBase {
   selectedOptionalFiles?: string[]
 }
 
-export type ModpackChangeStatus = "Added" | "Modified" | "Removed"
+type ModpackChangeStatus = "Added" | "Modified" | "Removed"
+
+export interface ModpackRepairPreviewDto {
+  path: string
+  revision: string
+  pack: string
+  version: string
+  source: string
+  originalBytes: number
+  currentBytes?: number | null
+  backupSourceBytes: number
+  peakBytes: number
+  availableBytes: number
+  ready: boolean
+}
 
 export interface ModpackChangesDto {
   modpack?: ModpackSummaryDto | null
@@ -812,12 +1028,13 @@ export interface CustomJarImportDto {
   size: number
 }
 
-export interface CustomJarCandidateDto {
+interface CustomJarCandidateDto {
   path: string
   size: number
 }
 
 export interface ServerSoftwareDto {
+  revision?: string
   kind: ServerKind
   version: string
   build?: string | null
@@ -832,6 +1049,7 @@ export interface ServerSoftwareDto {
 }
 
 export interface ChangeServerSoftwareRequest extends SoftwareSelectionRequest {
+  revision?: string
   createBackup: boolean
   existingJarPath?: string
   clientRequestId?: string
@@ -841,7 +1059,20 @@ export interface CreateGateServerRequest extends CreateServerBase {
   version?: string
 }
 
+export type ActivityView = "incidents" | "jobs" | "audit"
+type ActivityEntry = JobDto | AuditEventDto | IncidentDto
+export interface ActivityPageDto {
+  items: ActivityEntry[]
+  total: number
+  page: number
+  pageSize: number
+  openCount: number
+  kinds: string[]
+  retentionDays: number
+}
 export interface IncidentDto {
+  noticeError?: string | null
+  nextNoticeAt?: string | null
   id: string
   serverId?: string | null
   code: string
@@ -850,6 +1081,7 @@ export interface IncidentDto {
   resolvedAt?: string | null
 }
 export interface AuditEventDto {
+  correlationId?: string | null
   id: number
   timestamp: string
   actor: string

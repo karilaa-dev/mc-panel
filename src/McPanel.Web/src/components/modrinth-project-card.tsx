@@ -71,6 +71,7 @@ export function ModrinthProjectCard({ project, view = "list", selected = false, 
 }) {
   const interaction = {
     role: "button",
+    "data-project":project.id,
     tabIndex: 0,
     "aria-label": `Choose ${project.title}`,
     "aria-pressed": selected,

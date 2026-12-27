@@ -30,8 +30,26 @@ public static class OperationalEndpoints
             { return Results.Json(new { status = "unavailable", message = "Database or runtime readiness could not be confirmed." }, statusCode: 503); }
         }).AllowAnonymous();
         var api = app.MapGroup("/api/v1").RequireAuthorization();
-        api.MapPost("/servers/{id:guid}/export", async (Guid id, ServerExportService exports, CancellationToken token) => Results.Accepted(value: await exports.QueueAsync(id, token)));
-        api.MapPost("/exports/instances", async (InstanceExportRequest request, InstanceExportService exports, CancellationToken token) => Results.Accepted(value: await exports.QueueAsync(request, token)));
+        api.MapGet("/write-receipts/{id:guid}", (Guid id, HttpContext context, WriteReceipts receipts) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            var owner = context.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
+            return Results.Ok(new { status = owner is null ? null : receipts.Read(id, owner) });
+        });
+        api.MapPost("/archives/plan", (ArchivePlanRequest request, BackupService backups, CancellationToken token) =>
+            backups.PlanAsync(request, token));
+        api.MapPost("/servers/{id:guid}/export", async (Guid id, HttpRequest http, ServerExportService exports, CancellationToken token) =>
+            Results.Accepted(value: await exports.QueueAsync(id, token, ApiEndpoints.OperationRequestId(http))));
+        api.MapPost("/exports/instances", async (InstanceExportRequest request, HttpRequest http, InstanceExportService exports, CancellationToken token) =>
+            Results.Accepted(value: await exports.QueueAsync(request, token, ApiEndpoints.OperationRequestId(http))));
+        api.MapGet("/exports", (ExportCatalog catalog, CancellationToken token) => catalog.ListAsync(token));
+        api.MapPost("/exports/{id:guid}/verify", async (Guid id, ExportCatalog catalog, CancellationToken token) =>
+            Results.Accepted(value: await catalog.CheckAsync(id, token)));
+        api.MapDelete("/exports/{id:guid}", async (Guid id, ExportCatalog catalog, CancellationToken token) =>
+        {
+            await catalog.DeleteAsync(id, token);
+            return Results.NoContent();
+        });
         api.MapGet("/exports/{id:guid}/download", async (Guid id, ServerExportService exports, InstanceExportService instances, OperationQueue jobs, CancellationToken token) =>
         {
             var job = await jobs.GetAsync(id, token) ?? throw PanelProblems.NotFound("Export");
@@ -39,12 +57,9 @@ public static class OperationalEndpoints
             if (job.Type is not ("ServerExport" or "InstancesExport") || job.State != JobState.Completed || !File.Exists(file)) throw PanelProblems.NotFound("Completed export");
             return Results.File(file, "application/zip", Path.GetFileName(file), enableRangeProcessing: true);
         });
-        api.MapGet("/recovery", async (IDbContextFactory<StateDbContext> factory, Microsoft.Extensions.Options.IOptions<PanelOptions> settings, CancellationToken token) =>
-        {
-            await using var db = await factory.CreateDbContextAsync(token);
-            var points = await db.RecoveryPoints.AsNoTracking().OrderByDescending(x => x.CreatedAt).Take(100).ToListAsync(token);
-            return Results.Ok(new { configured = !string.IsNullOrWhiteSpace(settings.Value.ReplicationDirectory), intervalMinutes = settings.Value.RecoveryIntervalMinutes, points = points.Select(point => new { point.Id, point.FileName, point.Sha256, point.CreatedAt, point.Size, point.VerifiedAt, point.ReplicatedAt, point.Error, includesInstances = !point.FileName.StartsWith("panel-settings-", StringComparison.Ordinal) }) });
-        });
+        api.MapGet("/recovery", (RecoveryBundleService recovery, CancellationToken token) => recovery.StatusAsync(token));
+        api.MapPost("/recovery/{id:guid}/replicate", async (Guid id, RecoveryBundleService recovery, CancellationToken token) =>
+            Results.Accepted(value: await recovery.RetryReplicationAsync(id, token)));
         api.MapPost("/recovery", async (RecoveryBundleService recovery, CancellationToken token) => Results.Accepted(value: await recovery.QueueAsync(token)));
         api.MapGet("/recovery/{id:guid}/download", async (Guid id, RecoveryBundleService recovery, IDbContextFactory<StateDbContext> factory, CancellationToken token) =>
         {
@@ -54,10 +69,32 @@ public static class OperationalEndpoints
             if (!File.Exists(file)) throw PanelProblems.NotFound("Recovery bundle");
             return Results.File(file, "application/zip", point.FileName, enableRangeProcessing: true);
         });
+        api.MapGet("/servers/{id:guid}/backup-target", async (Guid id, IDbContextFactory<StateDbContext> factory, PanelPaths paths, CancellationToken token) =>
+        {
+            await using var db = await factory.CreateDbContextAsync(token);
+            return await BackupDeadlines.TargetAsync(id, db, paths, null, token);
+        });
+        api.MapPut("/servers/{id:guid}/backup-target", async (Guid id, SaveBackupTargetRequest request, IDbContextFactory<StateDbContext> factory, PanelPaths paths, CancellationToken token) =>
+        {
+            await using var db = await factory.CreateDbContextAsync(token);
+            return await BackupDeadlines.TargetAsync(id, db, paths, request, token);
+        });
+        api.MapGet("/activity/{view}", ActivityHistory.ReadAsync);
         api.MapGet("/incidents", async (IDbContextFactory<StateDbContext> factory, CancellationToken token) =>
-        { await using var db = await factory.CreateDbContextAsync(token); return await db.Incidents.AsNoTracking().OrderByDescending(x => x.OpenedAt).Take(200).ToListAsync(token); });
+        {
+            await using var db = await factory.CreateDbContextAsync(token);
+            var incidents = db.Incidents.AsNoTracking();
+            var active = await incidents.Where(x => x.ResolvedAt == null).OrderByDescending(x => x.OpenedAt).ToListAsync(token);
+            var history = await incidents.Where(x => x.ResolvedAt != null).OrderByDescending(x => x.OpenedAt).Take(200).ToListAsync(token);
+            return active.Concat(history).DistinctBy(x => x.Id).ToList();
+        });
         api.MapGet("/audit", async (IDbContextFactory<StateDbContext> factory, CancellationToken token) =>
-        { await using var db = await factory.CreateDbContextAsync(token); return await db.AuditEvents.AsNoTracking().OrderByDescending(x => x.Timestamp).Take(200).ToListAsync(token); });
+        {
+            await using var db = await factory.CreateDbContextAsync(token);
+            var page = await db.AuditEvents.AsNoTracking().OrderByDescending(x => x.Timestamp).Take(200).ToListAsync(token);
+            foreach (var item in page) item.Target = OperationsMonitor.AuditTarget(item.Action, item.Target);
+            return page;
+        });
         api.MapPost("/servers/{id:guid}/recover", async (Guid id, IDbContextFactory<StateDbContext> factory, AsyncKeyedLock keyedLock,
             BackupService backups, SoftwareActivationService software, ProcessSupervisor supervisor, PanelPaths paths, ILoggerFactory loggers, InstancePermissionService permissions, CancellationToken token) =>
         {
@@ -68,6 +105,7 @@ public static class OperationalEndpoints
             await backups.RecoverInterruptedRestoresAsync(db, token, id);
             await software.RecoverInterruptedAsync(db, token, id);
             await ExtensionReplacement.RecoverInterruptedAsync(paths, db, permissions, loggers.CreateLogger<ModrinthModInstallerService>(), token, id);
+            await ExtractionTransaction.RecoverAsync(paths, db, loggers.CreateLogger<ExtractionTransaction>(), token, id);
             var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == id, token) ?? throw PanelProblems.NotFound("Server");
             if (server.RecoveryRequired) throw PanelProblems.Conflict("RECOVERY_REQUIRED", server.RecoveryReason ?? "Recovery still requires repair. Artifacts were preserved.");
             return Results.Ok(new { recovered = true });

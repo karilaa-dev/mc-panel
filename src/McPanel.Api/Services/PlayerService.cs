@@ -54,16 +54,21 @@ public sealed partial class PlayerService(
             .Select(player => player.ToDto()).ToList();
     }
 
-    public async Task<PlayerDto> ActionAsync(Guid id, string requestedName, string action, CancellationToken cancellationToken)
+    public async Task<PlayerDto> ActionAsync(Guid id, string requestedName, string action, CancellationToken cancellationToken, string? reason = null)
     {
         if (!PlayerNameRegex().IsMatch(requestedName)) throw PanelProblems.Validation("Player name is invalid.");
         var normalizedAction = action.ToLowerInvariant();
         if (normalizedAction is not ("whitelist" or "unwhitelist" or "op" or "deop" or "ban" or "pardon" or "kick"))
             throw PanelProblems.Validation("Unknown player action.");
 
+        if (!string.IsNullOrWhiteSpace(reason) &&
+            (normalizedAction is not ("ban" or "kick") || reason.Length > 120 || reason.Any(char.IsControl) || reason.Contains('\u2028') || reason.Contains('\u2029')))
+            throw PanelProblems.Validation("A reason is only available for bans and kicks. Use a single line of up to 120 characters.");
+        reason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
         using var serverLock = await keyedLock.AcquireAsync(id, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Server");
+        if (server.RecoveryRequired) throw PanelProblems.Conflict("RECOVERY_REQUIRED", "Resolve recovery before changing player lists.");
         var processRunning = supervisor.IsRunning(id);
         var running = server.State == ServerState.Running && processRunning;
         if (!ServerLifecycle.IsStable(server.State, processRunning)) throw PanelProblems.Conflict("SERVER_BUSY", "Player lists cannot be changed in the server's current state.");
@@ -86,7 +91,9 @@ public sealed partial class PlayerService(
         {
             ServerId = id,
             Name = profile.Name,
-            Uuid = profile.Uuid
+            Uuid = profile.Uuid,
+            // A list entry alone is not a login. ConsoleService sets the first observed play time.
+            LastSeenAt = DateTimeOffset.MinValue
         };
         if (player.Id == 0) db.Players.Add(player);
         player.Name = profile.Name;
@@ -97,11 +104,10 @@ public sealed partial class PlayerService(
 
         if (running)
         {
-            await supervisor.CommandAsync(id, Command(normalizedAction, profile.Name), cancellationToken);
-            ApplyState(player, normalizedAction);
-            player.LastSeenAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(cancellationToken);
-            return Player(player);
+            var command = Command(normalizedAction, profile.Name);
+            await supervisor.CommandAsync(id, reason is null ? command : $"{command} {reason}", cancellationToken);
+            // stdin acceptance does not imply that Minecraft changed the list.
+            return Player(player) with { CommandSent = true };
         }
 
         var target = normalizedAction switch
@@ -112,10 +118,9 @@ public sealed partial class PlayerService(
             _ => throw PanelProblems.Validation("Unknown player action.")
         };
         var add = normalizedAction is "whitelist" or "op" or "ban";
-        var changed = UpdateList(target.Root, profile, normalizedAction, add);
+        var changed = UpdateList(target.Root, profile, normalizedAction, add, reason);
         ApplyState(player, normalizedAction);
         player.Online = false;
-        player.LastSeenAt = DateTimeOffset.UtcNow;
         if (changed) await SaveListWithDatabaseAsync(db, target, cancellationToken);
         else await db.SaveChangesAsync(cancellationToken);
         return Player(player);
@@ -223,7 +228,7 @@ public sealed partial class PlayerService(
         }
     }
 
-    private static bool UpdateList(JsonArray list, Profile profile, string action, bool add)
+    private static bool UpdateList(JsonArray list, Profile profile, string action, bool add, string? reason)
     {
         var matches = list.Select((node, index) => new { node, index })
             .Where(item => item.node is JsonObject value && Matches(
@@ -253,7 +258,7 @@ public sealed partial class PlayerService(
                 ["created"] = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd HH:mm:ss '+0000'", CultureInfo.InvariantCulture),
                 ["source"] = "MC Panel",
                 ["expires"] = "forever",
-                ["reason"] = "Banned by an operator."
+                ["reason"] = reason ?? "Banned by an operator."
             },
             _ => new JsonObject { ["uuid"] = profile.Uuid, ["name"] = profile.Name }
         });

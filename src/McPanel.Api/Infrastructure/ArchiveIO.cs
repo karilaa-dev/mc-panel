@@ -85,6 +85,12 @@ public static class ArchiveIO
 
     private static readonly object SpaceGate = new();
     private static readonly Dictionary<string, long> Reservations = new();
+    public static (long Free, long Reserved) Space(string directory)
+    {
+        var drive = DataDrive(directory);
+        lock (SpaceGate) return (drive.AvailableFreeSpace, Reservations.GetValueOrDefault(drive.Name));
+    }
+
     public static IDisposable ReserveSpace(string directory, long bytes, long reserve)
     {
         var drive = DataDrive(directory);
@@ -156,6 +162,15 @@ public static class ArchiveIO
             await CopyStreamAsync(input, entryStream, token, progress is null ? null : bytes => progress(copied + bytes)); copied += input.Length;
             if (progress is not null) await progress(copied);
         }
+    }
+
+    public static async Task<long> CopyToNewFileAsync(
+        Stream source, string path, long limit, Func<Exception> onExceeded, CancellationToken token)
+    {
+        await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
+        var size = await CopyWithLimitAsync(source, output, 0, limit, onExceeded, token);
+        await output.FlushAsync(token);
+        return size;
     }
 
     public static async Task<long> CopyWithLimitAsync(

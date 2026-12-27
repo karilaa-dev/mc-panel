@@ -5,7 +5,7 @@ import { Link, MemoryRouter, Route, Routes } from "react-router-dom"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ConsoleEventDto, ServerState, ServerSummaryDto } from "@/lib/contracts"
-import { ConsolePage } from "@/pages/operations-pages"
+import { ConsolePage } from "@/pages/console-page"
 
 type HubHandler = (...args: unknown[]) => void
 
@@ -47,6 +47,7 @@ const terminalMock = vi.hoisted(() => {
     visibleEvents,
     write: vi.fn((event: { serverId: string; sequence: number }) => { visibleEvents.push(event) }),
     clear: vi.fn(() => { visibleEvents.splice(0) }),
+    replace: vi.fn((lines: Array<{ serverId: string; sequence: number }>) => { visibleEvents.splice(0, visibleEvents.length, ...lines) }),
     search: vi.fn(() => true),
     copy: vi.fn().mockResolvedValue(undefined),
   }
@@ -263,6 +264,54 @@ describe("ConsolePage command availability", () => {
     act(() => { connection?.handlers.get("ConsoleBatch")?.([initialEvent, retryGapEvent]) })
     expect(terminalMock.visibleEvents).toEqual([initialEvent, retryGapEvent])
     expect(terminalMock.write).toHaveBeenCalledTimes(2)
+  })
+
+  it("pages through a long reconnect, deduplicates buffered lines and filters without reconnecting", async () => {
+    mockedApi.server.mockResolvedValue(server("Running"))
+    const user = userEvent.setup()
+    const lines = Array.from({ length: 6200 }, (_, i) => consoleEvent("server-1", i+1, "log"))
+    mockedApi.consoleBacklog.mockResolvedValueOnce(lines.slice(0, 2_000))
+      .mockImplementation(async (_, after) => lines.slice(after! - 1, after! + 1_999))
+    renderPage()
+    await screen.findByText("Live")
+    expect(terminalMock.visibleEvents).toHaveLength(6_200)
+    expect(mockedApi.consoleBacklog.mock.calls.map(([,cursor]) => cursor)).toEqual([0, 2_000, 3_999, 5_998])
+    const next = consoleEvent("server-1",6201,"last")
+    act(() => signalRMock.connections[0].handlers.get("ConsoleBatch")?.([lines[6199], next]))
+    expect(terminalMock.visibleEvents.at(-1)).toEqual(next)
+    const filter = screen.getByRole("switch", { name: "Errors only" })
+    await user.click(filter)
+    expect(terminalMock.visibleEvents.length).toBe(0)
+    await user.click(filter)
+    expect(terminalMock.visibleEvents).toHaveLength(6201)
+    expect(signalRMock.connections).toHaveLength(1)
+  })
+
+  it("recovers missing history even after receiving a newer live event", async () => {
+    mockedApi.server.mockResolvedValue(server("Running"))
+    mockedApi.consoleBacklog.mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce([consoleEvent("server-1",1,"first"),consoleEvent("server-1",2,"second")])
+    renderPage()
+    const retry = await screen.findByRole("button", { name: "Retry history" })
+    await waitFor(() => expect(retry).toBeEnabled())
+    act(() => signalRMock.connections[0].handlers.get("ConsoleBatch")?.([consoleEvent("server-1",3,"live")]))
+    await userEvent.click(retry)
+    await screen.findByText("Live")
+    expect(terminalMock.visibleEvents.map(x => x.sequence)).toEqual([1,2,3])
+  })
+
+  it("restores a draft after traversing command history", async () => {
+    mockedApi.server.mockResolvedValue(server("Running"))
+    renderPage()
+    const user = userEvent.setup()
+    const input = await screen.findByRole("textbox", { name: "Console command" })
+    await waitFor(() => expect(input).toBeEnabled())
+    await user.type(input, "list{Enter}")
+    await waitFor(() => expect(input).toHaveValue(""))
+    await user.type(input, "say brb{ArrowUp}")
+    expect(input).toHaveValue("list")
+    await user.keyboard("{ArrowDown}")
+    expect(input).toHaveValue("say brb")
   })
 
   it("starts a new server session at cursor zero with a cleared terminal and inputs", async () => {

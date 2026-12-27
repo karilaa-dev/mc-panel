@@ -49,7 +49,41 @@ it("downloads image bytes using the authenticated file endpoint", async () => {
   const { api } = await import("@/lib/api")
   const signal = new AbortController().signal
   expect(await api.downloadFile("server-id", "icons/server image.png", signal)).toBe(blob)
-  expect(fetchMock).toHaveBeenCalledWith("/api/v1/servers/server-id/files/download?path=icons%2Fserver%20image.png", expect.objectContaining({ credentials: "same-origin", signal }))
+  expect(fetchMock).toHaveBeenCalledWith("/api/v1/servers/server-id/files/download?path=icons%2Fserver%20image.png", expect.objectContaining({ credentials: "same-origin", signal: expect.any(AbortSignal) }))
+})
+
+it("propagates reader cancellation and distinguishes request timeouts from ambiguous writes", async ()=>{
+  vi.useFakeTimers()
+  try {
+    const fetcher = vi.fn((url:string, init:RequestInit) => {
+      if (url.endsWith("/antiforgery")) return Promise.resolve(response({token:"token"}))
+      return new Promise<Response>((_,reject)=>init.signal?.addEventListener("abort",()=>reject(new DOMException("Canceled","AbortError"))))
+    })
+    vi.stubGlobal("fetch", fetcher)
+    const {api} = await import("@/lib/api")
+    const controller = new AbortController()
+    const read = expect(api.servers({signal:controller.signal})).rejects.toMatchObject({name:"AbortError"})
+    controller.abort()
+    await read
+    const slow = expect(api.host()).rejects.toMatchObject({code:"TIMEOUT"})
+    await vi.advanceTimersByTimeAsync(30_000)
+    await slow
+    const write = expect(api.lifecycle("server","start")).rejects.toMatchObject({code:"OUTCOME_UNKNOWN"})
+    await vi.advanceTimersByTimeAsync(120_000)
+    await write
+    expect(fetcher.mock.calls.filter(([url])=>url.endsWith("/actions/start"))).toHaveLength(1)
+  } finally { vi.useRealTimers() }
+})
+
+it("keeps service error messages and identifies an unavailable API even without a response body",async()=>{
+  const {api}=await import("@/lib/api")
+  vi.stubGlobal("fetch",vi.fn()
+    .mockResolvedValueOnce(response({message:"The runtime is restarting."},503))
+    .mockResolvedValueOnce(response(undefined,503))
+    .mockResolvedValueOnce(response({message:{bad:true}},500)))
+  await expect(api.servers()).rejects.toThrow("The runtime is restarting.")
+  await expect(api.servers()).rejects.toThrow(/temporarily unavailable/)
+  await expect(api.servers()).rejects.toThrow(/HTTP 500/)
 })
 
 it("handles image download failures through the normal session-expiry path", async () => {
@@ -111,4 +145,37 @@ it("reports expired authentication centrally without treating it as empty data",
     await expect(api.servers()).rejects.toThrow()
     expect(expired).toHaveBeenCalledOnce()
   } finally { window.removeEventListener("mcpanel-session-expired", expired) }
+})
+
+it("confirms a lost file save from the original receipt without resending the body", async () => {
+  let receipt = ""
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith("/antiforgery")) return response({ token: "token" })
+    if (init.method === "PUT") {
+      receipt = new Headers(init.headers).get("X-McPanel-Write-Id")!
+      throw new TypeError("Connection closed")
+    }
+    expect(url).toBe(`/api/v1/write-receipts/${receipt}`)
+    expect(init.body).toBeUndefined()
+    return response({ status: 204 })
+  })
+  vi.stubGlobal("fetch", fetcher)
+  const { api } = await import("@/lib/api")
+  await expect(api.saveFile("one", "note.txt", "private", "rev")).resolves.toBeUndefined()
+  expect(receipt).toMatch(/^[\da-f-]{36}$/)
+  expect(fetcher.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(1)
+})
+
+it("keeps an unavailable receipt ambiguous and never fabricates a response body", async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(response({token:"token"}))
+    .mockResolvedValueOnce(response(undefined, 502))
+    .mockResolvedValueOnce(response({status:null}))
+    .mockRejectedValueOnce(new TypeError("lost reply"))
+    .mockResolvedValueOnce(response({status:200}))
+  vi.stubGlobal("fetch", fetcher)
+  const { api } = await import("@/lib/api")
+  await expect(api.deleteFile("one","note","rev")).rejects.toMatchObject({code:"OUTCOME_UNKNOWN"})
+  await expect(api.setServerPublicAddress("one","example.com","rev")).rejects.toMatchObject({code:"WRITE_ACCEPTED"})
+  expect(fetcher).toHaveBeenCalledTimes(5)
 })

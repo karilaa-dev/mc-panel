@@ -3,7 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { ServerIconPage } from "@/pages/core-pages"
+import { ServerIconPage } from "@/pages/server-settings-pages"
 import { api } from "@/lib/api"
 
 vi.mock("@/lib/api", () => ({
@@ -63,7 +63,7 @@ describe("ServerIconPage", () => {
     const user = userEvent.setup()
     renderPage()
 
-    await user.click(await screen.findByRole("button", { name: "Select panel icon 1" }))
+    await user.click(await screen.findByRole("button", { name: /^Select panel icon .+ · aaaaaa$/ }))
 
     await waitFor(() => expect(mockedApi.selectServerIcon).toHaveBeenCalledWith("server-1", revision))
   })

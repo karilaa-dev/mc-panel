@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using McPanel.Api.Configuration;
 using McPanel.Api.Contracts;
@@ -21,6 +22,7 @@ public sealed partial class ServerInstallerService(
     AsyncKeyedLock keyedLock,
     GateProxyService gate,
     ILogger<ServerInstallerService> logger,
+    SoftwareActivationService activations,
     CustomJarService? customJars = null,
     InstancePermissionService? permissions = null)
 {
@@ -31,13 +33,12 @@ public sealed partial class ServerInstallerService(
         using var creationLock = clientRequestId is null
             ? null : await keyedLock.AcquireAsync(Guid.ParseExact(clientRequestId, "N"), cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        if (await ExistingCreateAsync(db, clientRequestId, cancellationToken) is { } existing) return existing;
+        if (await ExistingCreateAsync(db, clientRequestId, request, cancellationToken) is { } existing) return existing;
         if (request.Kind == ServerKind.CustomJar)
             await (customJars ?? throw new InvalidOperationException("Custom JAR service is unavailable."))
                 .InspectAsync(request.CustomJarImportToken!, cancellationToken);
         var runtime = await RequireJavaRuntimeAsync(db, request.JavaRuntimeId, cancellationToken);
-        await EnsurePortAndNameAvailableAsync(db, request.Port, request.Name, "The selected port is already assigned to another server.", cancellationToken);
-        var totalLimitMb = request.MemoryMb;
+        await EnsurePortAndNameAvailableAsync(db, request.Port, request.Name, cancellationToken);
 
         CustomJarService.ClaimedCustomJar? customJarClaim = null;
         if (request.Kind == ServerKind.CustomJar)
@@ -47,46 +48,15 @@ public sealed partial class ServerInstallerService(
             Id = Guid.NewGuid(), Name = request.Name.Trim(), Kind = request.Kind, Version = request.Version,
             DistributionBuild = request.Build, LoaderVersion = request.LoaderVersion,
             InstallerVersion = request.InstallerVersion, JavaRuntimeId = runtime.Id,
-            MemoryLimitMb = totalLimitMb,
+            MemoryLimitMb = request.MemoryMb,
             MemoryMb = request.MemoryMb,
             InitialMemoryMb = request.MemoryMb,
             Port = request.Port, StartOnBoot = request.StartOnBoot,
             State = ServerState.Installing, EulaAcceptedAt = DateTimeOffset.UtcNow
         };
-        var pending = OperationQueue.CreatePending("Install", entity.Id, clientRequestId);
-        pending.InputJson = System.Text.Json.JsonSerializer.Serialize(request);
-        var creationCommitted = false;
-        try
-        {
-            db.Servers.Add(entity);
-            db.Jobs.Add(pending);
-            await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
-            {
-                await db.SaveChangesAsync(cancellationToken);
-                await transaction.CommitAsync(cancellationToken);
-                creationCommitted = true;
-            }
-            var claim = customJarClaim;
-            var job = await operations.HandoffCommittedAsync(pending,
-                request.Kind == ServerKind.CustomJar
-                    ? (_, jobId, token) => InstallCustomJarAsync(entity.Id, jobId, claim!, token)
-                    : (_, jobId, token) => InstallAsync(entity.Id, jobId, request.IncludeExperimental, token), cancellationToken, claim);
-            return (entity, job);
-        }
-        catch (Exception exception)
-        {
-            if (customJarClaim is not null && !creationCommitted)
-            {
-                try { customJarClaim.Restore(); }
-                catch (Exception restoreException)
-                {
-                    throw new AggregateException(
-                        "Server creation failed and the custom JAR upload could not be restored.", exception, restoreException);
-                }
-            }
-            else customJarClaim?.Dispose();
-            throw;
-        }
+        return await RegisterAsync(db, entity, "Install", clientRequestId, request,
+            (job, token) => InstallAsync(entity.Id, job, request.IncludeExperimental, token, jar: customJarClaim),
+            cancellationToken, customJarClaim);
     }
 
     public async Task<(ServerEntity Server, JobDto Job)> CreateModpackAsync(
@@ -97,58 +67,42 @@ public sealed partial class ServerInstallerService(
         using var creationLock = clientRequestId is null
             ? null : await keyedLock.AcquireAsync(Guid.ParseExact(clientRequestId, "N"), cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        if (await ExistingCreateAsync(db, clientRequestId, cancellationToken) is { } existing) return existing;
+        if (await ExistingCreateAsync(db, clientRequestId, request, cancellationToken) is { } existing) return existing;
         var inspection = await modpacks.InspectAsync(request.ImportToken, cancellationToken);
         ValidateCommon(request.Name, inspection.MinecraftVersion, request.JavaRuntimeId,
             request.MemoryMb, request.Port, request.EulaAccepted);
         var runtime = await RequireJavaRuntimeAsync(db, request.JavaRuntimeId, cancellationToken);
-        await EnsurePortAndNameAvailableAsync(db, request.Port, request.Name, "The selected port is already assigned to another server.", cancellationToken);
-        var totalLimitMb = request.MemoryMb;
+        await EnsurePortAndNameAvailableAsync(db, request.Port, request.Name, cancellationToken);
 
         var claim = await modpacks.ClaimAsync(request.ImportToken, cancellationToken);
         var entity = new ServerEntity
         {
             Id = Guid.NewGuid(), Name = request.Name.Trim(), Kind = inspection.Kind,
             Version = inspection.MinecraftVersion, LoaderVersion = inspection.LoaderVersion,
-            JavaRuntimeId = runtime.Id, MemoryLimitMb = totalLimitMb, MemoryMb = request.MemoryMb,
+            JavaRuntimeId = runtime.Id, MemoryLimitMb = request.MemoryMb, MemoryMb = request.MemoryMb,
             InitialMemoryMb = request.MemoryMb, Port = request.Port, StartOnBoot = request.StartOnBoot,
             State = ServerState.Installing, EulaAcceptedAt = DateTimeOffset.UtcNow,
             ModpackName = inspection.Name, ModpackVersion = inspection.Version,
             ModrinthProjectId = inspection.ProjectId, ModrinthVersionId = inspection.ModrinthVersionId,
             ModpackSource = inspection.Source
         };
-        var pending = OperationQueue.CreatePending("InstallModpack", entity.Id, clientRequestId);
-        pending.InputJson = System.Text.Json.JsonSerializer.Serialize(request);
-        db.Servers.Add(entity);
-        db.Jobs.Add(pending);
-        try
-        {
-            await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
-            {
-                await db.SaveChangesAsync(cancellationToken);
-                await transaction.CommitAsync(cancellationToken);
-            }
-            var job = await operations.HandoffCommittedAsync(pending,
-                (_, jobId, token) => InstallModpackAsync(entity.Id, jobId, claim, request.SelectedOptionalFiles, token), cancellationToken, claim);
-            return (entity, job);
-        }
-        catch
-        {
-            claim.Dispose();
-            throw;
-        }
+        return await RegisterAsync(db, entity, "InstallModpack", clientRequestId, request,
+            (job, token) => InstallAsync(entity.Id, job, true, token, pack: claim, selectedOptionalFiles: request.SelectedOptionalFiles),
+            cancellationToken, claim);
     }
 
-    public async Task<JobDto> QueueUpdateAsync(Guid id, CancellationToken cancellationToken)
+    public async Task<JobDto> QueueUpdateAsync(Guid id, CancellationToken cancellationToken, string? clientRequestId = null, string? revision = null)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var kind = await db.Servers.Where(x => x.Id == id).Select(x => (ServerKind?)x.Kind).SingleOrDefaultAsync(cancellationToken)
-            ?? throw PanelProblems.NotFound("Server");
+        var kind = await db.RequireServerKindAsync(id, cancellationToken);
+        if (revision is not null && kind is ServerKind.Gate or ServerKind.CustomJar)
+            throw PanelProblems.Conflict("SOFTWARE_CHANGED", "The installed software changed. Review the update again.");
         return kind == ServerKind.Gate
-            ? await gate.QueueUpdateAsync(id, false, cancellationToken)
+            ? await gate.QueueUpdateAsync(id, false, cancellationToken, clientRequestId: clientRequestId)
             : kind == ServerKind.CustomJar
                 ? throw PanelProblems.Conflict("CUSTOM_JAR_UPDATE_UNSUPPORTED", "Change the Custom JAR server core from Runtime.")
-                : await operations.EnqueueAsync("Update", id, (_, jobId, token) => UpdateAsync(id, jobId, token), cancellationToken, inputJson: "{}");
+                : await operations.EnqueueAsync("Update", id, (_, jobId, token) => UpdateAsync(id, jobId, revision, token),
+                    cancellationToken, clientRequestId, inputJson: revision is null ? "{}" : JsonSerializer.Serialize(new { revision }));
     }
 
     public async Task<(ServerEntity Server, JobDto Job)> CreateGateAsync(
@@ -161,7 +115,7 @@ public sealed partial class ServerInstallerService(
         using var creationLock = clientRequestId is null
             ? null : await keyedLock.AcquireAsync(Guid.ParseExact(clientRequestId, "N"), cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        if (await ExistingCreateAsync(db, clientRequestId, cancellationToken) is { } existing) return existing;
+        if (await ExistingCreateAsync(db, clientRequestId, request, cancellationToken) is { } existing) return existing;
         if (await db.Servers.AnyAsync(x => x.Port == request.Port, cancellationToken))
             throw PanelProblems.Conflict("PORT_IN_USE", "The selected real listener port is already assigned to another server.");
         try { ProcessSupervisor.EnsurePortAvailable(request.Port); }
@@ -178,19 +132,46 @@ public sealed partial class ServerInstallerService(
             MemoryLimitMb = 256, StartOnBoot = request.StartOnBoot, CrashRecovery = true,
             State = ServerState.Installing, EulaAcceptedAt = DateTimeOffset.UtcNow, LaunchTarget = "gate"
         };
-        var pending = OperationQueue.CreatePending("GateInstall", entity.Id, clientRequestId);
-        pending.InputJson = System.Text.Json.JsonSerializer.Serialize(request with { Version = release.Version });
-        db.Servers.Add(entity);
         db.GateSettings.Add(new GateSettingsEntity { ServerId = entity.Id });
-        db.Jobs.Add(pending);
-        await using (var transaction = await db.Database.BeginTransactionAsync(cancellationToken))
+        return await RegisterAsync(db, entity, "GateInstall", clientRequestId, request,
+            (job, token) => InstallGateAsync(entity.Id, job, token), cancellationToken);
+    }
+
+    // The server and receipt must commit together before a worker can claim the upload.
+    private async Task<(ServerEntity Server, JobDto Job)> RegisterAsync(
+        StateDbContext db, ServerEntity server, string type, string? clientRequestId, object request,
+        Func<Guid, CancellationToken, Task> install, CancellationToken token, IDisposable? upload = null)
+    {
+        var committed = false;
+        try
         {
-            await db.SaveChangesAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
+            var pending = OperationQueue.CreatePending(type, server.Id, clientRequestId);
+            pending.InputJson = JsonSerializer.Serialize(request);
+            db.Servers.Add(server);
+            db.Jobs.Add(pending);
+            await using (var transaction = await db.Database.BeginTransactionAsync(token))
+            {
+                await db.SaveChangesAsync(token);
+                await transaction.CommitAsync(token);
+                committed = true;
+            }
+            var job = await operations.HandoffCommittedAsync(pending, (_, id, ct) => install(id, ct), token, upload);
+            return (server, job);
         }
-        var job = await operations.HandoffCommittedAsync(pending,
-            (_, jobId, token) => InstallGateAsync(entity.Id, jobId, token), cancellationToken);
-        return (entity, job);
+        catch (Exception error)
+        {
+            if (!committed && upload is CustomJarService.ClaimedCustomJar jar)
+            {
+                try { jar.Restore(); }
+                catch (Exception restoreError)
+                {
+                    throw new AggregateException(
+                        "Server creation failed and the custom JAR upload could not be restored.", error, restoreError);
+                }
+            }
+            else upload?.Dispose();
+            throw;
+        }
     }
 
     private async Task InstallGateAsync(Guid id, Guid jobId, CancellationToken cancellationToken)
@@ -232,20 +213,17 @@ public sealed partial class ServerInstallerService(
         await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runtimeId, cancellationToken)
             ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
 
-    private static async Task EnsurePortAndNameAvailableAsync(StateDbContext db, int port, string name, string portMessage, CancellationToken cancellationToken)
+    private static async Task EnsurePortAndNameAvailableAsync(StateDbContext db, int port, string name, CancellationToken cancellationToken)
     {
         if (await db.Servers.AnyAsync(x => x.Port == port, cancellationToken))
-            throw PanelProblems.Conflict("PORT_IN_USE", portMessage);
+            throw PanelProblems.Conflict("PORT_IN_USE", "The selected port is already assigned to another server.");
         if (await db.Servers.AnyAsync(x => x.Name.ToLower() == name.Trim().ToLower(), cancellationToken))
             throw PanelProblems.Conflict("VALIDATION_FAILED", "A server with that name already exists.");
     }
 
     private static void EnsureJavaCompatible(ServerEntity server, int actualMajor, int requiredMajor)
     {
-        if (actualMajor < requiredMajor)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"{SoftwareName(server)} requires Java {requiredMajor} or newer.");
-        if (server.Kind == ServerKind.Forge && requiredMajor == 8 && actualMajor != 8)
-            throw new PanelException(400, "JAVA_VERSION_INCOMPATIBLE", $"Legacy Forge for Minecraft {server.Version} requires Java 8.");
+        MinecraftJavaVersion.RequireCompatible(server.Kind, server.Version, requiredMajor, actualMajor);
     }
 
     internal sealed record StagedOfficialDistribution(
@@ -330,197 +308,223 @@ public sealed partial class ServerInstallerService(
         Directory.Move(stage, destination);
     }
 
+    // Match the original intent before claiming any single-use inputs. Never compare against
+    // the mutable server record or resolve "latest" a second time for a retry.
+    internal static bool SameCreation(JobEntity job, object request)
+    {
+        if (job.InputJson is null) return false;
+        try
+        {
+            return request switch
+            {
+                CreateServerRequest server when job.Type == "Install" &&
+                    JsonSerializer.Deserialize<CreateServerRequest>(job.InputJson) is { } old =>
+                    (server with { Name = server.Name.Trim(), ClientRequestId = null }) ==
+                    (old with { Name = old.Name.Trim(), ClientRequestId = null }),
+                CreateGateServerRequest gate when job.Type == "GateInstall" &&
+                    JsonSerializer.Deserialize<CreateGateServerRequest>(job.InputJson) is { } old =>
+                    (gate with { Name = gate.Name.Trim(), ClientRequestId = null }) ==
+                    (old with { Name = old.Name.Trim(), ClientRequestId = null }),
+                CreateModpackServerRequest pack when job.Type == "InstallModpack" &&
+                    JsonSerializer.Deserialize<CreateModpackServerRequest>(job.InputJson) is { } old =>
+                    (pack with { Name = pack.Name?.Trim() ?? "", ClientRequestId = null, SelectedOptionalFiles = null }) ==
+                    (old with { Name = old.Name.Trim(), ClientRequestId = null, SelectedOptionalFiles = null }) &&
+                    (pack.SelectedOptionalFiles is null) == (old.SelectedOptionalFiles is null) &&
+                    (pack.SelectedOptionalFiles ?? []).Order(StringComparer.Ordinal).SequenceEqual((old.SelectedOptionalFiles ?? []).Order(StringComparer.Ordinal)),
+                _ => false
+            };
+        }
+        catch (JsonException) { return false; }
+    }
+
     private async Task<(ServerEntity Server, JobDto Job)?> ExistingCreateAsync(
-        StateDbContext db, string? clientRequestId, CancellationToken cancellationToken)
+        StateDbContext db, string? clientRequestId, object request, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(clientRequestId)) return null;
         var job = await db.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.ClientRequestId == clientRequestId, cancellationToken);
-        if (job?.ServerId is not { } serverId) return null;
+        if (job is null) return null;
+        if (job.ServerId is not { } serverId || !SameCreation(job, request))
+            throw PanelProblems.Conflict("REQUEST_ID_CONFLICT", "This request ID belongs to another operation. Review the original job in Activity.");
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken);
         var dto = await operations.GetAsync(job.Id, cancellationToken);
-        return server is not null && dto is not null ? (server, dto) : null;
+        return server is not null && dto is not null ? (server, dto)
+            : throw PanelProblems.Conflict("REQUEST_ID_CONFLICT", "This request has already been used. The original registration is unavailable.");
     }
 
-    internal async Task InstallAsync(Guid id, Guid jobId, bool includeExperimental, CancellationToken cancellationToken)
+    internal async Task InstallAsync(Guid id, Guid jobId, bool includeExperimental, CancellationToken token,
+        CustomJarService.ClaimedCustomJar? jar = null, ModpackService.ClaimedModpack? pack = null,
+        IReadOnlyCollection<string>? selectedOptionalFiles = null)
     {
-        using var serverLock = await keyedLock.AcquireAsync(id, cancellationToken);
+        using var jarClaim = jar;
+        using var packClaim = pack;
+        using var serverLock = await keyedLock.AcquireAsync(id, token);
         var stage = Path.Combine(paths.Staging, $"install-{id:N}-{jobId:N}");
+        Task Progress(int percent, string message) => operations.ProgressAsync(jobId, percent, message, token);
         try
         {
             PrepareStageDirectory(stage);
-            await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-            var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
-            var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
-            await operations.ProgressAsync(jobId, 10, "Resolving official distribution metadata", cancellationToken);
-            var plan = await catalog.ResolveAsync(server.Kind, server.Version, server.DistributionBuild, server.LoaderVersion, server.InstallerVersion, includeExperimental, cancellationToken);
-            EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
-            var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage,
-                (p, m) => operations.ProgressAsync(jobId, p, m, cancellationToken), 25, 55, cancellationToken);
-            ApplyStagedDistribution(server, staged);
-            await operations.ProgressAsync(jobId, 80, "Writing initial configuration", cancellationToken);
-            if (server.Kind == ServerKind.Velocity)
+            await using var db = await stateFactory.CreateDbContextAsync(token);
+            var server = await db.Servers.FindAsync([id], token) ?? throw PanelProblems.NotFound("Server");
+            var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, token);
+            string installed;
+            if (jar is not null)
             {
-                // Start from the template inside the verified JAR so the file matches this Velocity version.
-                var template = await VelocityToml.ReadBundledDefaultAsync(Path.Combine(stage, "server.jar"), cancellationToken);
-                await File.WriteAllTextAsync(Path.Combine(stage, VelocityToml.FileName), VelocityToml.PrepareInitial(template, server.Port), new UTF8Encoding(false), cancellationToken);
-                await VelocityProxyService.WriteSecretAsync(stage, Path.Combine(stage, VelocityToml.DefaultSecretFile), cancellationToken);
-                Directory.CreateDirectory(Path.Combine(stage, "plugins"));
+                server.RequiredJavaMajor = MinecraftJavaVersion.Required(server.Version);
+                EnsureJavaCompatible(server, runtime.Major, server.RequiredJavaMajor);
+                await Progress(30, "Validating the uploaded executable JAR");
+                CustomJarService.ValidateExecutableJar(jar.JarPath);
+                server.LaunchMode = LaunchMode.Jar;
+                server.LaunchTarget = "custom-server.jar";
+                server.IsExperimental = false;
+                File.Copy(jar.JarPath, Path.Combine(stage, server.LaunchTarget), false);
+                await Progress(70, "Writing initial configuration");
+                await WriteEulaAndPropertiesAsync(stage, server, mergeExisting: false, token);
+                installed = $"Installed custom JAR {jar.FileName} for Minecraft {server.Version}.";
             }
-            else await WriteEulaAndPropertiesAsync(stage, server, mergeExisting: false, cancellationToken);
+            else
+            {
+                installed = await PrepareDistributionAsync(server, runtime, stage, includeExperimental,
+                    pack, selectedOptionalFiles, Progress, token);
+            }
+
             MoveStageToInstance(id, stage);
-            if (permissions is not null) await permissions.NormalizeInstanceAsync(id, cancellationToken);
-            server.State = ServerState.Stopped; server.UpdatedAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(cancellationToken);
-            await console.AppendAsync(id, "system", $"Installed {server.Kind} {server.Version}{(server.DistributionBuild is null ? "" : $" build {server.DistributionBuild}")} from verified official metadata.", cancellationToken);
-            await operations.ProgressAsync(jobId, 95, "Installation complete", cancellationToken);
+            // Custom JAR installs persist the new launch target before permission repair.
+            if (jar is null && permissions is not null) await permissions.NormalizeInstanceAsync(id, token);
+            server.State = ServerState.Stopped;
+            server.UpdatedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(token);
+            if (jar is not null && permissions is not null) await permissions.NormalizeInstanceAsync(id, token);
+            await console.AppendAsync(id, "system", installed, token);
+            await Progress(95, jar is not null ? "Custom JAR installation complete" :
+                pack is not null ? "Modpack installation complete" : "Installation complete");
         }
         catch
         {
-            await MarkInstallFailedAsync(id, "Installation failed. No partial server directory was activated.", "standard");
+            if (pack is not null) modpacks.Delete(id);
+            var label = jar is not null ? "custom JAR" : pack is not null ? "modpack" : "standard";
+            var failure = pack is null ? "Installation failed." : "Modpack installation failed.";
+            await MarkInstallFailedAsync(id, jar is not null ? null : failure + " No partial server directory was activated.", label);
             throw;
         }
         finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
     }
 
-    private async Task InstallCustomJarAsync(
-        Guid id, Guid jobId, CustomJarService.ClaimedCustomJar claim, CancellationToken cancellationToken)
+    private async Task<string> PrepareDistributionAsync(ServerEntity server, JavaRuntimeEntity runtime, string stage,
+        bool includeExperimental, ModpackService.ClaimedModpack? pack, IReadOnlyCollection<string>? optionalFiles,
+        Func<int, string, Task> progress, CancellationToken token)
     {
-        using (claim)
-        using (await keyedLock.AcquireAsync(id, cancellationToken))
+        await progress(pack is null ? 10 : 5, pack is null
+            ? "Resolving official distribution metadata" : "Resolving modpack server distribution");
+        var plan = await catalog.ResolveAsync(server.Kind, server.Version, server.DistributionBuild,
+            server.LoaderVersion, server.InstallerVersion, includeExperimental, token);
+        EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
+        var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage, progress,
+            pack is null ? 25 : 15, pack is null ? 55 : 25, token);
+        ApplyStagedDistribution(server, staged);
+        if (pack is not null)
         {
-            var stage = Path.Combine(paths.Staging, $"install-{id:N}-{jobId:N}");
-            try
-            {
-                PrepareStageDirectory(stage);
-                await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-                var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
-                var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
-                var requiredJava = MinecraftJavaVersion.Required(server.Version);
-                EnsureJavaCompatible(server, runtime.Major, requiredJava);
-                await operations.ProgressAsync(jobId, 30, "Validating the uploaded executable JAR", cancellationToken);
-                CustomJarService.ValidateExecutableJar(claim.JarPath);
-                File.Copy(claim.JarPath, Path.Combine(stage, "custom-server.jar"), false);
-                await operations.ProgressAsync(jobId, 70, "Writing initial configuration", cancellationToken);
-                await WriteEulaAndPropertiesAsync(stage, server, mergeExisting: false, cancellationToken);
-                MoveStageToInstance(id, stage);
-                server.LaunchMode = LaunchMode.Jar;
-                server.LaunchTarget = "custom-server.jar";
-                server.RequiredJavaMajor = requiredJava;
-                server.IsExperimental = false;
-                server.State = ServerState.Stopped;
-                server.UpdatedAt = DateTimeOffset.UtcNow;
-                await db.SaveChangesAsync(cancellationToken);
-                if (permissions is not null) await permissions.NormalizeInstanceAsync(id, cancellationToken);
-                await console.AppendAsync(id, "system", $"Installed custom JAR {claim.FileName} for Minecraft {server.Version}.", cancellationToken);
-                await operations.ProgressAsync(jobId, 95, "Custom JAR installation complete", cancellationToken);
-            }
-            catch
-            {
-                await MarkInstallFailedAsync(id, null, "custom JAR");
-                throw;
-            }
-            finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
+            var files = await modpacks.InstallFilesAsync(pack, stage, optionalFiles, progress, token);
+            await progress(75, "Applying server configuration");
+            await WriteEulaAndPropertiesAsync(stage, server, mergeExisting: true, token);
+            await modpacks.CommitBaselineAsync(server, pack, files, stage, token);
+            return $"Installed modpack {server.ModpackName} {server.ModpackVersion} for {server.Kind} {server.Version}.";
         }
+
+        await progress(80, "Writing initial configuration");
+        if (server.Kind == ServerKind.Velocity)
+        {
+            // The verified JAR contains the template for this exact Velocity version.
+            var template = await VelocityToml.ReadBundledDefaultAsync(Path.Combine(stage, "server.jar"), token);
+            await File.WriteAllTextAsync(Path.Combine(stage, VelocityToml.FileName),
+                VelocityToml.PrepareInitial(template, server.Port), new UTF8Encoding(false), token);
+            await VelocityProxyService.WriteSecretAsync(stage, Path.Combine(stage, VelocityToml.DefaultSecretFile), token);
+            Directory.CreateDirectory(Path.Combine(stage, "plugins"));
+        }
+        else await WriteEulaAndPropertiesAsync(stage, server, mergeExisting: false, token);
+        var build = server.DistributionBuild is null ? "" : $" build {server.DistributionBuild}";
+        return $"Installed {server.Kind} {server.Version}{build} from verified official metadata.";
     }
 
-    private async Task InstallModpackAsync(
-        Guid id, Guid jobId, ModpackService.ClaimedModpack claim,
-        IReadOnlyCollection<string>? selectedOptionalFiles, CancellationToken cancellationToken)
-    {
-        using (claim)
-        using (await keyedLock.AcquireAsync(id, cancellationToken))
-        {
-            var stage = Path.Combine(paths.Staging, $"install-{id:N}-{jobId:N}");
-            try
-            {
-                PrepareStageDirectory(stage);
-                await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-                var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
-                var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
-                await operations.ProgressAsync(jobId, 5, "Resolving modpack server distribution", cancellationToken);
-                var plan = await catalog.ResolveAsync(server.Kind, server.Version, server.DistributionBuild,
-                    server.LoaderVersion, server.InstallerVersion, true, cancellationToken);
-                EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
-                var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage,
-                    (p, m) => operations.ProgressAsync(jobId, p, m, cancellationToken), 15, 25, cancellationToken);
-                ApplyStagedDistribution(server, staged);
-                var installed = await modpacks.InstallFilesAsync(claim, stage, selectedOptionalFiles,
-                    (progress, message) => operations.ProgressAsync(jobId, progress, message, cancellationToken),
-                    cancellationToken);
-                await operations.ProgressAsync(jobId, 75, "Applying server configuration", cancellationToken);
-                await WriteEulaAndPropertiesAsync(stage, server, mergeExisting: true, cancellationToken);
-                await modpacks.CommitBaselineAsync(server, claim, installed, stage, cancellationToken);
-                MoveStageToInstance(id, stage);
-                if (permissions is not null) await permissions.NormalizeInstanceAsync(id, cancellationToken);
-                server.State = ServerState.Stopped;
-                server.UpdatedAt = DateTimeOffset.UtcNow;
-                await db.SaveChangesAsync(cancellationToken);
-                await console.AppendAsync(id, "system",
-                    $"Installed modpack {server.ModpackName} {server.ModpackVersion} for {server.Kind} {server.Version}.",
-                    cancellationToken);
-                await operations.ProgressAsync(jobId, 95, "Modpack installation complete", cancellationToken);
-            }
-            catch
-            {
-                modpacks.Delete(id);
-                await MarkInstallFailedAsync(id, "Modpack installation failed. No partial server directory was activated.", "modpack");
-                throw;
-            }
-            finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
-        }
-    }
-
-    private async Task UpdateAsync(Guid id, Guid jobId, CancellationToken cancellationToken)
+    private async Task UpdateAsync(Guid id, Guid jobId, string? revision, CancellationToken cancellationToken)
     {
         using var serverLock = await keyedLock.AcquireAsync(id, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         if (server.State != ServerState.Stopped) throw PanelProblems.Conflict("SERVER_NOT_STOPPED", "Stop the server before updating it.");
+        if (server.RecoveryRequired) throw PanelProblems.Conflict("RECOVERY_REQUIRED", "Complete recovery before updating.");
         var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
-        server.State = ServerState.Updating; await db.SaveChangesAsync(cancellationToken);
+        var original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(server);
         var stage = Path.Combine(paths.Staging, $"update-{id:N}-{jobId:N}");
+        var rollback = Path.Combine(paths.Staging, $"software-rollback-{id:N}-{jobId:N}");
+        SoftwareActivationService.ActivationTransaction? activation = null;
+        server.State = ServerState.Updating;
+        await db.SaveChangesAsync(cancellationToken);
         try
         {
             Directory.CreateDirectory(stage);
             await operations.ProgressAsync(jobId, 15, "Resolving latest pinned-version build", cancellationToken);
             var plan = await catalog.ResolveAsync(server.Kind, server.Version, null, null, null, server.IsExperimental, cancellationToken);
+            ServerSoftwareService.CheckReview(server, revision, plan);
             EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
-            var artifact = Path.Combine(stage, plan.Artifact.FileName);
-            IReadOnlyList<string> changedPaths;
-            await downloads.DownloadAsync(plan.Artifact, artifact, cancellationToken);
-            await operations.ProgressAsync(jobId, 60, "Activating verified update", cancellationToken);
-            if (IsModLoader(server.Kind))
-            {
-                var launch = await RunLoaderInstallerAsync(server, runtime.Path, plan, artifact, stage, cancellationToken);
-                File.Delete(artifact);
-                changedPaths = Directory.EnumerateFileSystemEntries(stage, "*", SearchOption.AllDirectories)
-                    .Select(path => Path.Combine(paths.Instance(id), Path.GetRelativePath(stage, path)))
-                    .ToArray();
-                CopyDirectory(stage, paths.Instance(id));
-                server.LaunchMode = launch.Mode; server.LaunchTarget = launch.Target;
-                server.LoaderVersion = plan.LoaderVersion; server.InstallerVersion = plan.InstallerVersion;
-            }
-            else
-            {
-                var serverJar = Path.Combine(paths.Instance(id), "server.jar");
-                File.Move(artifact, serverJar, true);
-                changedPaths = [serverJar];
-                server.DistributionBuild = plan.Build;
-            }
-            server.RequiredJavaMajor = plan.RequiredJavaMajor;
-            server.IsExperimental = plan.Experimental;
-            server.State = ServerState.Stopped; server.RestartRequired = false; server.UpdatedAt = DateTimeOffset.UtcNow;
+            var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage,
+                (progress, message) => operations.ProgressAsync(jobId, progress, message, cancellationToken), 30, 50, cancellationToken);
+            if (!IsModLoader(server.Kind))
+                staged = StageLaunchTarget(stage, server.LaunchTarget, staged);
+            await operations.ProgressAsync(jobId, 70, $"Activating {staged.LaunchTarget}", cancellationToken);
+            activation = activations.Begin(id, stage, rollback, original);
+            activation.Activate();
+            var target = ProcessSupervisor.ResolveLaunchTarget(paths.Instance(id), staged.LaunchTarget);
+            if (!File.Exists(target) || !activation.ActivatedPaths.Contains(target, StringComparer.Ordinal))
+                throw PanelProblems.Conflict("UPDATE_TARGET_MISSING", "The update did not contain its declared launch target.");
+            if (permissions is not null) await permissions.NormalizeMutationsAsync(id, activation.ActivatedPaths, cancellationToken);
+            ApplyStagedDistribution(server, staged);
+            server.State = ServerState.Stopped;
+            server.RestartRequired = false;
+            server.UpdatedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(cancellationToken);
-            if (permissions is not null) await permissions.NormalizeMutationsAsync(id, changedPaths, cancellationToken);
-            await console.AppendAsync(id, "system", server.Kind == ServerKind.Velocity
-                ? $"Updated Velocity {server.Version} to build {server.DistributionBuild}."
-                : $"Updated {server.Kind} for Minecraft {server.Version}.", cancellationToken);
+            activation.MarkCommitted();
+            try { activation.Commit(); }
+            catch (Exception exception) { logger.LogWarning(exception, "Committed update for {ServerId} requires rollback cleanup", id); }
+            try
+            {
+                await console.AppendAsync(id, "system", $"Updated {server.Kind} {server.Version} at {server.LaunchTarget} to build {server.DistributionBuild ?? server.LoaderVersion}.", cancellationToken);
+            }
+            catch (Exception exception) { logger.LogWarning(exception, "Could not append update log for {ServerId}", id); }
         }
         catch
         {
-            server.State = ServerState.Stopped; await db.SaveChangesAsync(CancellationToken.None); throw;
+            if (activation?.IsCommitRecorded != true)
+            {
+                original.Restore(server);
+                try { activation?.PrepareRollback(); activation?.Rollback(); }
+                catch (Exception failure)
+                {
+                    server.RequireRecovery("Update rollback failed. Preserve the software recovery files.");
+                    logger.LogError(failure, "Update rollback failed for {ServerId}", id);
+                }
+                await db.SaveChangesAsync(CancellationToken.None);
+            }
+            throw;
         }
-        finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
+        finally
+        {
+            try { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
+            catch (Exception exception) { logger.LogWarning(exception, "Could not clean up update staging for {ServerId}", id); }
+        }
+    }
+
+    internal static StagedOfficialDistribution StageLaunchTarget(string stage, string target, StagedOfficialDistribution staged)
+    {
+        if (!target.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+            throw PanelProblems.Conflict("UPDATE_TARGET_INVALID", "Review the launch target in Runtime before updating.");
+        var destination = ProcessSupervisor.ResolveLaunchTarget(stage, target);
+        var source = ProcessSupervisor.ResolveLaunchTarget(stage, staged.LaunchTarget);
+        if (!string.Equals(source, destination, StringComparison.Ordinal))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Move(source, destination);
+        }
+        return staged with { LaunchTarget = Path.GetRelativePath(stage, destination).Replace(Path.DirectorySeparatorChar, '/') };
     }
 
     internal async Task<(LaunchMode Mode, string Target)> RunLoaderInstallerAsync(
@@ -598,17 +602,6 @@ public sealed partial class ServerInstallerService(
             { logger.LogError(exception, "Loader installer console persistence failed for {ServerId}; continuing to drain {Stream}", id, stream); }
         }
     }
-
-    private static void CopyDirectory(string source, string destination)
-    {
-        if (!Directory.Exists(source)) return;
-        Directory.CreateDirectory(destination);
-        foreach (var file in Directory.EnumerateFiles(source)) File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), true);
-        foreach (var directory in Directory.EnumerateDirectories(source)) CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
-    }
-
-    private static string SoftwareName(ServerEntity server) =>
-        server.Kind == ServerKind.Velocity ? $"Velocity {server.Version}" : $"Minecraft {server.Version}";
 
     internal static bool IsModLoader(ServerKind kind) => kind is ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge;
 

@@ -70,6 +70,8 @@ public sealed class ServerEntity
     [MaxLength(32)] public string? ModpackSource { get; set; }
     // Normalized JSON list of paths server backups leave out (exports stay complete). See BackupExclusions.
     public string? BackupExclusionsJson { get; set; }
+    public int? BackupTargetMinutes { get; set; }
+    public int? BackupGraceMinutes { get; set; }
     public DateTimeOffset EulaAcceptedAt { get; set; }
     public bool RestartRequired { get; set; }
     public int CrashAttempts { get; set; }
@@ -149,6 +151,16 @@ public sealed class JavaRuntimeEntity
     public DateTimeOffset LastSeenAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
+public sealed class ExtensionBatchEntity
+{
+    public Guid Id { get; set; }
+    public Guid ServerId { get; set; }
+    public required string Folder { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public required string RequestHash { get; set; }
+    public required string EntriesJson { get; set; }
+}
+
 public sealed class JobEntity
 {
     public Guid Id { get; set; }
@@ -158,6 +170,9 @@ public sealed class JobEntity
     public JobState State { get; set; } = JobState.Queued;
     public string? InputJson { get; set; }
     public Guid? RetryOf { get; set; }
+    public Guid? ResultBackupId { get; set; }
+    public string? ErrorCode { get; set; }
+    public string? ReplacementsJson { get; set; }
     public bool CancellationRequested { get; set; }
     public int Progress { get; set; }
     [MaxLength(1024)] public string? Message { get; set; }
@@ -194,6 +209,9 @@ public sealed class IncidentEntity
     public DateTimeOffset? ResolvedAt { get; set; }
     public DateTimeOffset? NotifiedAt { get; set; }
     public DateTimeOffset? RecoveryNotifiedAt { get; set; }
+    public int NoticeFailures { get; set; }
+    public DateTimeOffset? NextNoticeAt { get; set; }
+    public string? NoticeError { get; set; }
 }
 
 public sealed class AuditEventEntity

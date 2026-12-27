@@ -13,17 +13,55 @@ public sealed class FileManagerServiceTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), "mcpanel-files-tests-" + Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public async Task Managed_properties_cannot_bypass_the_settings_editor()
+    {
+        var (paths, options) = CreatePaths(); var id = Guid.NewGuid();
+        var root = paths.Instance(id);
+        Directory.CreateDirectory(root);
+        await File.WriteAllTextAsync(Path.Combine(root, "server.properties"), "server-port=25565");
+        var service = CreateService(paths, options, id, ServerState.Stopped, false);
+        var snapshot = await service.ReadSnapshotAsync(id, "server.properties", default);
+        Assert.Equal("properties", Assert.Single(service.List(id, "")).ManagedBy);
+        await Assert.ThrowsAsync<PanelException>(() => service.WriteTextAsync(id, "server.properties", "server-port=25566", default, snapshot.Revision));
+        await Assert.ThrowsAsync<PanelException>(() => service.DeleteAsync(id, "server.properties", default));
+        await Assert.ThrowsAsync<PanelException>(() => service.MoveAsync(id, "server.properties", "server.old", default));
+        CreateArchive(Path.Combine(root, "config.zip"), ("server.properties", "server-port=25566"));
+        await Assert.ThrowsAsync<PanelException>(() => service.PreviewArchiveAsync(id, "config.zip", "", default));
+        Assert.Equal("server-port=25565", await File.ReadAllTextAsync(Path.Combine(root, "server.properties")));
+    }
+
+    [Fact]
+    public async Task Replacement_upload_requires_the_version_the_operator_reviewed()
+    {
+        var (paths, options) = CreatePaths();
+        var id = Guid.NewGuid();
+        Directory.CreateDirectory(paths.Instance(id));
+        var filePath = Path.Combine(paths.Instance(id), "notes");
+        await File.WriteAllTextAsync(filePath, "old");
+        var service = CreateService(paths, options, id, ServerState.Stopped, false);
+        var reviewed = await service.FileRevisionAsync(id, "notes", default);
+        using var contents = new MemoryStream("new"u8.ToArray());
+        var file = new Microsoft.AspNetCore.Http.FormFile(contents, 0, 3, "file", "notes");
+        await File.WriteAllTextAsync(filePath, "alt");
+        var error = await Assert.ThrowsAsync<PanelException>(() => service.UploadAsync(id, "", file, default, true, reviewed.Revision));
+        Assert.Equal("FILE_REVISION_CONFLICT", error.Code);
+        Assert.Equal("alt", await File.ReadAllTextAsync(filePath));
+        await service.UploadAsync(id, "", file, default, true, (await service.FileRevisionAsync(id, "notes", default)).Revision);
+        Assert.Equal("new", await File.ReadAllTextAsync(filePath));
+    }
+
+    [Fact]
     public async Task Concurrent_file_edit_is_rejected_without_overwriting_the_newer_content()
     {
         var (paths, options) = CreatePaths(); var id = Guid.NewGuid();
         Directory.CreateDirectory(paths.Instance(id));
-        await File.WriteAllTextAsync(Path.Combine(paths.Instance(id), "server.properties"), "motd=old");
+        await File.WriteAllTextAsync(Path.Combine(paths.Instance(id), "notes.txt"), "motd=old");
         var service = CreateService(paths, options, id, ServerState.Stopped, false);
-        var first = await service.ReadSnapshotAsync(id, "server.properties", default);
-        await service.WriteTextAsync(id, "server.properties", "motd=other-admin", default, first.Revision);
-        var error = await Assert.ThrowsAsync<PanelException>(() => service.WriteTextAsync(id, "server.properties", "motd=my-draft", default, first.Revision));
+        var first = await service.ReadSnapshotAsync(id, "notes.txt", default);
+        await service.WriteTextAsync(id, "notes.txt", "motd=other-admin", default, first.Revision);
+        var error = await Assert.ThrowsAsync<PanelException>(() => service.WriteTextAsync(id, "notes.txt", "motd=my-draft", default, first.Revision));
         Assert.Equal("FILE_REVISION_CONFLICT", error.Code);
-        Assert.Equal("motd=other-admin", await File.ReadAllTextAsync(Path.Combine(paths.Instance(id), "server.properties")));
+        Assert.Equal("motd=other-admin", await File.ReadAllTextAsync(Path.Combine(paths.Instance(id), "notes.txt")));
     }
 
     [Fact]
@@ -160,7 +198,16 @@ public sealed class FileManagerServiceTests : IDisposable
             ("nested/new.txt", "nested-new"));
         var service = CreateService(paths, options, serverId, ServerState.Stopped, false);
 
-        await service.ExtractAsync(serverId, "compatible.zip", "destination", CancellationToken.None);
+        var preview = await service.PreviewArchiveAsync(serverId, "compatible.zip", "destination", default);
+        Assert.Equal("destination/replace.txt", Assert.Single(preview.Replacements).Path);
+        var unconfirmed = await Assert.ThrowsAsync<PanelException>(() => service.ExtractAsync(serverId, "compatible.zip", "destination", default));
+        Assert.Equal("CONFIRM_REPLACEMENTS", unconfirmed.Code);
+        await File.WriteAllTextAsync(Path.Combine(destination, "replace.txt"), "changed");
+        var stale = await Assert.ThrowsAsync<PanelException>(() => service.ExtractAsync(serverId, "compatible.zip", "destination", default, preview.Revision, true));
+        Assert.Equal("ARCHIVE_CHANGED", stale.Code);
+        Assert.Equal("changed", await File.ReadAllTextAsync(Path.Combine(destination, "replace.txt")));
+        preview = await service.PreviewArchiveAsync(serverId, "compatible.zip", "destination", default);
+        await service.ExtractAsync(serverId, "compatible.zip", "destination", CancellationToken.None, preview.Revision, true);
 
         Assert.Equal("new", await File.ReadAllTextAsync(Path.Combine(destination, "replace.txt")));
         Assert.Equal("keep", await File.ReadAllTextAsync(Path.Combine(destination, "keep.txt")));
@@ -316,6 +363,86 @@ public sealed class FileManagerServiceTests : IDisposable
         Assert.Equal(404, exception.StatusCode);
         Assert.Equal("NOT_FOUND", exception.Code);
         Assert.False(Directory.Exists(paths.Instance(serverId)));
+    }
+
+    [Theory]
+    [InlineData("note.txt")]
+    [InlineData("world")]
+    public async Task Delete_requires_a_current_confirmation_including_nested_content(string path)
+    {
+        var (paths, options) = CreatePaths();
+        var id = Guid.NewGuid();
+        var root = paths.Instance(id);
+        Directory.CreateDirectory(Path.Combine(root, "world", "region"));
+        var file = Path.Combine(root, path == "world" ? "world/region/note.txt" : path);
+        await File.WriteAllTextAsync(file, "first");
+        var service = CreateService(paths, options, id, ServerState.Stopped, false);
+        var preview = await service.PreviewDeleteAsync(id, path, default);
+        Assert.Equal(1, preview.Files);
+        Assert.Equal(5, preview.Size);
+        await Assert.ThrowsAsync<PanelException>(() => service.DeleteAsync(id, path, default));
+        await File.WriteAllTextAsync(file, "other");
+        File.SetLastWriteTimeUtc(file, preview.ModifiedAt.UtcDateTime);
+        var conflict = await Assert.ThrowsAsync<PanelException>(() => service.DeleteAsync(id, path, default, preview.Revision));
+        Assert.Equal("FILE_REVISION_CONFLICT", conflict.Code);
+        Assert.Equal("other", await File.ReadAllTextAsync(file));
+        var fresh = await service.PreviewDeleteAsync(id, path, default);
+        await service.DeleteAsync(id, path, default, fresh.Revision);
+        Assert.False(File.Exists(file));
+        await Assert.ThrowsAsync<PanelException>(() => service.PreviewDeleteAsync(id, ".", default));
+        Assert.True(Directory.Exists(root));
+    }
+
+    [Theory]
+    [InlineData("before")]
+    [InlineData("replaced")]
+    [InlineData("restoring")]
+    [InlineData("missing-plan")]
+    [InlineData("conflict")]
+    [InlineData("committed")]
+    [InlineData("running")]
+    public async Task Startup_resumes_interrupted_extractions_without_clobbering_new_edits(string interruption)
+    {
+        var (paths, options) = CreatePaths();
+        var id = Guid.NewGuid();
+        var root = paths.Instance(id);
+        Directory.CreateDirectory(root);
+        var target = Path.Combine(root, "existing.txt");
+        await File.WriteAllTextAsync(target, "original");
+        var service = CreateService(paths, options, id, ServerState.Stopped, false);
+        var original = await service.FileRevisionAsync(id, "existing.txt", default);
+        var transaction = new ExtractionTransaction(paths, id);
+        Directory.CreateDirectory(Path.Combine(transaction.Stage, "nested"));
+        await File.WriteAllTextAsync(Path.Combine(transaction.Stage, "existing.txt"), "replacement");
+        await File.WriteAllTextAsync(Path.Combine(transaction.Stage, "nested/new.txt"), "new");
+        await transaction.PrepareAsync(root, [original], default);
+        if (interruption != "before") await transaction.ApplyAsync(default);
+        var plan = Path.Combine(transaction.Work, "plan.json");
+        if (interruption == "missing-plan") File.Move(plan, plan + ".saved");
+        if (interruption == "committed")
+            DurableFile.WriteJournal(Path.Combine(transaction.Work, "committed"), id, System.Text.Json.JsonSerializerOptions.Default);
+        if (interruption == "restoring") File.Move(target, Path.Combine(transaction.Stage, "existing.txt"));
+        if (interruption == "conflict") await File.WriteAllTextAsync(target, "later edit");
+        var factory = TestDbFactory<StateDbContext>.State(Directory.GetFiles(options.DataDirectory, "file-tests-*.db").Single());
+        await using var state = factory.CreateDbContext();
+        var server = await state.Servers.SingleAsync();
+        if (interruption == "running") { server.State = ServerState.Running; await state.SaveChangesAsync(); }
+        var logger = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+        await ExtractionTransaction.RecoverAsync(paths, state, logger, default, persistent: true);
+        if (interruption is "conflict" or "running" or "missing-plan")
+        {
+            Assert.True(server.RecoveryRequired);
+            Assert.True(Directory.Exists(transaction.Work));
+            Assert.Equal(interruption == "conflict" ? "later edit" : "replacement", await File.ReadAllTextAsync(target));
+            if (interruption == "missing-plan") File.Move(plan + ".saved", plan);
+            if (interruption == "conflict") await File.WriteAllTextAsync(target, "replacement");
+            await ExtractionTransaction.RecoverAsync(paths, state, logger, default, id);
+        }
+        await ExtractionTransaction.RecoverAsync(paths, state, logger, default);
+        Assert.False(server.RecoveryRequired);
+        Assert.False(Directory.Exists(transaction.Work));
+        Assert.Equal(interruption == "committed" ? "replacement" : "original", await File.ReadAllTextAsync(target));
+        Assert.Equal(interruption == "committed", Directory.Exists(Path.Combine(root, "nested")));
     }
 
     private (PanelPaths Paths, PanelOptions Options) CreatePaths()

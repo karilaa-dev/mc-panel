@@ -55,21 +55,7 @@ public sealed class SoftwareActivationService(
                 if (activation?.IsCommitRecorded != true && serverId is { } id)
                 {
                     unrecovered.Add(id);
-                    try
-                    {
-                        var server = await state.Servers.SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
-                        if (server is not null)
-                        {
-                            server.RequireRecovery("Interrupted recovery could not restore the original files. Recovery artifacts have been preserved.");
-                            server.ProcessId = null;
-                            server.UpdatedAt = DateTimeOffset.UtcNow;
-                            await state.SaveChangesAsync(cancellationToken);
-                        }
-                    }
-                    catch (Exception stateException) when (stateException is not OperationCanceledException)
-                    {
-                        logger.LogError(stateException, "Could not block server {ServerId} after activation recovery failed", id);
-                    }
+                    await ServerLifecycle.BlockAfterRollbackFailureAsync(state, id, logger, cancellationToken);
                 }
                 logger.LogError(exception, "Could not recover server core activation journal {RollbackDirectory}; preserving it for recovery", rollback);
             }
@@ -92,7 +78,8 @@ public sealed class SoftwareActivationService(
         foreach (var directory in Directory.EnumerateDirectories(paths.Staging))
         {
             var name = Path.GetFileName(directory);
-            if (name.StartsWith("software-rollback-", StringComparison.Ordinal) ||
+            if (name.StartsWith(ExtractionTransaction.Prefix, StringComparison.Ordinal) ||
+                name.StartsWith("software-rollback-", StringComparison.Ordinal) ||
                 name.StartsWith("backup-restore-", StringComparison.Ordinal) ||
                 (name.StartsWith(ExtensionReplacement.Prefix, StringComparison.Ordinal) &&
                  !name.StartsWith(ExtensionReplacement.CleanupPrefix, StringComparison.Ordinal))) continue;

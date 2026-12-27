@@ -44,6 +44,22 @@ public sealed class GatePersistentRuntimeTests : IAsyncLifetime
         Assert.Equal(RuntimeProcessState.Stopped, secondStopped.State);
     }
 
+    [Fact]
+    public async Task Valid_custom_Gate_memory_launches_and_reports_its_running_binary_and_listener()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var port = FreePort();
+        var launch = (await LaunchAsync(Guid.NewGuid(), port)) with { MemoryLimitMb = 320, GamePort = port };
+        await Assert.ThrowsAsync<InvalidDataException>(() => _engine.StartAsync(launch with { MemoryLimitMb = 321 }, default));
+        var started = await _engine.StartAsync(launch, default);
+        Assert.Equal(RuntimeProcessState.Running, started.State);
+        Assert.Equal("test", started.GateVersion);
+        Assert.Equal("test", _engine.Snapshot().Single().GateVersion);
+        Assert.True(GateProxyService.HasListener(port));
+        await _engine.StopAsync(launch.ServerId, false, default);
+        Assert.False(GateProxyService.HasListener(port));
+    }
+
     private async Task<RuntimeLaunchRequest> LaunchAsync(Guid id, int port)
     {
         var version = Path.Combine(_paths.GateVersions(id), "test");

@@ -1,5 +1,10 @@
 export const MAX_BACKUP_EXCLUSIONS = 64
 
+/** Highlight paths that can leave a restored world out of step with a server. */
+export function criticalExclusions(paths:string[]){
+  return paths.filter(path=>/^(?:world[^/]*|playerdata|region|config|plugins|mods|libraries|server\.properties|velocity\.toml|ops\.json|whitelist\.json|[^/]+\.jar)(?:\/|$)/i.test(path))
+}
+
 export type PathExclusionState =
   | { kind: "direct" }
   | { kind: "inherited"; ancestor: string }
@@ -7,14 +12,14 @@ export type PathExclusionState =
   | { kind: "none" }
 
 /** Code-point comparison matching the API's `StringComparer.Ordinal` ordering. */
-export function compareOrdinal(left: string, right: string): number {
+function compareOrdinal(left: string, right: string): number {
   if (left < right) return -1
   if (left > right) return 1
   return 0
 }
 
 /** True when `path` is strictly inside `ancestor` on a slash boundary. */
-export function isWithinExcludedPath(path: string, ancestor: string): boolean {
+function isWithinExcludedPath(path: string, ancestor: string): boolean {
   return path.length > ancestor.length && path[ancestor.length] === "/" && path.startsWith(ancestor)
 }
 
@@ -33,12 +38,12 @@ export function backupExclusionPathError(path: string): string | undefined {
 }
 
 /** Returns the excluded ancestor folder covering `target`, if any. */
-export function findCoveringAncestor(excluded: readonly string[], target: string): string | undefined {
+function findCoveringAncestor(excluded: readonly string[], target: string): string | undefined {
   return excluded.find((path) => isWithinExcludedPath(target, path))
 }
 
 /** Returns all excluded paths strictly inside `folder`, sorted ordinally. */
-export function nestedExcludedPaths(excluded: readonly string[], folder: string): string[] {
+function nestedExcludedPaths(excluded: readonly string[], folder: string): string[] {
   return excluded.filter((path) => isWithinExcludedPath(path, folder)).sort(compareOrdinal)
 }
 

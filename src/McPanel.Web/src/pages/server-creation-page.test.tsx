@@ -4,7 +4,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerSummaryDto } from "@/lib/contracts"
-import { ServerCreationPage } from "@/pages/core-pages"
+import { ServerCreationPage } from "@/pages/create-server-page"
 
 vi.mock("@/lib/api", () => ({
   api: {

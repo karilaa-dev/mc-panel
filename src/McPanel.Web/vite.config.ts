@@ -31,14 +31,6 @@ export default defineConfig({
               name: "react-vendor",
               test: /node_modules\/(?:react|react-dom|scheduler|react-router|react-router-dom)\//,
             },
-            {
-              name: "ui-vendor",
-              test: /node_modules\/(?:@cloudflare\/kumo|@base-ui|@floating-ui)\//,
-            },
-            {
-              name: "data-vendor",
-              test: /node_modules\/(?:@tanstack|react-hook-form|zod|@hookform)\//,
-            },
           ],
         },
       },

@@ -82,7 +82,7 @@ public sealed class PluginFileInstallerService(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
                      ?? throw PanelProblems.NotFound("Server");
-        if (server.Kind is not (ServerKind.Paper or ServerKind.Velocity))
+        if (ExtensionIndexService.Folder(server.Kind) != "plugins")
             throw PanelProblems.Validation("Plugins are available only for Paper and Velocity servers.");
         if (!ServerLifecycle.IsStable(server.State, processStatus.IsRunning(serverId)))
             throw PanelProblems.Conflict("SERVER_BUSY", "Plugins cannot be changed while the server is changing state.");
@@ -226,28 +226,15 @@ public sealed class PluginFileInstallerService(
 
     private async Task<ServerKind> RequirePluginServerAsync(Guid serverId, CancellationToken cancellationToken)
     {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
-                     ?? throw PanelProblems.NotFound("Server");
-        if (server.Kind is not (ServerKind.Paper or ServerKind.Velocity))
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
+        if (ExtensionIndexService.Folder(server.Kind) != "plugins")
             throw PanelProblems.Validation("Plugins are available only for Paper and Velocity servers.");
         return server.Kind;
     }
 
     private async Task CopyToStageAsync(Stream source, string staged, CancellationToken cancellationToken)
     {
-        await using var output = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-            128 * 1024, FileOptions.Asynchronous);
-        var buffer = new byte[128 * 1024];
-        long total = 0;
-        int read;
-        while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
-        {
-            total += read;
-            if (total > options.Value.MaxUploadBytes) throw TooLarge();
-            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-        }
-        await output.FlushAsync(cancellationToken);
+        var total = await ArchiveIO.CopyToNewFileAsync(source, staged, options.Value.MaxUploadBytes, TooLarge, cancellationToken);
         if (total == 0) throw PanelProblems.Validation("Choose a non-empty plugin JAR.");
     }
 

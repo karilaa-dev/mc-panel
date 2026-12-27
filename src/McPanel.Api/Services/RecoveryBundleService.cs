@@ -17,21 +17,125 @@ public sealed class RecoveryBundleService(PanelPaths paths, IDbContextFactory<St
     public Task<Contracts.JobDto> QueueAsync(CancellationToken token) => jobs.EnqueueAsync("PanelRecovery", null,
         (_, job, cancellation) => CreateAsync(job, cancellation), token, inputJson: "{}");
 
+    private bool Configured => !string.IsNullOrWhiteSpace(options.Value.ReplicationDirectory);
+
+    private async Task<(DateTimeOffset Due, Guid? Retry)> NextAsync(StateDbContext db, CancellationToken token)
+    {
+        var latest = await db.RecoveryPoints.AsNoTracking().OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync(token);
+        var lastAttempt = await db.Jobs.AsNoTracking().Where(x => x.Type == "PanelRecovery" || x.Type == "PanelReplication")
+            .OrderByDescending(x => x.CreatedAt).Select(x => (DateTimeOffset?)x.CreatedAt).FirstOrDefaultAsync(token);
+        var now = DateTimeOffset.UtcNow;
+        var cooldown = (lastAttempt ?? DateTimeOffset.MinValue).AddMinutes(5);
+        var capture = latest?.CreatedAt.AddMinutes(options.Value.RecoveryIntervalMinutes) ?? now;
+        if (latest is not null && latest.VerifiedAt is null && File.Exists(Path.Combine(DirectoryPath, latest.FileName)))
+        {
+            var retry = latest.CreatedAt.AddMinutes(5);
+            if (cooldown > retry) retry = cooldown;
+            // A split local/remote failure should reuse the archive until the next scheduled capture.
+            if (retry < capture && now < capture) return (retry, latest.Id);
+        }
+        return (cooldown > capture ? cooldown : capture, null);
+    }
+
+    public async Task<object> StatusAsync(CancellationToken token)
+    {
+        await using var db = await factory.CreateDbContextAsync(token);
+        var points = await db.RecoveryPoints.AsNoTracking().OrderByDescending(x => x.CreatedAt).ToListAsync(token);
+        var (when, retry) = await NextAsync(db, token);
+        var (free, inFlight) = ArchiveIO.Space(paths.Data);
+        var files = points.Select(point => new
+        {
+            point.Id,
+            point.FileName,
+            point.Sha256,
+            point.CreatedAt,
+            point.Size,
+            point.VerifiedAt,
+            point.ReplicatedAt,
+            point.Error,
+            available = File.Exists(Path.Combine(DirectoryPath, point.FileName)),
+            includesInstances = !point.FileName.StartsWith("panel-settings-", StringComparison.Ordinal)
+        }).ToArray();
+        return new
+        {
+            configured = Configured,
+            intervalMinutes = options.Value.RecoveryIntervalMinutes,
+            points = files,
+            graceMinutes = Math.Clamp(options.Value.ReplicationGraceMinutes, 0, 10080),
+            remoteDeadline = BackupDeadlines.RemoteDeadline(options.Value,
+                files.FirstOrDefault(x => x.VerifiedAt != null && x.ReplicatedAt != null)?.CreatedAt, files.LastOrDefault()?.CreatedAt),
+            lastLocalAt = files.FirstOrDefault(x => x.available)?.CreatedAt,
+            lastVerifiedAt = files.Max(x => x.VerifiedAt),
+            nextAt = Configured ? (DateTimeOffset?)when : null,
+            retryId = Configured ? retry : null,
+            freeBytes = free,
+            reservedBytes = options.Value.ReservedDiskBytes,
+            inFlightBytes = inFlight,
+            usedBytes = files.Where(x => x.available).Sum(x => x.Size)
+        };
+    }
+
+    public async Task<Contracts.JobDto> RetryReplicationAsync(Guid id, CancellationToken token)
+    {
+        if (!Configured) throw PanelProblems.Conflict("REPLICATION_DISABLED", "Configure off-host replication first.");
+        await using var db = await factory.CreateDbContextAsync(token);
+        if (await db.Jobs.Where(JobLifecycle.Active).AnyAsync(x => x.Type == "PanelRecovery" || x.Type == "PanelReplication", token))
+            throw PanelProblems.Conflict("REPLICATION_ACTIVE", "A panel backup or copy is already active.");
+        var point = await db.RecoveryPoints.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, token) ?? throw PanelProblems.NotFound("Recovery point");
+        if (point.VerifiedAt.HasValue) throw PanelProblems.Conflict("ALREADY_VERIFIED", "This copy was verified already.");
+        if (!File.Exists(Path.Combine(DirectoryPath, point.FileName))) throw PanelProblems.NotFound("Local recovery file");
+        return await jobs.EnqueueAsync("PanelReplication", null, (_, job, ct) => RetryAsync(id, job, ct), token);
+    }
+
+    private async Task RetryAsync(Guid id, Guid job, CancellationToken token)
+    {
+        await _gate.WaitAsync(token);
+        try
+        {
+            await using var db = await factory.CreateDbContextAsync(token);
+            var point = await db.RecoveryPoints.SingleOrDefaultAsync(x => x.Id == id, token) ?? throw PanelProblems.NotFound("Recovery point");
+            if (point.VerifiedAt.HasValue) return;
+            var source = Path.Combine(DirectoryPath, point.FileName);
+            try
+            {
+                if (!Configured) throw PanelProblems.Conflict("REPLICATION_DISABLED", "Configure off-host replication first.");
+                await jobs.ProgressAsync(job, 10, "Checking the saved local archive", token);
+                if (await ArchiveIO.Sha256Async(source, token) != point.Sha256) throw new IOException("Local checksum changed. Capture a new panel backup.");
+                await jobs.ProgressAsync(job, 40, "Copying and verifying the existing archive", token);
+                await ReplicateAsync(source, options.Value.ReplicationDirectory!, point.Sha256, token);
+                point.ReplicatedAt = point.VerifiedAt = DateTimeOffset.UtcNow;
+                point.Error = null;
+                await db.SaveChangesAsync(token);
+                if (!await db.RecoveryPoints.AnyAsync(x => x.CreatedAt > point.CreatedAt && x.Error != null, token))
+                    await monitor.SetIncidentAsync("RECOVERY_BUNDLE_FAILED", null, "Saved panel backup copied and verified.", false, token);
+            }
+            catch (Exception error)
+            {
+                point.Error = error.Message;
+                await db.SaveChangesAsync(CancellationToken.None);
+                await monitor.SetIncidentAsync("RECOVERY_BUNDLE_FAILED", null, error.Message, true, CancellationToken.None);
+                throw;
+            }
+        }
+        finally { _gate.Release(); }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                if (!string.IsNullOrWhiteSpace(options.Value.ReplicationDirectory))
+                if (Configured)
                 {
                     await using var db = await factory.CreateDbContextAsync(stoppingToken);
-                    var latest = await db.RecoveryPoints.OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync(stoppingToken);
-                    var retryCutoff = DateTimeOffset.UtcNow.AddMinutes(-5);
-                    if ((latest is null || latest.CreatedAt < DateTimeOffset.UtcNow.AddMinutes(-options.Value.RecoveryIntervalMinutes) || latest.VerifiedAt is null && latest.CreatedAt < retryCutoff) &&
-                        !await db.Jobs.AnyAsync(x => x.Type == "PanelRecovery" && x.CreatedAt > retryCutoff, stoppingToken) &&
-                        !await db.Jobs.Where(JobLifecycle.Active).AnyAsync(x => x.Type == "PanelRecovery", stoppingToken))
-                        await QueueAsync(stoppingToken);
+                    var (when, retry) = await NextAsync(db, stoppingToken);
+                    if (DateTimeOffset.UtcNow >= when && !await db.Jobs.Where(JobLifecycle.Active)
+                        .AnyAsync(x => x.Type == "PanelRecovery" || x.Type == "PanelReplication", stoppingToken))
+                    {
+                        if (retry.HasValue) await RetryReplicationAsync(retry.Value, stoppingToken);
+                        else await QueueAsync(stoppingToken);
+                    }
                 }
             }
             catch (Exception exception) when (exception is not OperationCanceledException) { logger.LogError(exception, "Recovery scheduling failed"); }
@@ -104,7 +208,12 @@ public sealed class RecoveryBundleService(PanelPaths paths, IDbContextFactory<St
                 await monitor.SetIncidentAsync("RECOVERY_BUNDLE_FAILED", null, "Panel recovery completed.", false, token);
             }
             catch (Exception exception)
-            { point.Error = exception.Message; await db.SaveChangesAsync(CancellationToken.None); throw; }
+            {
+                point.Error = exception.Message;
+                await db.SaveChangesAsync(CancellationToken.None);
+                await RetainAsync(db, CancellationToken.None);
+                throw;
+            }
         }
         catch (Exception exception)
         {
@@ -123,8 +232,14 @@ public sealed class RecoveryBundleService(PanelPaths paths, IDbContextFactory<St
         if (!Directory.Exists(remote)) throw new IOException("Replication destination must already exist; check the off-host mount.");
         if (ArchiveIO.DataDrive(remote).DriveType != DriveType.Network || ArchiveIO.DataDrive(source).Name == ArchiveIO.DataDrive(remote).Name)
             throw new IOException("Replication requires an off-host network filesystem such as NFS or SMB. Local filesystems do not count as off-host recovery.");
+        var destination = Path.Combine(remote, Path.GetFileName(source));
+        if (File.Exists(destination))
+        {
+            if (await ArchiveIO.Sha256Async(destination, token) == sha256) return;
+            throw new IOException("The remote archive already exists with a different checksum. Preserve it for review.");
+        }
         ArchiveIO.RequireSpace(remote, new FileInfo(source).Length, 0);
-        var destination = Path.Combine(remote, Path.GetFileName(source)); var temporary = destination + ".partial";
+        var temporary = destination + $".{Guid.NewGuid():N}.partial";
         try
         {
             await using (var input = File.OpenRead(source))
@@ -141,10 +256,11 @@ public sealed class RecoveryBundleService(PanelPaths paths, IDbContextFactory<St
     {
         var points = await db.RecoveryPoints.OrderByDescending(x => x.CreatedAt).ToListAsync(token);
         var protectedId = points.FirstOrDefault(x => x.VerifiedAt != null)?.Id;
+        var newest = points.FirstOrDefault(x => File.Exists(Path.Combine(DirectoryPath, x.FileName)))?.Id;
         long bytes = 0; int count = 0;
         foreach (var point in points)
         {
-            if (point.Id == protectedId || count < Math.Max(2, options.Value.BackupRetentionCount) && bytes + point.Size <= options.Value.BackupRetentionBytes && point.CreatedAt > DateTimeOffset.UtcNow.AddDays(options.Value.BackupRetentionDays * -1))
+            if (point.Id == newest || point.Id == protectedId || count < Math.Max(2, options.Value.BackupRetentionCount) && bytes + point.Size <= options.Value.BackupRetentionBytes && point.CreatedAt > DateTimeOffset.UtcNow.AddDays(options.Value.BackupRetentionDays * -1))
             { bytes += point.Size; count++; continue; }
             File.Delete(Path.Combine(DirectoryPath, point.FileName));
             // Remote retention belongs to the destination administrator: never prune the off-host last copy.

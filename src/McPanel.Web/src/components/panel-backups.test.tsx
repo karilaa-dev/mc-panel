@@ -38,7 +38,7 @@ it("explains local backups and keeps capture disabled while its job is active", 
 it("keeps a local backup downloadable when remote replication fails", async () => {
   vi.mocked(api.recovery).mockResolvedValue({ configured: true, intervalMinutes: 30, points: [{ id: "one", createdAt: "2026-09-05T00:00:00Z", size: 100, error: "Storage unavailable" }] })
   renderBackups()
-  expect(await screen.findByText("Remote copy failed: Storage unavailable")).toBeVisible()
+  expect(await screen.findByText("Remote copy failed · Storage unavailable")).toBeVisible()
   expect(screen.getByText("Saved locally")).toBeVisible()
   expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("href", "/recovery/one/download")
 })

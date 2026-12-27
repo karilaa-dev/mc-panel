@@ -11,7 +11,7 @@ type RootProps = ComponentProps<typeof Dialog.Root>
  * native <dialog> does: auto margins inside a full-viewport inset keep the box on whole pixels and
  * let it grow evenly from the middle as its content loads.
  */
-const centered = "inset-0 m-auto h-fit translate-x-0 sm:top-0"
+const centered = "panel-modal inset-0 m-auto h-fit translate-x-0 sm:top-0"
 
 /** A dialog with a title row, a scrollable body, and an optional action footer. */
 export function Modal({
@@ -85,6 +85,7 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   tone = "default",
   pending = false,
+  disabled = false,
   closeOnConfirm = true,
   onConfirm,
   secondaryAction,
@@ -99,6 +100,7 @@ export function ConfirmDialog({
   cancelLabel?: ReactNode
   tone?: "default" | "danger"
   pending?: boolean
+  disabled?: boolean
   closeOnConfirm?: boolean
   onConfirm: () => void
   /** A second way to proceed, placed between Cancel and the confirm action; it closes the dialog. */
@@ -141,7 +143,7 @@ export function ConfirmDialog({
             secondaryAction.onClick()
             setOpen(false)
           }}>{secondaryAction.label}</Button>}
-          <Button variant={tone === "danger" ? "destructive" : "primary"} loading={pending} onClick={confirm}>{confirmLabel}</Button>
+          <Button variant={tone === "danger" ? "destructive" : "primary"} disabled={disabled} loading={pending} onClick={confirm}>{confirmLabel}</Button>
         </div>
       </Dialog>
     </Dialog.Root>

@@ -28,17 +28,19 @@ public sealed class HostMetricsService(PanelPaths paths, IHubContext<PanelHub> h
         lock (_gate) return _serverSamples.TryGetValue(id, out var samples) ? samples.ToArray() : [];
     }
 
-    // Reuse the five-second host poll. Keep three minutes per active server in memory.
+    // Retain the last three minutes after a crash for diagnosis, without retaining deleted servers.
     private void SampleServers(IReadOnlyList<ServerSummaryDto> servers)
     {
         var running = servers.Where(s => s.State == ServerState.Running).ToDictionary(s => s.Id);
         lock (_gate)
         {
-            foreach (var id in _serverSamples.Keys.Except(running.Keys).ToArray()) _serverSamples.Remove(id);
+            foreach (var id in _serverSamples.Keys.Except(servers.Select(s => s.Id)).ToArray()) _serverSamples.Remove(id);
+            var now = DateTimeOffset.UtcNow;
             foreach (var (id, server) in running)
             {
                 if (!_serverSamples.TryGetValue(id, out var samples)) _serverSamples[id] = samples = new();
-                samples.Enqueue(new(server.CpuPercent, server.MemoryUsedMb, server.PlayerCount));
+                if (server.RuntimeMetricsKnown && samples.Count > 0 && samples.Last().Time < now.AddSeconds(-server.UptimeSeconds)) samples.Clear();
+                samples.Enqueue(new(server.CpuPercent, server.MemoryUsedMb, server.PlayerCount, now, server.PlayerCountKnown, server.RuntimeMetricsKnown));
                 if (samples.Count > 36) samples.Dequeue();
             }
         }
@@ -56,7 +58,39 @@ public sealed class HostMetricsService(PanelPaths paths, IHubContext<PanelHub> h
                 var query = scope.ServiceProvider.GetRequiredService<ServerQueryService>();
                 var servers = await query.ListAsync(stoppingToken);
                 SampleServers(servers);
-                await audience.PublishAsync(group => hub.Clients.Group(group).SendAsync("MetricsUpdated", new { host = status, servers }, stoppingToken), stoppingToken);
+                // Summary listeners already have a full, versioned HTTP snapshot. Send the
+                // current sample once, without the previous 15 minutes or any console output.
+                var frame = new
+                {
+                    host = status with { Samples = status.Samples.TakeLast(1).ToArray() },
+                    servers = servers.Select(s => new
+                    {
+                        s.Id,
+                        s.State,
+                        s.PlayerCount,
+                        s.PlayerCountKnown,
+                        s.CpuPercent,
+                        s.MemoryUsedMb,
+                        s.MemoryPeakMb,
+                        s.AnonymousMemoryMb,
+                        s.SwapUsedMb,
+                        s.FileMemoryMb,
+                        s.KernelMemoryMb,
+                        s.SocketMemoryMb,
+                        s.MemoryEnforced,
+                        s.UptimeSeconds,
+                        s.RestartRequired,
+                        s.RecoveryRequired,
+                        s.ActiveJobId,
+                        s.ActiveAction,
+                        s.RuntimeMetricsKnown,
+                        s.RuntimeSampleTime,
+                        s.PlayerSampleTime
+                    }).ToList()
+                };
+                await audience.PublishAsync(group => Task.WhenAll(
+                    hub.Clients.Group(PanelHub.ConsoleGroup(group)).SendAsync("MetricsUpdated", new { host = status, servers }, stoppingToken),
+                    hub.Clients.Group(PanelHub.SummaryGroup(group)).SendAsync("MetricsSampled", frame, stoppingToken)), stoppingToken);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             { logger.LogDebug(exception, "Could not publish metrics"); }
@@ -77,15 +111,15 @@ public sealed class HostMetricsService(PanelPaths paths, IHubContext<PanelHub> h
             diskTotal = drive.TotalSize; diskFree = drive.AvailableFreeSpace;
         }
         catch { }
-        var sample = new HostSampleDto(now, cpu, totalMemory == 0 ? 0 : usedMemory * 100d / totalMemory);
+        var sample = new HostSampleDto(now, cpu, totalMemory == 0 ? null : usedMemory * 100d / totalMemory);
         _samples.Enqueue(sample);
         while (_samples.Count > 180) _samples.TryDequeue(out _);
-        return new(cpu, usedMemory, totalMemory, Math.Max(0, diskTotal - diskFree), diskTotal, now, _samples.ToArray());
+        return new(cpu ?? 0, usedMemory, totalMemory, Math.Max(0, diskTotal - diskFree), diskTotal, now, _samples.ToArray(), cpu.HasValue);
     }
 
-    private double ReadCpu()
+    private double? ReadCpu()
     {
-        if (!OperatingSystem.IsLinux()) return 0;
+        if (!OperatingSystem.IsLinux()) return null;
         try
         {
             var values = File.ReadLines("/proc/stat").First().Split(' ', StringSplitOptions.RemoveEmptyEntries).Skip(1).Select(ulong.Parse).ToArray();
@@ -93,9 +127,9 @@ public sealed class HostMetricsService(PanelPaths paths, IHubContext<PanelHub> h
             var total = values.Aggregate(0UL, (sum, value) => sum + value);
             var totalDelta = total - _lastTotal; var idleDelta = idle - _lastIdle;
             _lastTotal = total; _lastIdle = idle;
-            return totalDelta == 0 ? 0 : Math.Clamp((totalDelta - idleDelta) * 100d / totalDelta, 0, 100);
+            return totalDelta == 0 ? null : Math.Clamp((totalDelta - idleDelta) * 100d / totalDelta, 0, 100);
         }
-        catch { return 0; }
+        catch { return null; }
     }
 
     public static (long Total, long Available) ReadMemory()
@@ -121,6 +155,11 @@ public sealed class ServerQueryService(
     PanelPaths paths,
     GateApiClient gateApi)
 {
+    private static IQueryable<JobEntity> ActiveOperations(StateDbContext db) =>
+        db.Jobs.AsNoTracking().Where(JobLifecycle.Active).Where(j => j.ServerId.HasValue &&
+            (j.Type == "Start" || j.Type == "Stop" || j.Type == "Restart" || j.Type == "Update" || j.Type == "Restore" || j.Type == "Backup" || j.Type == "ServerExport" || j.Type == "ModpackRepair" || j.Type == "GateUpdate"))
+            .OrderByDescending(j => j.CreatedAt);
+
     public async Task<IReadOnlyList<ServerSummaryDto>> ListAsync(CancellationToken cancellationToken)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
@@ -130,9 +169,15 @@ public sealed class ServerQueryService(
         var routed = (await db.GateBackends.AsNoTracking().Select(x => x.BackendServerId).Distinct().ToListAsync(cancellationToken)).ToHashSet();
         var apiPorts = await db.GateSettings.AsNoTracking().ToDictionaryAsync(x => x.ServerId, x => x.ApiPort, cancellationToken);
         var gateConnections = await GateConnectionsAsync(servers, apiPorts, cancellationToken);
-        return servers.Select(x => Map(x,
-            x.Kind == ServerKind.Gate ? gateConnections.GetValueOrDefault(x.Id) : online.GetValueOrDefault(x.Id),
-            settings, routed.Contains(x.Id))).ToList();
+        var active = (await ActiveOperations(db).Select(j => new { j.ServerId, j.Id, j.Type }).ToListAsync(cancellationToken))
+            .ToLookup(j => j.ServerId!.Value);
+        return servers.Select(x =>
+        {
+            var job = active[x.Id].FirstOrDefault();
+            return Map(x, x.Kind == ServerKind.Gate ? gateConnections.GetValueOrDefault(x.Id) : online.GetValueOrDefault(x.Id),
+                settings, routed.Contains(x.Id)) with
+            { ActiveJobId = job?.Id, ActiveAction = job?.Type.ToLowerInvariant() };
+        }).ToList();
     }
 
     public async Task<ServerSummaryDto> GetAsync(Guid id, CancellationToken cancellationToken)
@@ -147,10 +192,17 @@ public sealed class ServerQueryService(
         var online = server.Kind == ServerKind.Gate
             ? await GateConnectionAsync(server, await db.GateSettings.AsNoTracking().Where(x => x.ServerId == id).Select(x => (int?)x.ApiPort).SingleOrDefaultAsync(cancellationToken), cancellationToken)
             : await db.Players.CountAsync(x => x.ServerId == id && x.Online, cancellationToken);
-        return Map(server, online, settings, routed) with { JavaMajor = detail.JavaMajor };
+        var job = await ActiveOperations(db).Where(j => j.ServerId == id)
+            .Select(j => new { j.Id, j.Type }).FirstOrDefaultAsync(cancellationToken);
+        return Map(server, online, settings, routed) with
+        {
+            JavaMajor = detail.JavaMajor,
+            ActiveJobId = job?.Id,
+            ActiveAction = job?.Type.ToLowerInvariant()
+        };
     }
 
-    private async Task<Dictionary<Guid, int>> GateConnectionsAsync(
+    private async Task<Dictionary<Guid, int?>> GateConnectionsAsync(
         IReadOnlyList<ServerEntity> servers, IReadOnlyDictionary<Guid, int> apiPorts, CancellationToken cancellationToken)
     {
         var tasks = servers.Where(x => x.Kind == ServerKind.Gate).Select(async server =>
@@ -158,23 +210,25 @@ public sealed class ServerQueryService(
         return (await Task.WhenAll(tasks)).ToDictionary(x => x.Id, x => x.Count);
     }
 
-    private async Task<int> GateConnectionAsync(ServerEntity server, int? apiPort, CancellationToken cancellationToken)
+    private async Task<int?> GateConnectionAsync(ServerEntity server, int? apiPort, CancellationToken cancellationToken)
     {
-        if (server.State != ServerState.Running || apiPort is not (>= 1024 and <= 65535)) return 0;
-        try { return (await gateApi.StatusAsync(apiPort.Value, cancellationToken)).ActiveConnections; }
-        catch { return 0; }
+        if (server.State != ServerState.Running) return 0;
+        if (apiPort is not (>= 1024 and <= 65535)) return null;
+        try { return (await gateApi.RecentStatusAsync(apiPort.Value, cancellationToken)).ActiveConnections; }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested) { return null; }
     }
 
-    private ServerSummaryDto Map(ServerEntity server, int playerCount, PanelSettingsEntity settings, bool hasGateHostnameRoute)
+    private ServerSummaryDto Map(ServerEntity server, int? playerCount, PanelSettingsEntity settings, bool hasGateHostnameRoute)
     {
         var runtime = supervisor.GetMetrics(server.Id);
+        var knownMax = false;
         var maxPlayers = server.Kind == ServerKind.Velocity ? 500 : 20;
         try
         {
             if (server.Kind == ServerKind.Velocity)
             {
                 // Invalid, oversized or linked configuration keeps Velocity's default instead of failing the summary.
-                if (VelocityProxyService.ShowMaxPlayers(paths.Instance(server.Id)) is { } shown) maxPlayers = shown;
+                if (VelocityProxyService.ShowMaxPlayers(paths.Instance(server.Id)) is { } shown) { maxPlayers = shown; knownMax = true; }
             }
             else
             {
@@ -182,14 +236,15 @@ public sealed class ServerQueryService(
                 if (File.Exists(properties))
                 {
                     var document = PropertiesDocument.Parse(File.ReadAllText(properties));
-                    if (int.TryParse(document.Get("max-players"), out var parsed)) maxPlayers = parsed;
+                    if (int.TryParse(document.Get("max-players"), out var parsed) && parsed >= 0) { maxPlayers = parsed; knownMax = true; }
                 }
             }
         }
         catch { }
         var connection = GateConfigurationService.ResolveAddress(server, settings.GlobalServerHost, hasGateHostnameRoute);
-        return new(server.Id, server.Name, server.Kind, server.Version, server.State, server.Port, server.MemoryMb,
-            server.MemoryMb, playerCount, maxPlayers, runtime.CpuPercent, runtime.MemoryUsedMb, runtime.MemoryPeakMb,
+        var displayState = ServerLifecycle.DisplayState(server, server.RecoveryRequired && supervisor.IsRunning(server.Id));
+        return new(server.Id, server.Name, server.Kind, server.Version, displayState, server.Port, server.MemoryMb,
+            server.MemoryMb, playerCount ?? 0, maxPlayers, runtime.CpuPercent, runtime.MemoryUsedMb, runtime.MemoryPeakMb,
             runtime.SwapUsedMb, runtime.AnonymousMemoryMb, runtime.FileMemoryMb, runtime.KernelMemoryMb, runtime.SocketMemoryMb,
             runtime.MemoryEnforced, runtime.UptimeSeconds, server.RestartRequired, server.StartOnBoot,
             server.IconRevision,
@@ -197,6 +252,12 @@ public sealed class ServerQueryService(
                 server.ModpackName, server.ModpackVersion, server.ModrinthProjectId, server.ModrinthVersionId,
                 server.ModpackSource ?? "Upload"),
             server.PublicHost is null ? null : GateConfigurationService.FormatAddress(server.PublicHost, server.PublicPort ?? 25565),
-            connection.Address, connection.Source, connection.Kind, connection.Note, server.AddressRevision);
+            connection.Address, connection.Source, connection.Kind, connection.Note, server.AddressRevision,
+            PlayerCountKnown: playerCount.HasValue, MaxPlayersKnown: knownMax, RecoveryRequired: server.RecoveryRequired,
+            RecoveryReason: server.RecoveryReason, RequiredJavaMajor: server.RequiredJavaMajor, LaunchTarget: server.LaunchTarget,
+            InheritedAddress: GateConfigurationService.NormalizeHost(settings.GlobalServerHost) is { } inherited
+                ? GateConfigurationService.FormatAddress(inherited, server.Port) : null, JavaRuntimeId: server.JavaRuntimeId,
+            RuntimeMetricsKnown: runtime.Available, RuntimeSampleTime: runtime.SampleTime,
+            PlayerSampleTime: playerCount.HasValue ? DateTimeOffset.UtcNow : null);
     }
 }

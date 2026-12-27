@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query"
-import { act, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -13,7 +13,8 @@ import { createTestQueryClient as newClient, makeServer, renderRoute } from "@/t
 vi.mock("@/lib/api", () => ({
   api: {
     server: vi.fn(),
-    schedules: vi.fn(),
+    schedules:vi.fn(),scheduleRuns:vi.fn(),runSchedule:vi.fn(),
+    schedulePreview:vi.fn().mockResolvedValue({occurrences:["2028-03-18T17:00:00+00:00"],offsetChoices:[]}),
     createSchedule: vi.fn(),
     updateSchedule: vi.fn(),
     toggleSchedule: vi.fn(),
@@ -21,7 +22,7 @@ vi.mock("@/lib/api", () => ({
     players: vi.fn(),
     authStatus: vi.fn(),
     systemInfo: vi.fn(),
-    panelSettings: vi.fn(),
+    panelSettings: vi.fn(), servers:vi.fn().mockResolvedValue([]),
     savePanelSettings: vi.fn(),
   },
 }))
@@ -81,6 +82,124 @@ describe("schedule defaults", () => {
     expect(name).toHaveValue("Nightly backup")
   })
 
+  it("checks the time zone, resolves repeated hours and sends only the chosen trigger",async()=>{
+    const user=userEvent.setup()
+    mockedApi.schedulePreview.mockImplementation(async timing=>timing.frequency==="Once"
+       ? {offsetChoices:[-420,-480],occurrences:timing.utcOffsetMinutes===-480?["2030-11-03T01:30:00-08:00"]:[]}
+       : {offsetChoices:[],occurrences:["2030-11-03T12:00:00Z"]})
+    renderSchedules()
+    await user.click(await screen.findByRole("button",{name:"New schedule"}))
+    const dialog=within(screen.getByRole("dialog",{name:"New schedule"}))
+    await user.click(dialog.getByRole("combobox",{name:"Frequency"}))
+    await user.click(await screen.findByRole("option",{name:"Once"}))
+    fireEvent.change(dialog.getByLabelText("Time zone"),{target:{value:"America/Los_Angeles"}})
+    fireEvent.change(dialog.getByLabelText("Run at"),{target:{value:"2030-11-03T01:30"}})
+    const later=await dialog.findByRole("button",{name:/Second.*08:00/})
+    await user.click(dialog.getByRole("button",{name:"Save schedule"}))
+    expect(mockedApi.createSchedule).not.toHaveBeenCalled()
+    await user.click(later)
+    await waitFor(()=>expect(dialog.getByText(/09:30/)).toBeInTheDocument())
+    await user.click(dialog.getByRole("button",{name:"Save schedule"}))
+    await waitFor(()=>expect(mockedApi.createSchedule).toHaveBeenCalledWith("server-1",expect.objectContaining({timeZone:"America/Los_Angeles",utcOffsetMinutes:-480,runAt:"2030-11-03T01:30"})))
+    expect(mockedApi.schedulePreview.mock.calls.at(-1)?.[0]).not.toHaveProperty("actions")
+  })
+  it("requires an explicit step, limits custom JAR actions and guards editor drafts",async()=>{
+    mockedApi.server.mockResolvedValue(makeServer({kind:"CustomJar"}))
+    const user=userEvent.setup()
+    renderSchedules()
+    await user.click(await screen.findByRole("button",{name:"New schedule"}))
+    const dialog=within(screen.getByRole("dialog",{name:"New schedule"}))
+    await user.click(dialog.getByRole("button",{name:"Add action"}))
+    await user.click(dialog.getByRole("button",{name:"Save schedule"}))
+    expect(dialog.getByText(/Step 2 · Choose an action/)).toBeInTheDocument()
+    await user.click(dialog.getByRole("combobox",{name:"Action for step 2"}))
+    await screen.findByRole("option",{name:"Start"})
+    expect(screen.queryByRole("option",{name:/Update/})).not.toBeInTheDocument()
+    await user.click(screen.getByRole("option",{name:"Start"}))
+    await user.type(dialog.getByRole("spinbutton",{name:/Delay before step 2/}),"15")
+    await user.click(dialog.getByRole("button",{name:"Cancel"}))
+    await user.click(await screen.findByRole("button",{name:"Keep editing"}))
+    expect(dialog.getByRole("spinbutton",{name:/Delay before step 2/})).toHaveValue(15)
+    await user.click(dialog.getByRole("button",{name:"Save schedule"}))
+    await waitFor(()=>expect(mockedApi.createSchedule).toHaveBeenCalledWith("server-1",expect.objectContaining({actions:[{action:"Backup"},{action:"Start",delaySeconds:15}]})))
+  })
+  const schedule={id:"schedule-1",name:"Morning",frequency:"Daily" as const,actions:[{action:"Backup" as const}],enabled:true,timeZone:"UTC",nextRunAt:"2032-01-05T05:00:00Z",revision:"r1"}
+  it("preserves fractional seconds and the selected offset when renaming a one-time run", async () => {
+    const user = userEvent.setup()
+    const runAt = "2030-11-03T01:30:45.1234567"
+    mockedApi.schedules.mockResolvedValue([{ ...schedule, frequency: "Once", timeZone: "America/Los_Angeles",
+      runAt: runAt + "-08:00", utcOffsetMinutes: -480 }])
+    mockedApi.schedulePreview.mockResolvedValue({ occurrences: [runAt + "-08:00"], offsetChoices: [-420, -480] })
+    renderSchedules()
+    await user.click(await screen.findByRole("button", { name: "Manage Morning" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit schedule" }))
+    await user.type(dialog.getByLabelText("Name"), " backup")
+    await dialog.findByRole("button", { name: /Second.*08:00/ })
+    expect(dialog.getByLabelText("Run at")).toHaveValue("2030-11-03T01:30:45.123")
+    expect(mockedApi.schedulePreview).toHaveBeenCalledWith(expect.objectContaining({ runAt }), expect.anything())
+    await user.click(dialog.getByRole("button", { name: "Save schedule" }))
+    await waitFor(() => expect(mockedApi.updateSchedule).toHaveBeenCalledWith("server-1", schedule.id,
+      expect.objectContaining({ name: "Morning backup", runAt, utcOffsetMinutes: -480 })))
+  })
+
+  it("lets an operator edit a schedule that restarts after an offline backup", async () => {
+    const user = userEvent.setup()
+    mockedApi.schedules.mockResolvedValue([{ ...schedule, actions: [
+      { action: "Stop" }, { action: "Backup" }, { action: "Restart" }, { action: "Command", command: "list" },
+    ] }])
+    renderSchedules()
+    await user.click(await screen.findByRole("button", { name: "Manage Morning" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit schedule" }))
+    await user.type(dialog.getByLabelText("Name"), " backup")
+    await user.click(dialog.getByRole("button", { name: "Save schedule" }))
+    await waitFor(() => expect(mockedApi.updateSchedule).toHaveBeenCalledWith("server-1", schedule.id,
+      expect.objectContaining({ name: "Morning backup", revision: "r1" })))
+  })
+
+  it("holds a schedule draft across a newer revision and reapplies only edited settings",async()=>{
+    const user=userEvent.setup()
+    const client=newClient()
+    mockedApi.schedules.mockResolvedValue([schedule])
+    renderSchedules(client)
+    await user.click(await screen.findByRole("button",{name:"Manage Morning"}))
+    await user.click(await screen.findByRole("menuitem",{name:"Edit"}))
+    const dialog=within(await screen.findByRole("dialog",{name:"Edit schedule"}))
+    await user.type(dialog.getByLabelText("Name")," backup")
+    const latest={...schedule,revision:"r2",timeZone:"Pacific/Auckland",enabled:false}
+    mockedApi.schedules.mockResolvedValue([latest])
+    await act(async()=>{await client.invalidateQueries({queryKey:["schedules"]})})
+    expect(await dialog.findByText("Schedule changed elsewhere")).toBeVisible()
+    expect(dialog.getByRole("button",{name:"Save schedule"})).toBeDisabled()
+    await user.click(dialog.getByRole("button",{name:"Reapply my changes"}))
+    expect(dialog.getByLabelText("Name")).toHaveValue("Morning backup")
+    expect(dialog.getByLabelText("Time zone")).toHaveValue("Pacific/Auckland")
+    await user.click(dialog.getByRole("button",{name:"Save schedule"}))
+    await waitFor(()=>expect(mockedApi.updateSchedule).toHaveBeenCalledWith("server-1",schedule.id,expect.objectContaining({
+      name:"Morning backup",enabled:false,revision:"r2",timeZone:"Pacific/Auckland"
+    })))
+  })
+  it("confirms the exact occurrence before queuing it early",async()=>{
+    mockedApi.schedules.mockResolvedValue([schedule])
+    mockedApi.runSchedule.mockResolvedValue(undefined)
+    const user=userEvent.setup()
+    renderSchedules()
+    await user.click(await screen.findByRole("button",{name:"Manage Morning"}))
+    await user.click(await screen.findByText("Run early"))
+    expect(mockedApi.runSchedule).not.toHaveBeenCalled()
+    expect(screen.getByText(/consumes the occurrence.*05:00/)).toBeInTheDocument()
+    await user.click(screen.getByRole("button",{name:"Run early and consume"}))
+    await waitFor(()=>expect(mockedApi.runSchedule).toHaveBeenCalledWith("server-1",schedule.id,schedule.nextRunAt,"r1"))
+  })
+  it("opens an incident link directly on the failing step",async()=>{
+    mockedApi.schedules.mockResolvedValue([schedule])
+    mockedApi.scheduleRuns.mockResolvedValue([{id:"run",startedAt:"2032-01-05T05:00:00Z",result:"Run failed",steps:[{action:"Backup",state:"Failed",delaySeconds:10,error:"Insufficient space"},{action:"Restart",state:"Skipped",delaySeconds:0}]}])
+    renderRoute("/servers/server-1/schedules?schedule=schedule-1","/servers/:serverId/schedules",<SchedulesPage/>)
+    expect(await screen.findByText("Insufficient space")).toBeInTheDocument()
+    expect(screen.getByText(/Restart · Skipped/)).toBeInTheDocument()
+    expect(screen.getByText(/10s delay/)).toBeInTheDocument()
+  })
   it("materializes Daily and Weekly visible time defaults in form state", () => {
     const base: ScheduleWriteDto = {
       name: "Test",
@@ -163,6 +282,8 @@ describe("Velocity schedules", () => {
     await user.click(await screen.findByRole("menuitem", { name: "Edit" }))
     const dialog = await screen.findByRole("dialog", { name: "Edit schedule" })
     expect(within(dialog).getByRole("combobox", { name: "Action for step 2" })).toHaveTextContent("All player inventories")
+    expect(within(dialog).getByRole("button",{name:"Save schedule"})).toBeDisabled()
+    await user.type(within(dialog).getByLabelText("Name")," updated")
     await user.click(within(dialog).getByRole("button", { name: "Save schedule" }))
 
     await waitFor(() => expect(mockedApi.updateSchedule).toHaveBeenCalledWith(

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react"
+import { type ReactNode, useState, type FormEvent } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useParams } from "react-router-dom"
 import { Badge, Banner, Button, Input, LayerCard, Select, Table, Tabs, cn } from "@cloudflare/kumo"
@@ -9,47 +9,126 @@ import { api } from "@/lib/api"
 import { createClientRequestId } from "@/lib/client-request-id"
 import { serverKindLabel } from "@/lib/server-kind"
 import { toast } from "@/lib/toast"
-import { gateWriteDraft, type GateConfigurationWriteDto, type GateExternalBackendDto, type GateStatusDto, type ServerSummaryDto } from "@/lib/contracts"
-import { EmptyState, ErrorBanner, SectionSkeleton } from "@/components/feedback"
+import {
+  gateWriteDraft,
+  type GateConfigurationWriteDto,
+  type GateExternalBackendDto,
+  type GateStatusDto,
+  type ServerSummaryDto,
+} from "@/lib/contracts"
+import { destination, duplicates, hostname } from "@/lib/proxy-routing"
+import { RemoveBackend, RoutePreview } from "@/components/route-preview"
+import { ProxyDraft } from "@/components/proxy-draft"
+import { useProxyDraft } from "@/hooks/use-proxy-draft"
+import { EmptyState, ErrorBanner, QueryFeedback, SectionSkeleton } from "@/components/feedback"
 import { GateBackendChecks } from "@/components/gate-backend-checks"
 import { Page } from "@/components/page"
 import { Section } from "@/components/section"
 
 export function GateBackendsPage() {
   const { serverId = "" } = useParams()
-  const gate = useQuery({ queryKey: ["gate", serverId], queryFn: () => api.gate(serverId), refetchInterval: 5_000 })
+  const gate = useQuery({
+    queryKey: ["gate", serverId],
+    queryFn: ({ signal }) => api.gate(serverId, signal),
+    refetchInterval: 15_000,
+  })
   const servers = useQuery({ queryKey: ["servers"], queryFn: api.servers })
-  if (gate.isLoading || servers.isLoading) return <Page title="Backends" size="narrow"><SectionSkeleton rows={4} /><SectionSkeleton rows={2} /></Page>
-  if (servers.isError) return <Page title="Backends" size="narrow"><ErrorBanner title="Servers unavailable" description={servers.error.message} onRetry={() => void servers.refetch()} /></Page>
-  if (!gate.data) return <Page title="Backends" size="narrow"><EmptyState icon={<SignRightIcon />} title="Gate is unavailable" description="This Gate server could not be loaded." /></Page>
-  return <GateBackendsEditor key={gate.data.configuration.revision} gate={gate.data} servers={(servers.data ?? []).filter((server) => server.kind !== "Gate" && server.kind !== "Velocity")} />
+  if (gate.isLoading || servers.isLoading)
+    return (
+      <Page title="Backends" size="narrow">
+        <SectionSkeleton rows={4} />
+        <SectionSkeleton rows={2} />
+      </Page>
+    )
+  if (servers.isError && !servers.data)
+    return (
+      <Page title="Backends" size="narrow">
+        <ErrorBanner
+          title="Servers unavailable"
+          description={servers.error.message}
+          onRetry={() => void servers.refetch()}
+        />
+      </Page>
+    )
+  if (gate.isError && !gate.data)
+    return (
+      <Page title="Backends" size="narrow">
+        <ErrorBanner title="Gate unavailable" description={gate.error.message} onRetry={() => void gate.refetch()} />
+      </Page>
+    )
+  if (!gate.data)
+    return (
+      <Page title="Backends" size="narrow">
+        <EmptyState
+          icon={<SignRightIcon />}
+          title="Gate is unavailable"
+          description="This Gate server could not be loaded."
+        />
+      </Page>
+    )
+  return (
+    <GateBackendsEditor
+      key={serverId}
+      gate={gate.data}
+      servers={(servers.data ?? []).filter((server) => server.kind !== "Gate" && server.kind !== "Velocity")}
+      blocked={gate.isError || servers.isError}
+    >
+      <QueryFeedback query={gate} title="Could not refresh Gate" />
+      <QueryFeedback query={servers} title="Could not refresh servers" />
+    </GateBackendsEditor>
+  )
 }
 
-function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: ServerSummaryDto[] }) {
+const backendDraft = (gate: GateStatusDto) => gateWriteDraft(gate, { fallbackHostnamesFromRoutes: true })
+function GateBackendsEditor({
+  gate,
+  servers,
+  children,
+  blocked,
+}: {
+  gate: GateStatusDto
+  servers: ServerSummaryDto[]
+  children: ReactNode
+  blocked: boolean
+}) {
   const queryClient = useQueryClient()
-  const [form, setForm] = useState<GateConfigurationWriteDto>(() => gateWriteDraft(gate, { fallbackHostnamesFromRoutes: true }))
+  const state = useProxyDraft(backendDraft(gate))
+  const { draft: form, setDraft: setForm } = state
   const [adding, setAdding] = useState(false)
   const [managedId, setManagedId] = useState("")
   const [externalName, setExternalName] = useState("")
   const [externalAddress, setExternalAddress] = useState("")
+  const [removal, reviewRemoval] = useState<{ id: string; revision: string }>()
   const [routesOpen, setRoutesOpen] = useState(false)
   const selectedManaged = new Set(form.backendServerIds)
-  const availableServers = servers.filter((server) => !selectedManaged.has(server.id))
+  const assigned = new Set(form.externalBackends.map((backend) => destination(backend.address)?.key))
+  const availableServers = servers.filter(
+    (server) => !selectedManaged.has(server.id) && !assigned.has(`localhost:${server.port}`)
+  )
   const [backendSource, setBackendSource] = useState(availableServers.length ? "managed" : "external")
   const allBackendIds = new Set([...form.backendServerIds, ...form.externalBackends.map((backend) => backend.id)])
   const defaultId = form.defaultServerId ?? form.defaultExternalBackendId ?? ""
   const configurationComplete = allBackendIds.size > 0 && allBackendIds.has(defaultId)
   const save = useMutation({
-    mutationFn: () => api.saveGate(gate.serverId, {
-      ...form,
-      backendHostnames: Object.fromEntries(Object.entries(form.backendHostnames ?? {}).filter(([id]) => allBackendIds.has(id))),
-    }),
-    onSuccess: (value) => {
+    mutationFn: (submitted: GateConfigurationWriteDto) =>
+      api.saveGate(gate.serverId, {
+        ...submitted,
+        backendHostnames: Object.fromEntries(
+          Object.entries(submitted.backendHostnames ?? {}).filter(([id]) => allBackendIds.has(id))
+        ),
+      }),
+    onSuccess: async (value, submitted) => {
+      await queryClient.cancelQueries({ queryKey: ["gate", gate.serverId], exact: true })
+      state.commit(submitted, backendDraft(value))
+      void queryClient.invalidateQueries({ queryKey: ["servers"] })
       queryClient.setQueryData(["gate", gate.serverId], value)
       void queryClient.invalidateQueries({ queryKey: ["server", gate.serverId] })
       toast.success("Gate backends saved")
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => {
+      toast.error(error.message)
+      void queryClient.invalidateQueries({ queryKey: ["gate", gate.serverId] })
+    },
   })
 
   function selectManaged(id: string, checked: boolean) {
@@ -83,12 +162,29 @@ function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: S
     setForm((current) => ({ ...current, externalBackends: current.externalBackends.map((backend) => backend.id === id ? { ...backend, ...update } : backend) }))
   }
 
-  function removeExternal(id: string) {
-    setForm((current) => ({
-      ...current,
-      externalBackends: current.externalBackends.filter((backend) => backend.id !== id),
-      defaultExternalBackendId: current.defaultExternalBackendId === id ? null : current.defaultExternalBackendId,
-    }))
+  function removeBackend(replacement?: string) {
+    if (!removal) return
+    const id = removal.id
+    setForm((current) => {
+      const allowed = current.classic.bedrockBackendFloodgateServerIds.filter((value) => value !== id)
+      const nextDefault = id === defaultId ? replacement : defaultId
+      const external = current.externalBackends.some((item) => item.id === nextDefault)
+      return {
+        ...current,
+        externalBackends: current.externalBackends.filter((item) => item.id !== id),
+        backendServerIds: current.backendServerIds.filter((value) => value !== id),
+        defaultServerId: !external && nextDefault ? nextDefault : null,
+        defaultExternalBackendId: external && nextDefault ? nextDefault : null,
+        backendHostnames: Object.fromEntries(
+          Object.entries(current.backendHostnames ?? {}).filter(([key]) => key !== id)
+        ),
+        classic: {
+          ...current.classic,
+          bedrockBackendFloodgateServerIds: allowed,
+          bedrockBackendFloodgateEnabled: current.classic.bedrockBackendFloodgateEnabled && allowed.length > 0,
+        },
+      }
+    })
   }
 
   function updateHostname(id: string, value: string) {
@@ -108,7 +204,7 @@ function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: S
       return {
         id,
         name: server?.name ?? route?.serverName ?? id,
-        address: server ? `127.0.0.1:${server.port}` : (route?.backendAddress ?? "Unavailable"),
+        address: route?.backendAddress ?? (server ? `127.0.0.1:${server.port}` : "Unavailable"),
         kind: server ? serverKindLabel(server.kind) : "Unavailable",
         external: false,
       }
@@ -116,25 +212,108 @@ function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: S
     ...form.externalBackends.map((backend) => ({ ...backend, kind: "External", external: true })),
   ]
 
+  const rules = backends.flatMap((backend) => {
+    const value = form.backendHostnames?.[backend.id]?.trim()
+    return value ? [{ hostname: value, servers: [backend.id] }] : []
+  })
+  const gateHost = gate.defaultHostname
+  const duplicateHosts = duplicates(rules.map((rule) => hostname(rule.hostname)))
+  const duplicateAddresses = duplicates(backends.map((item) => destination(item.address)?.key))
+  const invalid =
+    backends.some((item) => !destination(item.address)) ||
+    rules.some((rule) => !hostname(rule.hostname)) ||
+    duplicateHosts.size > 0 ||
+    duplicateAddresses.size > 0 ||
+    rules.some((rule) => gateHost && hostname(rule.hostname) === hostname(gateHost) && rule.servers[0] !== defaultId)
+  const addressError = (address: string) => {
+    const parsed = destination(address)
+    if (!parsed) return "Use a host with an optional port. Bracket IPv6 addresses with ports."
+    if (duplicateAddresses.has(parsed.key)) return "Another backend uses this destination."
+  }
+  const hostnameError = (id: string) => {
+    const raw = form.backendHostnames?.[id]?.trim()
+    if (!raw) return
+    const host = hostname(raw)
+    if (!host) return "Use a hostname or IP without a port, path or scheme."
+    if (duplicateHosts.has(host) || (gateHost && host === hostname(gateHost) && id !== defaultId))
+      return "Another route uses this hostname."
+  }
+  const plan = { backends, order: defaultId ? [defaultId] : [], rules }
+  const previewRules =
+    gateHost && defaultId && !rules.some((rule) => hostname(rule.hostname) === hostname(gateHost))
+      ? [{ hostname: gateHost, servers: [defaultId] }, ...rules]
+      : rules
+  const floodgate = removal && form.classic.bedrockBackendFloodgateServerIds.includes(removal.id)
   return (
     <Page
       title="Backends"
       size="narrow"
       description="The servers players can reach through Gate. Choose a default and assign optional hostnames."
-      actions={<Button variant="primary" loading={save.isPending} disabled={!configurationComplete} onClick={() => save.mutate()}>Save backends</Button>}
+      actions={
+        <Button
+          variant="primary"
+          loading={save.isPending}
+          disabled={
+            !state.dirty || save.isPending || !configurationComplete || invalid || blocked || !!state.conflicts.length
+          }
+          onClick={() => save.mutate(form)}
+        >
+          Save backends
+        </Button>
+      }
     >
+      {children}
+      <ProxyDraft draft={state} adding={adding && !!(managedId || externalName || externalAddress)} />
+      <RemoveBackend
+        plan={plan}
+        itemId={removal?.id ?? ""}
+        players={
+          gate.runtime.controlReady === false
+            ? null
+            : gate.runtime.state === "Running"
+              ? Math.max(gate.runtime.activeConnections, gate.runtime.onlinePlayers)
+              : 0
+        }
+        close={() => reviewRemoval(undefined)}
+        choose={removeBackend}
+        revisionChanged={!!removal && removal.revision !== form.expectedRevision}
+        note={[
+          removal && removal.id === defaultId && gateHost
+            ? `The proxy hostname ${gateHost} follows the new default.`
+            : "",
+          floodgate
+            ? form.classic.bedrockBackendFloodgateServerIds.length === 1
+              ? "This also disables Floodgate forwarding because it loses its last selected server."
+              : "This also removes it from Floodgate forwarding."
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
+      />
       <Section
-        title={<>Backend list <Badge variant="neutral">{backends.length}</Badge></>}
-        description="Players join the default backend unless they connect using another backend's hostname."
-        actions={<Button
-          size="sm"
-          icon={adding ? <XIcon size={16} /> : <PlusIcon size={16} />}
-          aria-expanded={adding}
-          onClick={() => {
-            if (!adding) setBackendSource(availableServers.length ? "managed" : "external")
-            setAdding(!adding)
-          }}
-        >{adding ? "Cancel adding" : "Add backend"}</Button>}
+        title={
+          <>
+            Backend list <Badge variant="neutral">{backends.length}</Badge>
+          </>
+        }
+        description={
+          form.mode === "Lite"
+            ? "In Lite mode the default receives the Gate hostname. Other connections need explicit hostname routes."
+            : "Players join the default backend unless they use another backend’s hostname."
+        }
+        actions={
+          <Button
+            size="sm"
+            icon={adding ? <XIcon size={16} /> : <PlusIcon size={16} />}
+            aria-expanded={adding}
+            onClick={() => {
+              if (!adding) setBackendSource(availableServers.length ? "managed" : "external")
+              setAdding(!adding)
+            }}
+          >
+            {adding ? "Cancel adding" : "Add backend"}
+          </Button>
+        }
         contentClassName="@container/backends gap-0 p-0"
       >
         {backends.length ? (
@@ -150,12 +329,37 @@ function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: S
                     ? <Input aria-label={`Display name for ${backend.name}`} value={backend.name} maxLength={64} placeholder="Display name" onChange={(event) => updateExternal(backend.id, { name: event.target.value })} />
                     : <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1"><span className="min-w-0 font-medium [overflow-wrap:anywhere]">{backend.name}</span><Badge variant="outline">{backend.kind}</Badge></div>}
                   <div className="col-span-full min-w-0 @2xl/backends:col-auto">
-                    {backend.external
-                      ? <Input aria-label={`Address for ${backend.name}`} value={backend.address} placeholder="Backend address" onChange={(event) => updateExternal(backend.id, { address: event.target.value })} />
-                      : <p className="truncate font-mono text-xs text-kumo-subtle" title={backend.address}>{backend.address}</p>}
+                    {backend.external ? (
+                      <Input
+                        aria-invalid={!!addressError(backend.address)}
+                        aria-label={`Address for ${backend.name}`}
+                        value={backend.address}
+                        placeholder="Backend address"
+                        onChange={(event) => updateExternal(backend.id, { address: event.target.value })}
+                      />
+                    ) : (
+                      <p className="truncate font-mono text-xs text-kumo-subtle" title={backend.address}>
+                        {backend.address}
+                      </p>
+                    )}
+                    {addressError(backend.address) && (
+                      <p className="mt-1 text-xs text-kumo-danger">{addressError(backend.address)}</p>
+                    )}
                   </div>
                   <div className="col-span-full min-w-0 @2xl/backends:col-auto">
-                    <Input aria-label={`Hostname for ${backend.name}`} value={form.backendHostnames?.[backend.id] ?? ""} placeholder="Optional hostname" maxLength={253} autoCapitalize="none" spellCheck={false} onChange={(event) => updateHostname(backend.id, event.target.value)} />
+                    <Input
+                      aria-invalid={!!hostnameError(backend.id)}
+                      aria-label={`Hostname for ${backend.name}`}
+                      value={form.backendHostnames?.[backend.id] ?? ""}
+                      placeholder="Optional hostname"
+                      maxLength={253}
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(event) => updateHostname(backend.id, event.target.value)}
+                    />
+                    {hostnameError(backend.id) && (
+                      <p className="mt-1 text-xs text-kumo-danger">{hostnameError(backend.id)}</p>
+                    )}
                   </div>
                   <div className="col-start-2 row-start-1 flex items-center gap-2 @2xl/backends:contents">
                     <div className="flex items-center gap-2 text-sm text-kumo-subtle @2xl/backends:col-start-4 @2xl/backends:row-start-1 @2xl/backends:justify-self-center">
@@ -167,7 +371,15 @@ function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: S
                       </Radio.Root>
                       <span aria-hidden="true" className="cursor-pointer @2xl/backends:hidden" onClick={() => selectDefault(backend.id)}>Default</span>
                     </div>
-                    <Button variant="ghost" size="sm" shape="square" icon={<TrashIcon size={16} />} className="@2xl/backends:col-start-5 @2xl/backends:row-start-1" aria-label={`Remove ${backend.name}`} onClick={() => backend.external ? removeExternal(backend.id) : selectManaged(backend.id, false)} />
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      shape="square"
+                      icon={<TrashIcon size={16} />}
+                      className="@2xl/backends:col-start-5 @2xl/backends:row-start-1"
+                      aria-label={`Remove ${backend.name}`}
+                      onClick={() => reviewRemoval({ id: backend.id, revision: form.expectedRevision })}
+                    />
                   </div>
                 </fieldset>
               ))}
@@ -204,7 +416,13 @@ function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: S
         </div>}
       </Section>
 
-      <GateBackendChecks serverId={gate.serverId} form={form} />
+      <RoutePreview {...plan} rules={previewRules} lite={form.mode === "Lite"} />
+      <GateBackendChecks
+        serverId={gate.serverId}
+        form={form}
+        dirty={state.dirty}
+        blocked={!!state.conflicts.length || invalid}
+      />
 
       <Section
         title="Saved routes"
@@ -231,7 +449,20 @@ function GateBackendsEditor({ gate, servers }: { gate: GateStatusDto; servers: S
           </Table>
           : <EmptyState inset size="sm" icon={<SignRightIcon />} title="No saved routes" description="Save at least one backend to create a route." />)}
       </Section>
-      {gate.warnings.length > 0 && <Banner variant="secondary" icon={<InfoCircleFilledIcon />} title="Routing guidance" description={<span className="flex flex-col gap-1">{gate.warnings.map((warning) => <span key={warning}>{warning}</span>)}</span>} />}
+      {gate.warnings.length > 0 && (
+        <Banner
+          variant="secondary"
+          icon={<InfoCircleFilledIcon />}
+          title={state.dirty ? "Saved routing guidance" : "Routing guidance"}
+          description={
+            <span className="flex flex-col gap-1">
+              {gate.warnings.map((warning) => (
+                <span key={warning}>{warning}</span>
+              ))}
+            </span>
+          }
+        />
+      )}
     </Page>
   )
 }

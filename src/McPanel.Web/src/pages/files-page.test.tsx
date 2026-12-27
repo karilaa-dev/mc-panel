@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
-import { FilesPage } from "@/pages/operations-pages"
+import { FilesPage } from "@/pages/files-page"
 import { makeServer, renderDataRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({
@@ -15,6 +15,11 @@ vi.mock("@/lib/api", () => ({
     fileDownloadUrl: vi.fn(() => "/download-image"),
     readFile: vi.fn(),
     saveFile: vi.fn(),
+    createFile: vi.fn(),
+    transferFile: vi.fn(),
+    fileRevision: vi.fn(),
+    previewArchive: vi.fn(),
+    extractFile: vi.fn(),
     installPluginFromFiles: vi.fn(),
     backupSettings: vi.fn(),
     saveBackupSettings: vi.fn(),
@@ -38,6 +43,97 @@ describe("FilesPage mutation availability", () => {
     vi.clearAllMocks()
     mockedApi.files.mockResolvedValue([])
     mockedApi.backupSettings.mockResolvedValue({ excludedPaths: [] })
+  })
+
+  const entry=(name:string)=>({name,path:name,size:5,isDirectory:false,modifiedAt:"2026-09-05T00:00:00Z"})
+
+  it("keeps the path editable after a failed creation",async()=>{
+    const user=userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.createFile.mockRejectedValueOnce(new Error("Name taken"))
+    renderPage()
+    await user.click(await screen.findByRole("button",{name:"New file"}))
+    const name=screen.getByRole("textbox",{name:"Name"})
+    await user.type(name,"build")
+    await user.click(screen.getByRole("button",{name:"Create"}))
+    expect(await screen.findByText("Name taken")).toBeVisible()
+    expect(name).toHaveValue("build")
+    await waitFor(()=>expect(name).toHaveFocus())
+  })
+
+  it("binds a collision to its observed version and keeps unrelated files ready",async()=>{
+    const user=userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.files.mockResolvedValue([entry("a")])
+    mockedApi.fileRevision.mockResolvedValue({...entry("a"),revision:"r1"})
+    mockedApi.transferFile.mockResolvedValue(undefined)
+    const {container}=renderPage()
+    await screen.findByRole("button",{name:"a"})
+    const input=container.querySelector<HTMLInputElement>("input[type=file]")!
+    input.removeAttribute("aria-hidden")
+    await user.upload(input,[new File(["new"],"a"),new File(["two"],"b")])
+    await user.click(await screen.findByRole("button",{name:"Review replacement"}))
+    expect(mockedApi.transferFile).not.toHaveBeenCalled()
+    await user.click(await screen.findByRole("button",{name:"Replace this version"}))
+    await user.click(screen.getByRole("button",{name:"Upload ready (2)"}))
+    await screen.findByText(/2 uploaded/)
+    expect(mockedApi.transferFile.mock.calls.map(([, ,file,revision])=>[file.name,revision])).toEqual([["a","r1"],["b",undefined]])
+  })
+
+  it("checks a canceled upload receipt without sending another copy", async () => {
+    const user = userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.files.mockResolvedValue([entry("other")])
+    mockedApi.transferFile.mockRejectedValueOnce({ code: "OUTCOME_UNKNOWN", receipt: "first" })
+    const { container } = renderPage()
+    await screen.findByRole("button", { name: "other" })
+    const input = container.querySelector<HTMLInputElement>("input[type=file]")!
+    input.removeAttribute("aria-hidden")
+    await user.upload(input, new File(["bytes"], "example"))
+    await user.click(await screen.findByRole("button", { name: "Upload ready (1)" }))
+    const check = await screen.findByRole("button", { name: "Check upload" })
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull()
+    const lookup = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ status: 204 }))
+    try {
+      await user.click(check)
+      expect(await screen.findByText(/1 uploaded/)).toBeVisible()
+      expect(lookup).toHaveBeenCalledWith("/api/v1/write-receipts/first", expect.anything())
+      expect(mockedApi.transferFile).toHaveBeenCalledOnce()
+    } finally {
+      lookup.mockRestore()
+    }
+  })
+
+  it("requires a new preview when the ZIP destination changes",async()=>{
+    const user=userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.files.mockResolvedValue([entry("pack.zip")])
+    mockedApi.previewArchive.mockResolvedValue({files:1,bytes:5,destination:"pack",revision:"r1",replacements:[{...entry("existing"),revision:"old"}]})
+    renderPage()
+    await user.click(await screen.findByRole("button",{name:"pack.zip"}))
+    await user.click(screen.getByRole("button",{name:"Preview extraction"}))
+    const extract=await screen.findByRole("button",{name:"Extract files"})
+    expect(screen.getByText(/^1 file · /)).toBeVisible()
+    expect(screen.getByText(/^1 replacement · /)).toBeVisible()
+    expect(extract).toBeDisabled()
+    await user.click(screen.getByRole("checkbox",{name:/Replace the listed files/}))
+    expect(extract).toBeEnabled()
+    await user.type(screen.getByRole("textbox",{name:"Destination from root"}),"2")
+    expect(screen.queryByRole("button",{name:"Extract files"})).not.toBeInTheDocument()
+    expect(mockedApi.extractFile).not.toHaveBeenCalled()
+  })
+
+  it("uses properties and JAR details without a text request",async()=>{
+    const user=userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.files.mockResolvedValue([{...entry("server.properties"),managedBy:"properties"},entry("b.jar")])
+    renderPage()
+    await user.click(await screen.findByRole("button",{name:"server.properties"}))
+    expect(await screen.findByRole("link",{name:"Edit in Properties"})).toHaveAttribute("href","/servers/server-1/properties")
+    await user.keyboard("{Escape}")
+    await user.click(screen.getByRole("button",{name:"b.jar"}))
+    expect(await screen.findByRole("button",{name:"Install plugin"})).toBeVisible()
+    expect(mockedApi.readFile).not.toHaveBeenCalled()
   })
 
   it("shows a failed request instead of an empty directory", async () => {
@@ -84,7 +180,11 @@ describe("FilesPage mutation availability", () => {
     const user = userEvent.setup()
     renderPage()
     await user.click(await screen.findByRole("button", { name: "notes.txt" }))
+    expect(screen.getByRole("button",{name:"Cancel opening"})).toBeVisible()
+    const signal=mockedApi.readFile.mock.calls.at(-1)?.[2]
+    expect(signal?.aborted).toBe(false)
     await user.click(screen.getByRole("button", { name: "world" }))
+    expect(signal?.aborted).toBe(true)
     await act(async () => { if (failed) fail(new Error("Stale read")); else finish({ content: "old file", revision: "1" }) })
     expect(screen.queryByText("Stale read")).not.toBeInTheDocument()
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
