@@ -82,7 +82,7 @@ public sealed class PluginFileInstallerService(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
                      ?? throw PanelProblems.NotFound("Server");
-        if (server.Kind is not (ServerKind.Paper or ServerKind.Velocity))
+        if (ExtensionIndexService.Folder(server.Kind) != "plugins")
             throw PanelProblems.Validation("Plugins are available only for Paper and Velocity servers.");
         if (!ServerLifecycle.IsStable(server.State, processStatus.IsRunning(serverId)))
             throw PanelProblems.Conflict("SERVER_BUSY", "Plugins cannot be changed while the server is changing state.");
@@ -226,10 +226,8 @@ public sealed class PluginFileInstallerService(
 
     private async Task<ServerKind> RequirePluginServerAsync(Guid serverId, CancellationToken cancellationToken)
     {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
-                     ?? throw PanelProblems.NotFound("Server");
-        if (server.Kind is not (ServerKind.Paper or ServerKind.Velocity))
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
+        if (ExtensionIndexService.Folder(server.Kind) != "plugins")
             throw PanelProblems.Validation("Plugins are available only for Paper and Velocity servers.");
         return server.Kind;
     }

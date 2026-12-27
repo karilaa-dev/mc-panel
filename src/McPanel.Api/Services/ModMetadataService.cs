@@ -30,12 +30,10 @@ public sealed class ModMetadataService(
     private async Task<IReadOnlyList<ModFileDto>> ListDirectoryAsync(
         Guid serverId, bool plugin, CancellationToken cancellationToken)
     {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
-            ?? throw PanelProblems.NotFound("Server");
-        if (!plugin && server.Kind is not (ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge))
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
+        if (!plugin && ExtensionIndexService.Folder(server.Kind) != "mods")
             throw PanelProblems.Validation("Mods are available only for Fabric, Forge, and NeoForge servers.");
-        if (plugin && server.Kind is not (ServerKind.Paper or ServerKind.Velocity))
+        if (plugin && ExtensionIndexService.Folder(server.Kind) != "plugins")
             throw PanelProblems.Validation("Plugins are available only for Paper and Velocity servers.");
 
         var root = paths.Instance(serverId);
@@ -202,13 +200,9 @@ public sealed class ModMetadataService(
     public async Task<(byte[] Content, string ContentType)> ReadIconAsync(
         Guid serverId, string fileName, CancellationToken cancellationToken)
     {
-        await using (var db = await stateFactory.CreateDbContextAsync(cancellationToken))
-        {
-            var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
-                ?? throw PanelProblems.NotFound("Server");
-            if (server.Kind is not (ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge))
-                throw PanelProblems.Validation("Mods are available only for Fabric, Forge, and NeoForge servers.");
-        }
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
+        if (ExtensionIndexService.Folder(server.Kind) != "mods")
+            throw PanelProblems.Validation("Mods are available only for Fabric, Forge, and NeoForge servers.");
         var path = ExtensionDirectory.Target(IconResolver, paths.Instance(serverId), "mods", fileName, null);
         var info = new FileInfo(path);
         if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget is not null)

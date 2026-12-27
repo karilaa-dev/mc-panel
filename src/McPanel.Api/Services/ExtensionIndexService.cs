@@ -48,7 +48,7 @@ public sealed class ExtensionIndexService(
     /// </summary>
     public async Task<IReadOnlyList<ExtensionFileEntity>> ReconcileAsync(Guid serverId, CancellationToken cancellationToken)
     {
-        var server = await ServerAsync(serverId, cancellationToken);
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
         var folder = Folder(server.Kind);
         if (folder is null) return [];
         using var _ = await _indexLock.AcquireAsync(serverId, cancellationToken);
@@ -228,7 +228,7 @@ public sealed class ExtensionIndexService(
     {
         try
         {
-            var server = await ServerAsync(serverId, cancellationToken);
+            var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
             var folder = Folder(server.Kind);
             if (folder is null) return;
             List<ExtensionFileEntity> rows;
@@ -270,7 +270,7 @@ public sealed class ExtensionIndexService(
     {
         using (await _refreshLock.AcquireAsync(serverId, cancellationToken))
         {
-            var server = await ServerAsync(serverId, cancellationToken);
+            var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
             var rows = await IdentifyAsync(serverId, cancellationToken);
             var now = _clock.GetUtcNow();
             var key = CompatibilityKey(server);
@@ -404,7 +404,7 @@ public sealed class ExtensionIndexService(
 
     public async Task<ExtensionUpdatesDto> SummaryAsync(Guid serverId, CancellationToken cancellationToken)
     {
-        var server = await ServerAsync(serverId, cancellationToken);
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
         var folder = Folder(server.Kind);
         if (folder is null) return new(null, 0, 0, 0, null);
         var key = CompatibilityKey(server);
@@ -433,7 +433,7 @@ public sealed class ExtensionIndexService(
         if (shown is null || shown.Count > 10_000 ||
             shown.Any(x => x is null || string.IsNullOrWhiteSpace(x.FileName) || string.IsNullOrWhiteSpace(x.VersionId)))
             throw PanelProblems.Validation("The shown updates are invalid.");
-        var server = await ServerAsync(serverId, cancellationToken);
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
         var folder = Folder(server.Kind);
         if (folder is not null && shown.Count > 0)
         {
@@ -812,13 +812,6 @@ public sealed class ExtensionIndexService(
         row.LatestVersionNumber = null;
         row.LatestVersionName = null;
         row.LatestPublishedAt = null;
-    }
-
-    private async Task<ServerEntity> ServerAsync(Guid id, CancellationToken cancellationToken)
-    {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        return await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
-               ?? throw PanelProblems.NotFound("Server");
     }
 
     private readonly record struct FileStamp(long Size, DateTimeOffset ModifiedAt);

@@ -24,17 +24,18 @@ public sealed partial class SchedulerService(
 
     public async Task<IReadOnlyList<ScheduleDto>> ListAsync(Guid serverId, CancellationToken cancellationToken)
     {
-        await EnsureServerAsync(serverId, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        await db.RequireServerKindAsync(serverId, cancellationToken);
         var entities = await db.Schedules.Where(x => x.ServerId == serverId).OrderBy(x => x.Name).ToListAsync(cancellationToken);
         return entities.Select(Map).ToList();
     }
 
     public async Task<ScheduleDto> CreateAsync(Guid serverId, SaveScheduleRequest request, CancellationToken cancellationToken)
     {
-        await EnsureServerAsync(serverId, cancellationToken);
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        var kind = await db.RequireServerKindAsync(serverId, cancellationToken);
         var normalized = Normalize(request);
-        await ValidateStepsAsync(serverId, normalized.Actions, 0, cancellationToken);
+        ValidateSteps(kind, normalized.Actions, 0);
         var now = DateTimeOffset.UtcNow;
         DateTimeOffset? next = request.Enabled ? RequiredNext(request.Frequency, normalized.Trigger, request.TimeZone, now) : null;
         var entity = new ScheduleEntity
@@ -43,7 +44,6 @@ public sealed partial class SchedulerService(
             TimeZone = string.IsNullOrWhiteSpace(request.TimeZone) ? "UTC" : request.TimeZone, Enabled = request.Enabled,
             TriggerJson = JsonSerializer.Serialize(normalized.Trigger, JsonOptions), ActionsJson = JsonSerializer.Serialize(normalized.Actions, JsonOptions), NextRunAt = next
         };
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         db.Schedules.Add(entity); await db.SaveChangesAsync(cancellationToken); return Map(entity);
     }
 
@@ -53,7 +53,7 @@ public sealed partial class SchedulerService(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var entity = await EditableAsync(db, serverId, id, request.Revision, cancellationToken);
-        await ValidateStepsAsync(serverId, normalized.Actions, InventoryStepCount(Actions(entity)), cancellationToken);
+        ValidateSteps(await db.RequireServerKindAsync(serverId, cancellationToken), normalized.Actions, InventoryStepCount(Actions(entity)));
         entity.Name = request.Name.Trim(); entity.Frequency = NormalizeFrequency(request.Frequency);
         entity.TimeZone = string.IsNullOrWhiteSpace(request.TimeZone) ? "UTC" : request.TimeZone; entity.Enabled = request.Enabled;
         entity.TriggerJson = JsonSerializer.Serialize(normalized.Trigger, JsonOptions); entity.ActionsJson = JsonSerializer.Serialize(normalized.Actions, JsonOptions);
@@ -78,7 +78,7 @@ public sealed partial class SchedulerService(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var entity = await EditableAsync(db, serverId, id, revision, cancellationToken);
-        if (enabled) await ValidateStepsAsync(serverId, Actions(entity), 0, cancellationToken);
+        if (enabled) ValidateSteps(await db.RequireServerKindAsync(serverId, cancellationToken), Actions(entity), 0);
         entity.Enabled = enabled;
         entity.NextRunAt = enabled ? RequiredNext(entity.Frequency, Trigger(entity), entity.TimeZone, DateTimeOffset.UtcNow) : null;
         await db.SaveChangesAsync(cancellationToken);
@@ -263,10 +263,8 @@ public sealed partial class SchedulerService(
     internal static string Revision(ScheduleEntity entity) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         JsonSerializer.SerializeToUtf8Bytes(new { entity.Id, entity.Name, entity.Enabled, entity.TriggerJson, entity.ActionsJson, entity.TimeZone, entity.Frequency, Next = entity.NextRunAt?.UtcTicks })));
 
-    private async Task ValidateStepsAsync(Guid serverId, IReadOnlyList<ScheduleActionDto> actions, int previousInventorySteps, CancellationToken token)
+    private static void ValidateSteps(ServerKind kind, IReadOnlyList<ScheduleActionDto> actions, int previousInventorySteps)
     {
-        await using var db = await stateFactory.CreateDbContextAsync(token);
-        var kind = await db.Servers.Where(x => x.Id == serverId).Select(x => (ServerKind?)x.Kind).SingleOrDefaultAsync(token) ?? throw PanelProblems.NotFound("Server");
         if (kind == ServerKind.Velocity && InventoryStepCount(actions) > previousInventorySteps)
             throw PanelProblems.Conflict("ACTION_UNAVAILABLE", "Velocity proxies keep no player inventories. Remove the inventory step from this schedule.");
         if (kind == ServerKind.Gate) throw PanelProblems.Conflict("ACTION_UNAVAILABLE", "Gate does not support server schedules.");
@@ -292,11 +290,5 @@ public sealed partial class SchedulerService(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         if (await db.Servers.AnyAsync(x => x.Id == id && x.Kind == ServerKind.Velocity, cancellationToken))
             throw PanelProblems.Conflict("ACTION_UNAVAILABLE", "Velocity proxies keep no player inventories. Remove the inventory step from this schedule.");
-    }
-
-    private async Task EnsureServerAsync(Guid id, CancellationToken cancellationToken)
-    {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        if (!await db.Servers.AnyAsync(x => x.Id == id, cancellationToken)) throw PanelProblems.NotFound("Server");
     }
 }

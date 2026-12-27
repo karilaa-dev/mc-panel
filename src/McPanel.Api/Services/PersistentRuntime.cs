@@ -874,7 +874,7 @@ internal static class RuntimeConsoleWriter
                 command.Parameters.AddWithValue("$server", serverId.ToString().ToUpperInvariant());
                 command.Parameters.AddWithValue("$time", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 command.Parameters.AddWithValue("$stream", stream);
-                command.Parameters.AddWithValue("$level", DetectLevel(text));
+                command.Parameters.AddWithValue("$level", ConsoleService.DetectLevel(text));
                 command.Parameters.AddWithValue("$text", text);
                 await command.ExecuteNonQueryAsync(cancellationToken);
                 return;
@@ -883,8 +883,4 @@ internal static class RuntimeConsoleWriter
             { await Task.Delay(50 * (attempt + 1), cancellationToken); }
         }
     }
-
-    private static string DetectLevel(string line) =>
-        line.Contains("ERROR", StringComparison.OrdinalIgnoreCase) || line.Contains("FATAL", StringComparison.OrdinalIgnoreCase) ? "error" :
-        line.Contains("WARN", StringComparison.OrdinalIgnoreCase) ? "warn" : line.Contains("DEBUG", StringComparison.OrdinalIgnoreCase) ? "debug" : "info";
 }

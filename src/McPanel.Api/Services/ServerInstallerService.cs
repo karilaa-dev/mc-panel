@@ -94,8 +94,7 @@ public sealed partial class ServerInstallerService(
     public async Task<JobDto> QueueUpdateAsync(Guid id, CancellationToken cancellationToken, string? clientRequestId = null, string? revision = null)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var kind = await db.Servers.Where(x => x.Id == id).Select(x => (ServerKind?)x.Kind).SingleOrDefaultAsync(cancellationToken)
-            ?? throw PanelProblems.NotFound("Server");
+        var kind = await db.RequireServerKindAsync(id, cancellationToken);
         if (revision is not null && kind is ServerKind.Gate or ServerKind.CustomJar)
             throw PanelProblems.Conflict("SOFTWARE_CHANGED", "The installed software changed. Review the update again.");
         return kind == ServerKind.Gate

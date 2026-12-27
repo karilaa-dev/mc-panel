@@ -62,7 +62,7 @@ public sealed class ModrinthService(
         if (projectType is "mod" or "plugin")
         {
             if (!serverId.HasValue) throw PanelProblems.Validation($"A server is required when searching for {projectType}s.");
-            var server = await ServerAsync(serverId.Value, cancellationToken);
+            var server = await stateFactory.ReadServerAsync(serverId.Value, cancellationToken);
             var defaultLoader = projectType == "mod"
                 ? Loader(server.Kind) ?? throw PanelProblems.Validation("Modrinth mod browsing is only available for Fabric, Forge, and NeoForge servers.")
                 : PluginLoader(server.Kind) ?? throw PanelProblems.Validation("Modrinth plugin browsing is only available for Paper and Velocity servers.");
@@ -109,7 +109,7 @@ public sealed class ModrinthService(
         IReadOnlyList<string> platforms = [];
         if (serverId.HasValue)
         {
-            server = await ServerAsync(serverId.Value, cancellationToken);
+            server = await stateFactory.ReadServerAsync(serverId.Value, cancellationToken);
             projectType = string.IsNullOrWhiteSpace(projectType) ? "mod" : projectType.Trim().ToLowerInvariant();
             if (projectType is not ("mod" or "plugin"))
                 throw PanelProblems.Validation("Server-filtered versions must be for mods or plugins.");
@@ -164,7 +164,7 @@ public sealed class ModrinthService(
     private async Task<(ServerEntity Server, ModrinthVersion Version, ModrinthFile File)> ResolveExtensionAsync(
         Guid serverId, string projectId, string versionId, bool plugin, CancellationToken cancellationToken)
     {
-        var server = await ServerAsync(serverId, cancellationToken);
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
         if ((plugin ? PluginLoader(server.Kind) : Loader(server.Kind)) is null)
             throw PanelProblems.Validation($"This server does not support Modrinth {(plugin ? "plugins" : "mods")}.");
         var version = await VersionAsync(versionId, cancellationToken);
@@ -203,7 +203,7 @@ public sealed class ModrinthService(
     public async Task<ModrinthVersionDto?> PreferredVersionAsync(
         string projectId, Guid serverId, bool plugin, CancellationToken cancellationToken)
     {
-        var server = await ServerAsync(serverId, cancellationToken);
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
         var loaders = plugin ? PluginLoaderPreference(server.Kind) : Loader(server.Kind) is { } loader ? [loader] : [];
         foreach (var candidate in loaders)
         {
@@ -379,7 +379,7 @@ public sealed class ModrinthService(
     public async Task<IReadOnlyList<InstalledModrinthArtifact>> InstalledArtifactsAsync(
         Guid serverId, bool plugin, CancellationToken cancellationToken, bool describeProjects = true)
     {
-        var server = await ServerAsync(serverId, cancellationToken);
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
         if (ExtensionIndexService.Folder(server.Kind) != (plugin ? "plugins" : "mods")) return [];
         var rows = await _index.IdentifyAsync(serverId, cancellationToken, describeProjects);
         return rows
@@ -388,13 +388,6 @@ public sealed class ModrinthService(
                 x.ProjectId!, x.VersionId!, x.VersionNumber ?? x.VersionId!, x.FileName, x.VersionPublishedAt, x.Sha512))
             .DistinctBy(x => new { x.ProjectId, x.VersionId, x.FileName })
             .ToList();
-    }
-
-    private async Task<ServerEntity> ServerAsync(Guid id, CancellationToken cancellationToken)
-    {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        return await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken)
-               ?? throw PanelProblems.NotFound("Server");
     }
 
     internal static string? Loader(ServerKind kind) => kind switch

@@ -145,9 +145,7 @@ public sealed partial class ModrinthModInstallerService(
 
     private async Task<string?> UpdateCompatibilityKeyAsync(Guid serverId, bool plugin, CancellationToken cancellationToken)
     {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
-                     ?? throw PanelProblems.NotFound("Server");
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
         if (ExtensionIndexService.Folder(server.Kind) != (plugin ? "plugins" : "mods"))
             throw PanelProblems.Validation($"This server does not use {(plugin ? "plugins" : "mods")}.");
         return ExtensionIndexService.CompatibilityKey(server);

@@ -163,16 +163,9 @@ public sealed partial class PlayerInventoryService(
     private async Task<PlayerStorageContext> ResolveStorageAsync(
         Guid serverId, bool requireStableState, CancellationToken cancellationToken)
     {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken)
-            ?? throw PanelProblems.NotFound("Server");
-        if (requireStableState)
-        {
-            var running = supervisor.IsRunning(serverId);
-            if (server.State is not (ServerState.Running or ServerState.Stopped) ||
-                server.State == ServerState.Running != running || server.State == ServerState.Stopped && running)
-                throw PanelProblems.Conflict("SERVER_BUSY", "Player inventory cannot be changed in the server's current state.");
-        }
+        var server = await stateFactory.ReadServerAsync(serverId, cancellationToken);
+        if (requireStableState && !ServerLifecycle.IsRunningOrStopped(server.State, supervisor.IsRunning(serverId)))
+            throw PanelProblems.Conflict("SERVER_BUSY", "Player inventory cannot be changed in the server's current state.");
         var propertiesPath = Path.Combine(paths.Instance(serverId), "server.properties");
         var document = File.Exists(propertiesPath)
             ? PropertiesDocument.Parse(await File.ReadAllTextAsync(propertiesPath, cancellationToken)) : PropertiesDocument.Empty();

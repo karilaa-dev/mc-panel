@@ -29,8 +29,8 @@ public sealed partial class BackupService(
 
     public async Task<IReadOnlyList<BackupDto>> ListAsync(Guid serverId, CancellationToken cancellationToken)
     {
-        await EnsureServerAsync(serverId, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        await db.RequireServerKindAsync(serverId, cancellationToken);
         var rows = await db.Backups.AsNoTracking().Where(x => x.ServerId == serverId).OrderByDescending(x => x.CreatedAt)
             .ToListAsync(cancellationToken);
         var (protectedId, cleanup) = RetentionPlan(serverId, rows);
@@ -411,8 +411,7 @@ public sealed partial class BackupService(
                 }
                 catch (Exception rollbackException)
                 {
-                    server.RequireRecovery("Interrupted recovery could not restore the original files. Recovery artifacts have been preserved.");
-                    server.ProcessId = null;
+                    ServerLifecycle.RollbackFailed(server);
                     try { await db.SaveChangesAsync(CancellationToken.None); } catch { }
                     throw new AggregateException(
                         "The backup restore failed and the original server could not be fully recovered.",
@@ -520,20 +519,7 @@ public sealed partial class BackupService(
                 if (serverId is { } id)
                 {
                     unrecovered.Add(id);
-                    try
-                    {
-                        var server = await state.Servers.SingleOrDefaultAsync(
-                            entity => entity.Id == id, cancellationToken);
-                        if (server is not null)
-                        {
-                            server.RequireRecovery("Interrupted recovery could not restore the original files. Recovery artifacts have been preserved.");
-                            server.ProcessId = null;
-                            server.UpdatedAt = DateTimeOffset.UtcNow;
-                            await state.SaveChangesAsync(cancellationToken);
-                        }
-                    }
-                    catch (Exception stateException) when (stateException is not OperationCanceledException)
-                    { logger?.LogError(stateException, "Could not block server {ServerId} after backup restore recovery failed", id); }
+                    await ServerLifecycle.BlockAfterRollbackFailureAsync(state, id, logger, cancellationToken);
                 }
                 logger?.LogError(exception,
                     "Could not recover backup restore journal {Journal}; preserving it for recovery", journal);
@@ -863,15 +849,9 @@ public sealed partial class BackupService(
         }
     }
 
-    private async Task EnsureServerAsync(Guid id, CancellationToken cancellationToken)
-    {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        if (!await db.Servers.AnyAsync(x => x.Id == id, cancellationToken)) throw PanelProblems.NotFound("Server");
-    }
-
     private static void EnsureCreateAllowed(ServerState state, bool processRunning)
     {
-        if ((state == ServerState.Running && processRunning) || (state == ServerState.Stopped && !processRunning)) return;
+        if (ServerLifecycle.IsRunningOrStopped(state, processRunning)) return;
         throw PanelProblems.Conflict("SERVER_BUSY", "The server cannot be backed up in its current state.");
     }
 

@@ -1,5 +1,6 @@
 using McPanel.Api.Data;
 using McPanel.Api.Infrastructure;
+using Microsoft.EntityFrameworkCore;
 
 namespace McPanel.Api.Services;
 
@@ -10,12 +11,11 @@ internal static class ServerLifecycle
     public static ServerState DisplayState(ServerEntity server, bool running) =>
         server.RecoveryRequired && running ? ServerState.Running : server.State;
 
-    public static bool IsStable(ServerState state, bool processRunning) => state switch
-    {
-        ServerState.Running => processRunning,
-        ServerState.Stopped or ServerState.Crashed => !processRunning,
-        _ => false
-    };
+    public static bool IsRunningOrStopped(ServerState state, bool processRunning) =>
+        state == (processRunning ? ServerState.Running : ServerState.Stopped);
+
+    public static bool IsStable(ServerState state, bool processRunning) =>
+        IsRunningOrStopped(state, processRunning) || (state == ServerState.Crashed && !processRunning);
 
     public static void RequireStartable(ServerEntity server, bool processRunning)
     {
@@ -31,6 +31,30 @@ internal static class ServerLifecycle
         server.ProcessId = null;
         server.UpdatedAt = DateTimeOffset.UtcNow;
         if (!recovery) server.CrashAttempts = 0;
+    }
+
+    public static void RollbackFailed(ServerEntity server)
+    {
+        server.RequireRecovery("Interrupted recovery could not restore the original files. Recovery artifacts have been preserved.");
+        server.ProcessId = null;
+    }
+
+    // A failed journal must block this server without preventing recovery of other servers.
+    public static async Task BlockAfterRollbackFailureAsync(
+        StateDbContext state, Guid id, ILogger? logger, CancellationToken token)
+    {
+        try
+        {
+            var server = await state.Servers.SingleOrDefaultAsync(x => x.Id == id, token);
+            if (server is null) return;
+            RollbackFailed(server);
+            server.UpdatedAt = DateTimeOffset.UtcNow;
+            await state.SaveChangesAsync(token);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            logger?.LogError(error, "Could not block server {ServerId} after rollback failed", id);
+        }
     }
 
     public static void StartFailed(ServerEntity server)

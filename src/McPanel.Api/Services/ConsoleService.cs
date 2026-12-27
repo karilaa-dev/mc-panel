@@ -194,7 +194,7 @@ public sealed partial class ConsoleService(
             : hex;
     }
 
-    private static string DetectLevel(string line) =>
+    internal static string DetectLevel(string line) =>
         line.Contains("ERROR", StringComparison.OrdinalIgnoreCase) || line.Contains("FATAL", StringComparison.OrdinalIgnoreCase) ? "error" :
         line.Contains("WARN", StringComparison.OrdinalIgnoreCase) ? "warn" : line.Contains("DEBUG", StringComparison.OrdinalIgnoreCase) ? "debug" : "info";
 
