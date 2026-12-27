@@ -1,3 +1,4 @@
+import { RecoveryReview } from "@/components/recovery-review"
 import { Button } from "@cloudflare/kumo"
 import { Link } from "react-router-dom"
 import { AlertTriangleFilledIcon } from "@/components/icons"
@@ -33,7 +34,7 @@ export function ServerRecovery({
               {server.recoveryReason || "An interrupted operation must be repaired before changing this server."}
             </p>
           )}
-          {crashed && (
+          {crashed && !locked && (
             <p className="text-kumo-subtle">
               {server.kind === "Gate"
                 ? "Cancel automatic restarts before making repairs."
@@ -42,28 +43,32 @@ export function ServerRecovery({
           )}
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-3 text-sm">
-        {crashed && (
-          <Button
-            disabled={stale || lifecycle.busy}
-            loading={lifecycle.pendingAction === "stop" && !lifecycle.unknown}
-            onClick={() => lifecycle.run("stop")}
-          >
-            Keep stopped
-          </Button>
-        )}
-        <Link className="text-kumo-link underline" to={base + "/console"}>
-          Inspect logs
-        </Link>
-        <Link className="text-kumo-link underline" to={`/activity?server=${server.id}`}>
-          {locked ? "Review recovery" : "View Activity"}
-        </Link>
-        {!onBackups && !locked && server.kind !== "Gate" && (
-          <Link className="text-kumo-link underline" to={base + "/backups"}>
-            Backups
+      {locked ? (
+        <RecoveryReview server={server} stale={stale || lifecycle.busy} />
+      ) : (
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          {crashed && (
+            <Button
+              disabled={stale || lifecycle.busy}
+              loading={lifecycle.pendingAction === "stop" && !lifecycle.unknown}
+              onClick={() => lifecycle.run("stop")}
+            >
+              Keep stopped
+            </Button>
+          )}
+          <Link className="text-kumo-link underline" to={base + "/console"}>
+            Inspect logs
           </Link>
-        )}
-      </div>
+          <Link className="text-kumo-link underline" to={`/activity?server=${server.id}`}>
+            View Activity
+          </Link>
+          {!onBackups && server.kind !== "Gate" && (
+            <Link className="text-kumo-link underline" to={base + "/backups"}>
+              Backups
+            </Link>
+          )}
+        </div>
+      )}
     </section>
   )
 }

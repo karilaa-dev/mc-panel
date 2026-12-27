@@ -92,7 +92,8 @@ public sealed class SoftwareActivationService(
         foreach (var directory in Directory.EnumerateDirectories(paths.Staging))
         {
             var name = Path.GetFileName(directory);
-            if (name.StartsWith("software-rollback-", StringComparison.Ordinal) ||
+            if (name.StartsWith(ExtractionTransaction.Prefix, StringComparison.Ordinal) ||
+                name.StartsWith("software-rollback-", StringComparison.Ordinal) ||
                 name.StartsWith("backup-restore-", StringComparison.Ordinal) ||
                 (name.StartsWith(ExtensionReplacement.Prefix, StringComparison.Ordinal) &&
                  !name.StartsWith(ExtensionReplacement.CleanupPrefix, StringComparison.Ordinal))) continue;

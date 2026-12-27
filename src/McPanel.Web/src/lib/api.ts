@@ -1,3 +1,5 @@
+import { createClientRequestId } from "@/lib/client-request-id"
+import { checkWrite, writeStatus } from "@/lib/write-receipts"
 import type {
   AdminDto,
   IncidentDto,
@@ -120,21 +122,32 @@ async function request<T>(
   const method = options.method?.toUpperCase() ?? "GET"
   const needsToken = !["GET", "HEAD", "OPTIONS"].includes(method)
   const writing = needsToken && responseType !== "preview"
-  const timeout = options.body instanceof FormData || responseType === "blob" ? 600_000 : writing ? 120_000 : 30_000
+  const transfer = options.body instanceof FormData || responseType === "blob" || path.includes("/files/delete-preview?")
+    || (method === "DELETE" && path.includes("/files?"))
+  const timeout = transfer ? 600_000 : writing ? 120_000 : 30_000
   const controller = new AbortController()
   const cancel = () => controller.abort()
   if (options.signal?.aborted) cancel()
   options.signal?.addEventListener("abort", cancel, { once: true })
   const timer = setTimeout(cancel, timeout)
+  const headers = new Headers(options.headers)
+  // Job workflows own their durable lookup keys, including those sent in the body.
+  const useJobReceipt =
+    /^\/servers(?:\/(?:gate|modpack))?$/.test(path) ||
+    path.endsWith("/software/change") ||
+    path.includes("/actions/") ||
+    headers.has("Idempotency-Key")
+  const receipt = writing && !path.startsWith("/auth/") && !useJobReceipt ? createClientRequestId() : undefined
   let sent = false
   try {
-    const headers = new Headers(options.headers)
     if (options.body && !(options.body instanceof FormData)) {
       headers.set("Content-Type", "application/json")
     }
     if (needsToken) {
       headers.set("X-XSRF-TOKEN", await getAntiforgeryToken(controller.signal))
     }
+    if (receipt) headers.set("X-McPanel-Write-Id", receipt)
+    controller.signal.throwIfAborted()
     sent = true
     const response = await fetch(`${API_BASE}${path}`, {
       ...options,
@@ -193,13 +206,24 @@ async function request<T>(
     }
     return body as T
   } catch (error) {
-    if (error instanceof ApiError || options.signal?.aborted) throw error
-    if (writing && sent)
+    if (error instanceof ApiError && error.code !== "OUTCOME_UNKNOWN") throw error
+    if (writing && sent) {
+      const status = receipt && await checkWrite(receipt, method, path)
+      if (status === 204) return undefined as T
+      if (status)
+        throw new ApiError(
+          "The panel accepted your request. Check the refreshed data before repeating it.",
+          status,
+          "WRITE_ACCEPTED"
+        )
+      if (error instanceof ApiError) throw error
       throw new ApiError(
         "No confirmation received. The operation may have succeeded. Check Activity or refresh the affected data before retrying.",
         0,
         "OUTCOME_UNKNOWN"
       )
+    }
+    if (options.signal?.aborted) throw error
     if (controller.signal.aborted)
       throw new ApiError("This request timed out. Check the connection and try again.", 0, "TIMEOUT")
     throw error
@@ -248,12 +272,18 @@ async function transferFile(
   if (signal.aborted) throw new DOMException("Upload canceled", "AbortError")
   return new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest()
+    const receipt = createClientRequestId()
+    async function unconfirmed() {
+      if (await writeStatus(receipt) === 204) return resolve()
+      reject(Object.assign(new ApiError("Check the upload before trying again.", 0, "OUTCOME_UNKNOWN"), {receipt}))
+    }
     const stop = () => xhr.abort()
     signal.addEventListener("abort", stop, { once: true })
     xhr.onloadend = () => signal.removeEventListener("abort", stop)
     xhr.open("POST", `${API_BASE}${serverPath(id)}/files/upload?path=${enc(path)}&overwrite=${Boolean(revision)}`)
     xhr.timeout = 600_000
     xhr.setRequestHeader("X-XSRF-TOKEN", token)
+    xhr.setRequestHeader("X-McPanel-Write-Id", receipt)
     if (revision) xhr.setRequestHeader("X-File-Revision", revision)
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) progress(Math.floor((event.loaded / event.total) * 100))
@@ -269,15 +299,12 @@ async function transferFile(
       } catch {
         /* use the fallback message */
       }
+      if ([408, 502, 503, 504].includes(xhr.status) && !problem?.code) return void unconfirmed()
       if (xhr.status === 401) window.dispatchEvent(new Event("mcpanel-session-expired"))
       if (xhr.status === 401 || problem?.code === "ANTIFORGERY_FAILED") antiforgeryToken = undefined
       reject(new ApiError(problem?.detail || problem?.title || "Upload failed.", xhr.status, problem?.code))
     }
-    xhr.onabort = () => reject(new DOMException("Upload canceled. Check the folder before retrying.", "AbortError"))
-    xhr.onerror = xhr.ontimeout = () =>
-      reject(
-        new ApiError("The panel did not confirm this upload. Check the folder before retrying.", 0, "OUTCOME_UNKNOWN")
-      )
+    xhr.onabort = xhr.onerror = xhr.ontimeout = () => void unconfirmed()
     const data = new FormData()
     data.set("file", file)
     xhr.send(data)
@@ -462,10 +489,13 @@ export const api = {
   fileRevision: (id: string, path: string) =>
     request<FileRevisionDto>(`${serverPath(id)}/files/revision?path=${enc(path)}`),
   previewArchive: (id: string, path: string, destination: string) =>
-    post<ArchivePreviewDto>(`${serverPath(id)}/files/extract/preview`, { path, destination }),
+    readPost<ArchivePreviewDto>(`${serverPath(id)}/files/extract/preview`, { path, destination }),
   extractFile: (id: string, path: string, destination: string, previewRevision: string, confirmReplacements: boolean) =>
     post<void>(`${serverPath(id)}/files/extract`, { path, destination, previewRevision, confirmReplacements }),
-  deleteFile: (id: string, path: string) => del(`${serverPath(id)}/files?path=${enc(path)}`),
+  previewDelete: (id: string, path: string, signal?: AbortSignal) =>
+    request<FileRevisionDto & {isDirectory: boolean; files: number}>(`${serverPath(id)}/files/delete-preview?path=${enc(path)}`, { signal }),
+  deleteFile: (id: string, path: string, revision: string) =>
+    request<void>(`${serverPath(id)}/files?path=${enc(path)}`, {method:"DELETE", headers: {"X-File-Revision": revision}}),
   fileDownloadUrl: (id: string, path: string) => `${API_BASE}${serverPath(id)}/files/download?path=${enc(path)}`,
 
   players: (id: string, signal?: AbortSignal) => request<PlayerDto[]>(`${serverPath(id)}/players`, { signal }),

@@ -119,7 +119,18 @@ function ServerFiles({ serverId }: { serverId: string }) {
   const shownOperation = useRetained(operation)
   const shownEditing = useRetained(editing)
   const shownProperties = useRetained(propertiesEntry)
-  const shownDeleting = useRetained(deleting)
+  const deletion = useQuery({
+    queryKey: ["delete-preview", serverId, deleting?.path],
+    queryFn: ({ signal }) => api.previewDelete(serverId, deleting!.path, signal),
+    enabled: !!deleting,
+    retry: false,
+    gcTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    staleTime: Infinity,
+  })
+  const shownDeleting = useRetained(deletion.data ?? deleting)
   const draft = useUnsavedChanges(
     Boolean(
       uploads || (operation && operationValue.trim()) || (editing && editing.content !== editing.baseline.content)
@@ -1050,22 +1061,42 @@ function ServerFiles({ serverId }: { serverId: string }) {
         onOpenChange={(open) => {
           if (!open) close("delete")
         }}
-        title={`Delete ${shownDeleting?.name ?? "item"}?`}
-        description={`Permanently remove /${shownDeleting?.path} · ${shownDeleting?.isDirectory ? "Folder and contents" : formatBytes(shownDeleting?.size ?? 0)} · ${formatDate(shownDeleting?.modifiedAt)}`}
+        title={`Delete ${shownDeleting?.path.split("/").at(-1) ?? "item"}?`}
+        description={`Permanently remove /${shownDeleting?.path} · ${shownDeleting?.isDirectory ? "Folder and contents" : "File"} · ${formatBytes(shownDeleting?.size ?? 0)} · ${formatDate(shownDeleting?.modifiedAt)}`}
         confirmLabel="Delete"
         tone="danger"
         closeOnConfirm={false}
         pending={mutate.isPending}
-        disabled={!canModify}
+        disabled={!canModify || !deletion.isSuccess || deletion.isFetching || mutate.isError}
         onConfirm={() => {
-          if (deleting)
-            mutate.mutate(() => api.deleteFile(serverId, deleting.path), { onSuccess: () => close("delete") })
+          const preview = deletion.data
+          if (deleting && preview && preview.path === deleting.path)
+            mutate.mutate(() => api.deleteFile(serverId, preview.path, preview.revision), {
+              onSuccess: () => close("delete"),
+            })
         }}
       >
-        {mutate.error && (
-          <p role="alert" className="text-kumo-danger">
-            {mutate.error.message}
+        {deletion.isFetching && <p role="status">Checking current contents…</p>}
+        {deletion.data?.isDirectory && (
+          <p role="status">
+            {formatCount(deletion.data.files, "file")} will be deleted, including files in subfolders.
           </p>
+        )}
+        {(mutate.error || deletion.error) && (
+          <div className="grid gap-2">
+            <p role="alert" className="text-kumo-danger">
+              {(mutate.error ?? deletion.error)?.message}
+            </p>
+            <Button
+              disabled={deletion.isFetching}
+              onClick={() => {
+                mutate.reset()
+                void deletion.refetch()
+              }}
+            >
+              Review current contents
+            </Button>
+          </div>
         )}
       </ConfirmDialog>
       <ExtensionReplaceDialog

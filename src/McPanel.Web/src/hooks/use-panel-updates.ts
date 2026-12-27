@@ -8,14 +8,15 @@ export const useLiveUpdates = () => useContext(LiveUpdates)
 
 export function useServerInterval() {
   const live = useLiveUpdates()
-  return (query: { state: { data?: ServerSummaryDto } }) => {
+  return (query: { state: { data?: ServerSummaryDto } }): number | false => {
     const server = query.state.data
     if (
       server?.activeJobId ||
       (server && ["Starting", "Stopping", "Installing", "Updating", "BackingUp"].includes(server.state))
     )
       return 3000
-    return live ? 60000 : server?.state === "Running" ? 10000 : 20000
+    // A healthy stream reconciles all active server queries together once per minute.
+    return live ? false : server?.state === "Running" ? 10000 : 20000
   }
 }
 

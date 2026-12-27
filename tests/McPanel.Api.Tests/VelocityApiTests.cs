@@ -249,9 +249,18 @@ public sealed partial class ApiValidationRegressionTests
         await File.WriteAllTextAsync(marker, "fixture");
         File.SetUnixFileMode(marker, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
         var endpoint = $"/api/v1/servers/{_serverId}/files";
+        using var deletion = new HttpRequestMessage(HttpMethod.Delete, endpoint + "?path=velocity.toml");
+        if (!move)
+        {
+            using var unconfirmed = await SendJsonAsync(HttpMethod.Delete, endpoint + "?path=velocity.toml", "{}");
+            await AssertProblemAsync(unconfirmed, HttpStatusCode.Conflict, "FILE_REVISION_CONFLICT");
+            var preview = await _client!.GetFromJsonAsync<DeletePreviewDto>(endpoint + "/delete-preview?path=velocity.toml");
+            deletion.Headers.Add("X-File-Revision", preview!.Revision);
+            deletion.Headers.Add("X-XSRF-TOKEN", await GetAntiforgeryAsync());
+        }
         using var response = move
             ? await SendJsonAsync(HttpMethod.Post, endpoint + "/move", """{"source":"velocity.toml","destination":"old.toml"}""")
-            : await SendJsonAsync(HttpMethod.Delete, endpoint + "?path=velocity.toml", "{}");
+            : await _client!.SendAsync(deletion);
         response.EnsureSuccessStatusCode();
         Assert.False(File.Exists(config));
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(marker));

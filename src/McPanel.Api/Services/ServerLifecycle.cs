@@ -5,6 +5,11 @@ namespace McPanel.Api.Services;
 
 internal static class ServerLifecycle
 {
+    // A recovery lock is stored as Error even when the separate runtime survived a panel restart.
+    // Expose Stop until the process is gone. The lock still prevents Start and file changes.
+    public static ServerState DisplayState(ServerEntity server, bool running) =>
+        server.RecoveryRequired && running ? ServerState.Running : server.State;
+
     public static bool IsStable(ServerState state, bool processRunning) => state switch
     {
         ServerState.Running => processRunning,

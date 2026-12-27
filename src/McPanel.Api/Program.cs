@@ -102,6 +102,7 @@ builder.Services.AddHttpClient("minecraft-profile", client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd(panelOptions.PaperUserAgent);
 }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, AutomaticDecompression = System.Net.DecompressionMethods.All });
 
+builder.Services.AddSingleton(new WriteReceipts(TimeProvider.System));
 builder.Services.AddSingleton<AsyncKeyedLock>(); builder.Services.AddSingleton<SafePathResolver>(); builder.Services.AddSingleton<SessionAudience>();
 builder.Services.AddSingleton<InstancePermissionService>();
 builder.Services.AddSingleton<CustomJarService>(); builder.Services.AddSingleton<SoftwareActivationService>();
@@ -206,6 +207,7 @@ app.Use(async (context, next) =>
         await context.RequestServices.GetRequiredService<IAntiforgery>().ValidateRequestAsync(context);
     await next(context);
 });
+app.Use(WriteReceipts.TrackAsync);
 app.MapPanelApi("/api/v1");
 app.MapOperationalEndpoints();
 app.MapHub<PanelHub>("/hubs/panel").RequireAuthorization();
@@ -259,6 +261,9 @@ static async Task InitializeAsync(IServiceProvider services)
             scope.ServiceProvider.GetService<InstancePermissionService>(),
             scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger<ModrinthModInstallerService>(),
             CancellationToken.None);
+        await ExtractionTransaction.RecoverAsync(scope.ServiceProvider.GetRequiredService<PanelPaths>(), state,
+            scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger<ExtractionTransaction>(),
+            CancellationToken.None, persistent: services.GetRequiredService<PersistentRuntimeClient>().Enabled);
         var staleJobs = await state.Jobs.Where(JobLifecycle.Active).ToListAsync();
         foreach (var job in staleJobs) { job.State = JobState.Interrupted; job.Progress = 100; job.Message = "Interrupted"; job.Error = "The panel restarted before this operation completed."; }
         var interruptedUpdates = await state.Servers.Where(x => x.State == ServerState.Updating).ToListAsync();

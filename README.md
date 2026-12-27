@@ -90,20 +90,37 @@ version, loader, build, Java runtime or launch JAR.
   address. On tool pages, use **Show server summary** to expand the header.
   The panel remembers this choice separately on desktop and mobile.
 - For a crashed server, choose **Keep stopped** before restoring files. This
-  cancels pending recovery attempts. If a recovery lock appears, open
-  **Review recovery** to check the incident and retry the repair. Console
-  output remains readable while the lock is active.
+  cancels pending recovery attempts. If the server is locked, its overview
+  shows a recovery checklist. Stop any surviving process, inspect logs and
+  Activity, and check the read-only backup history where available. Use
+  **Retry recovery** to recheck interrupted work and restore staged files.
+  If a file has changed since extraction, preserve it and the original copy
+  for review. The panel keeps the lock in place until recovery succeeds.
 - If a connection fails during a server action, use **Look up job**. When
   offered, **Retry same request** reuses the original identifier. Check
   **Activity** before starting another operation. When tab storage is
-  available, the panel remembers pending server actions, archive requests
-  and core changes for up to 30 minutes. Reloading can then recover a job
-  that finished while the tab was offline. Console commands have no delivery
-  receipt and the panel never resends them automatically.
+  available, the panel remembers pending server creation, lifecycle actions,
+  archive requests and core changes for up to 30 minutes. After reloading,
+  use **Look up job** to recover an installation without resubmitting it.
+- When a reply is lost during a file change, **Check request** or **Check
+  upload** looks up the acknowledgement without resending data. The API
+  retains up to 4,096 write receipts in memory for up to 30 minutes. A restart
+  clears them. A missing receipt leaves the outcome unknown. Check the
+  destination before retrying. A console acknowledgement only confirms
+  panel acceptance. Check console output to verify the command's effect.
 - Edit `server.properties` in **Server properties**. You can still read
   and download the file from **Files**. Saving, replacing, deleting and
   extracting over it are blocked so that port checks and restart flags stay
   consistent. Resolve simultaneous edits before saving.
+- **Delete** checks the selected file or folder, including its nested files.
+  The check may take longer for a large world. If anything changes, review
+  the latest contents and confirm again. API clients must first request
+  `GET /api/v1/servers/{id}/files/delete-preview?path=…` and send the
+  returned revision as `X-File-Revision` on the corresponding DELETE.
+- ZIP extraction records a recovery plan before changing the destination.
+  After a restart the panel rolls back interrupted changes on a stopped
+  server or keeps the server locked for review. Keep the staging directory
+  intact until recovery finishes.
 - **Update** checks the reviewed launcher and release again when the job
   starts. A change to either stops the job. Failed activation rolls back
   the replaced files. Create a separate recovery point in **Backups** if
@@ -228,6 +245,17 @@ npm run test:browser --prefix src/McPanel.Web
 This suite serves `dist` on a temporary loopback port. It prints the evidence
 directory at the end. Set `MCPANEL_EVIDENCE_DIR` to choose the output location,
 or append `-- accessibility panel-resilience` to run just those two checks.
+To exercise recovery, narrow layouts and keyboard navigation on all three
+browser engines, install the extra test browsers and run the focused check.
+
+```bash
+(cd src/McPanel.Web && npx --no-install playwright install firefox webkit)
+MCPANEL_REPAIR_BROWSERS=chromium,firefox,webkit npm run test:browser --prefix src/McPanel.Web -- repair-flows
+```
+
+These checks use a narrow Firefox window and touch emulation in Chromium
+and WebKit. Physical keyboards, mobile soft keyboards and assistive technology
+still need device checks.
 
 For a Linux smoke test with the actual API and a separate runtime process,
 set `JAVA_HOME` to a JDK 17 or newer and run these commands after the web build.
@@ -239,7 +267,8 @@ npm run test:release --prefix src/McPanel.Web -- "$PWD/artifacts/smoke"
 
 The test imports a small Java process that reads standard input, creates an
 administrator in a temporary database and checks setup, properties, console
-commands, lifecycle jobs, backup verification and Activity. It binds to
+commands, lifecycle jobs, write receipts, stale deletion protection,
+backup verification, file restoration and Activity. It binds to
 loopback and removes its temporary data on exit. The test runtime skips
 systemd cgroup delegation. Real Minecraft, proxy software, external catalogs
 and off-host replication need separate integration checks.

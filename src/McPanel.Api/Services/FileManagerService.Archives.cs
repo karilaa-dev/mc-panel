@@ -91,7 +91,10 @@ public sealed partial class FileManagerService
         string? previewRevision = null, bool confirmReplacements = false)
     {
         using var mutation = await AcquireMutationAsync(serverId, cancellationToken);
-        var stage = Path.Combine(paths.Staging, $"extract-{serverId:N}-{Guid.NewGuid():N}");
+        var transaction = new ExtractionTransaction(paths, serverId);
+        if (Directory.Exists(transaction.Work))
+            throw PanelProblems.Conflict("RECOVERY_REQUIRED", "Review the previous extraction before starting another.");
+        var stage = transaction.Stage;
         Directory.CreateDirectory(stage);
         try
         {
@@ -114,6 +117,7 @@ public sealed partial class FileManagerService
                     await using var source = entry.Open();
                     await using var target = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
                     actual = await CopyWithLimitAsync(source, target, actual, options.Value.MaxExtractedBytes, cancellationToken);
+                    target.Flush(true);
                 }
             }
             ValidateProtectedActivation(mutation, stage, destination);
@@ -122,63 +126,34 @@ public sealed partial class FileManagerService
                 throw PanelProblems.Conflict("ARCHIVE_CHANGED", "The archive or destination changed. Preview it again.");
             var changed = Directory.EnumerateFileSystemEntries(stage, "*", SearchOption.AllDirectories)
                 .Select(path => Path.Combine(destination, Path.GetRelativePath(stage, path))).Append(destination).ToArray();
-            var approved = preview.Replacements.Select(file => file.Path).ToHashSet(StringComparer.Ordinal);
-            var rollback = Path.Combine(paths.Data, "extraction-recovery", $"{serverId:N}-{Guid.NewGuid():N}");
-            var undo = new Stack<Action>();
+            await transaction.PrepareAsync(destination, preview.Replacements, cancellationToken);
             try
             {
-                if (!Directory.Exists(destination))
-                {
-                    Directory.Move(stage, destination);
-                    undo.Push(() => Directory.Move(destination, stage));
-                }
-                else ActivateDirectory(stage, destination, mutation.Root, rollback, approved, undo);
+                await transaction.ApplyAsync(cancellationToken);
                 if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, changed, CancellationToken.None);
+                transaction.Commit();
             }
             catch (Exception original)
             {
-                List<Exception> failed = [];
-                while (undo.TryPop(out var restore))
+                try
                 {
-                    try { restore(); } catch (Exception e) { failed.Add(e); }
+                    await transaction.RollbackAsync(CancellationToken.None);
+                    transaction.Finish();
                 }
-                if (failed.Count > 0)
-                    throw new AggregateException($"Extraction rollback requires review. Preserved recovery files under {rollback}.", [original, .. failed]);
-                if (Directory.Exists(rollback)) Directory.Delete(rollback, true);
+                catch (Exception failure)
+                {
+                    await using var db = await stateFactory.CreateDbContextAsync(CancellationToken.None);
+                    var server = await db.Servers.FindAsync(serverId);
+                    server?.RequireRecovery(ExtractionTransaction.Reason);
+                    await db.SaveChangesAsync(CancellationToken.None);
+                    throw new AggregateException("Extraction recovery requires review.", original, failure);
+                }
                 throw;
             }
-            if (Directory.Exists(rollback)) Directory.Delete(rollback, true);
         }
         catch (Exception exception) when (exception is InvalidDataException or NotSupportedException)
         { throw PanelProblems.Validation("The archive is not a valid ZIP file."); }
-        finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
-    }
-
-    private void ActivateDirectory(string source, string destination, string root, string backup,
-        HashSet<string> replacements, Stack<Action> undo)
-    {
-        if (Attributes(destination) is { } attributes) RejectActivationLink(attributes);
-        foreach (var entry in Directory.EnumerateFileSystemEntries(source))
-        {
-            var target = resolver.Resolve(destination, Path.GetFileName(entry));
-            if (Directory.Exists(entry))
-            {
-                if (Directory.Exists(target)) ActivateDirectory(entry, target, root, backup, replacements, undo);
-                else { Directory.Move(entry, target); undo.Push(() => Directory.Move(target, entry)); }
-                continue;
-            }
-            if (File.Exists(target))
-            {
-                if (!replacements.Contains(resolver.Relative(root, target)))
-                    throw PanelProblems.Conflict("ARCHIVE_CHANGED", "A file appeared during extraction.");
-                var old = Path.Combine(backup, Path.GetRelativePath(root, target));
-                Directory.CreateDirectory(Path.GetDirectoryName(old)!);
-                File.Move(target, old);
-                undo.Push(() => File.Move(old, target));
-            }
-            File.Move(entry, target);
-            undo.Push(() => File.Move(target, entry));
-        }
+        finally { transaction.CleanupUnprepared(); }
     }
 
     private static Task<long> CopyWithLimitAsync(Stream source, Stream target, long total, long limit, CancellationToken cancellationToken) =>

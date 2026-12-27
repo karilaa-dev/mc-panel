@@ -140,7 +140,13 @@ public static partial class ApiEndpoints
 
         api.MapGet("/servers/{id:guid}/files", (Guid id, string? path, FileManagerService files) => files.List(id, path ?? ""));
         api.MapPost("/servers/{id:guid}/files", async (Guid id, CreateFileRequest request, FileManagerService files, CancellationToken token) => { await files.CreateAsync(id, request.Path, request.Directory, token); return Results.NoContent(); });
-        api.MapDelete("/servers/{id:guid}/files", async (Guid id, string path, FileManagerService files, CancellationToken token) => { await files.DeleteAsync(id, path, token); return Results.NoContent(); });
+        api.MapGet("/servers/{id:guid}/files/delete-preview", (Guid id, string path, FileManagerService files, CancellationToken token) =>
+            files.PreviewDeleteAsync(id, path, token));
+        api.MapDelete("/servers/{id:guid}/files", async (Guid id, string path, HttpRequest request, FileManagerService files, CancellationToken token) =>
+        {
+            await files.DeleteAsync(id, path, token, request.Headers["X-File-Revision"]);
+            return Results.NoContent();
+        });
         api.MapGet("/servers/{id:guid}/files/content", (Guid id, string path, FileManagerService files, CancellationToken token) => files.ReadSnapshotAsync(id, path, token));
         api.MapPut("/servers/{id:guid}/files/content", async (Guid id, string path, SaveFileRequest request, FileManagerService files, CancellationToken token) =>
         {

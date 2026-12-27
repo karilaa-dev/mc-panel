@@ -109,6 +109,11 @@ function AppRoutes() {
   const auth = useQuery({
     queryKey: ["auth-status"],
     queryFn: async ({ signal }) => {
+      // Start the requested route chunk during authentication, without requesting private data.
+      if (window.location.pathname === "/" && !queryClient.getQueryData(["auth-status"])) {
+        const connection = (navigator as Navigator & {connection?: {saveData?:boolean; effectiveType?:string}}).connection
+        if (!connection?.saveData && !connection?.effectiveType?.includes("2g")) void pageModules.dashboard().catch(() => {})
+      }
       const status = await api.authStatus({ signal })
       if (!status.authenticated) window.dispatchEvent(new Event("mcpanel-session-expired"))
       return status

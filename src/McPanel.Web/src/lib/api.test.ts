@@ -146,3 +146,36 @@ it("reports expired authentication centrally without treating it as empty data",
     expect(expired).toHaveBeenCalledOnce()
   } finally { window.removeEventListener("mcpanel-session-expired", expired) }
 })
+
+it("confirms a lost file save from the original receipt without resending the body", async () => {
+  let receipt = ""
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith("/antiforgery")) return response({ token: "token" })
+    if (init.method === "PUT") {
+      receipt = new Headers(init.headers).get("X-McPanel-Write-Id")!
+      throw new TypeError("Connection closed")
+    }
+    expect(url).toBe(`/api/v1/write-receipts/${receipt}`)
+    expect(init.body).toBeUndefined()
+    return response({ status: 204 })
+  })
+  vi.stubGlobal("fetch", fetcher)
+  const { api } = await import("@/lib/api")
+  await expect(api.saveFile("one", "note.txt", "private", "rev")).resolves.toBeUndefined()
+  expect(receipt).toMatch(/^[\da-f-]{36}$/)
+  expect(fetcher.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(1)
+})
+
+it("keeps an unavailable receipt ambiguous and never fabricates a response body", async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(response({token:"token"}))
+    .mockResolvedValueOnce(response(undefined, 502))
+    .mockResolvedValueOnce(response({status:null}))
+    .mockRejectedValueOnce(new TypeError("lost reply"))
+    .mockResolvedValueOnce(response({status:200}))
+  vi.stubGlobal("fetch", fetcher)
+  const { api } = await import("@/lib/api")
+  await expect(api.deleteFile("one","note","rev")).rejects.toMatchObject({code:"OUTCOME_UNKNOWN"})
+  await expect(api.setServerPublicAddress("one","example.com","rev")).rejects.toMatchObject({code:"WRITE_ACCEPTED"})
+  expect(fetcher).toHaveBeenCalledTimes(5)
+})

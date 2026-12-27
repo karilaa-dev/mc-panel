@@ -1,3 +1,4 @@
+import { writeStatus } from "@/lib/write-receipts"
 import { useEffect, useRef, useState } from "react"
 import { useMutation } from "@tanstack/react-query"
 import { Button, Checkbox, Input, LinkButton } from "@cloudflare/kumo"
@@ -98,7 +99,8 @@ export function FileExtract({
             {formatCount(preview.data.files, "file")} · {formatBytes(preview.data.bytes)} → /{preview.data.destination}
           </p>
           <p>
-            {formatCount(files.length, "replacement")} · {formatBytes(files.reduce((sum, f) => sum + f.size, 0))} currently on disk
+            {formatCount(files.length, "replacement")} · {formatBytes(files.reduce((sum, f) => sum + f.size, 0))}{" "}
+            currently on disk
           </p>
           {files.length > 0 && (
             <>
@@ -125,7 +127,8 @@ export function FileExtract({
 
 type Transfer = {
   file: File
-  status: "Ready" | "Conflict" | "Uploading" | "Skipped" | "Uploaded" | "Failed" | "Canceled"
+  status: "Ready" | "Conflict" | "Uploading" | "Skipped" | "Uploaded" | "Failed" | "Canceled" | "Unconfirmed"
+  receipt?: string
   progress: number
   error?: string
   previous?: FileRevisionDto
@@ -203,7 +206,17 @@ export function UploadQueue({
           )
           patch(i, { status: "Uploaded", progress: 100 })
         } catch (error) {
-          const code = (error as { code?: string }).code
+          const { code, receipt } = error as { code?: string; receipt?: string }
+          if (code === "OUTCOME_UNKNOWN" && receipt) {
+            patch(i, {
+              status: "Unconfirmed",
+              receipt,
+              approved: false,
+              previous: undefined,
+              error: "The transfer may have finished. Check its receipt before retrying.",
+            })
+            continue
+          }
           patch(i, {
             status: abort.signal.aborted
               ? "Canceled"
@@ -276,6 +289,27 @@ export function UploadQueue({
                   Cancel file
                 </Button>
               </>
+            )}
+            {row.status === "Unconfirmed" && row.receipt && (
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  disabled={running}
+                  onClick={async () => {
+                    setRunning(true)
+                    if ((await writeStatus(row.receipt!)) === 204) {
+                      patch(i, { status: "Uploaded", progress: 100, error: undefined })
+                      refresh()
+                    } else patch(i, { error: "No receipt yet. Check the destination or wait before uploading again." })
+                    setRunning(false)
+                  }}
+                >
+                  Check upload
+                </Button>
+                <Button size="sm" disabled={running} onClick={() => void inspect(row, i)}>
+                  Inspect destination
+                </Button>
+              </div>
             )}
             {row.status === "Conflict" && !row.previous && (
               <Button size="sm" disabled={running} onClick={() => void inspect(row, i)}>

@@ -280,3 +280,19 @@
 @media (min-height: 800px) {
   .server-nav-link { min-height: 2.4rem; }
 }
+
+/* A mobile soft keyboard can shrink the visual viewport without changing dvh. */
+@media (max-width: 48rem), (pointer: coarse) {
+  .panel-modal {
+    top: var(--panel-visible-top, 0px);
+    bottom: calc(100dvh - var(--panel-visible-height, 100dvh) - var(--panel-visible-top, 0px));
+    max-height: calc(var(--panel-visible-height, 100dvh) - 1.5rem);
+  }
+  .panel-modal [data-slot="dialog-footer"] { flex-wrap: wrap; }
+  :is(input:not([type="checkbox"], [type="radio"]), textarea, select) {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    font-size: max(0.875rem, 16px);
+    scroll-margin-block: 1rem;
+  }
+}

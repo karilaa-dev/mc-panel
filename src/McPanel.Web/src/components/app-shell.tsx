@@ -1,3 +1,4 @@
+import { WriteNotices } from "@/components/write-notices"
 import { LiveUpdates, usePanelUpdates, useServerInterval } from "@/hooks/use-panel-updates"
 import { clearPendingRequests } from "@/lib/pending-requests"
 import { readPreference, writePreference } from "@/lib/preferences"
@@ -6,7 +7,7 @@ import { Modal } from "@/components/modal"
 import { QueryFeedback } from "@/components/feedback"
 import { isProxyKind } from "@/lib/server-kind"
 import { serverLifecycle } from "@/lib/server-lifecycle"
-import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react"
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react"
 import { Link, Outlet, useLocation } from "react-router-dom"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
@@ -161,7 +162,7 @@ function useExtensionUpdateNotice(server?: ServerSummaryDto) {
   const { data } = useQuery({
     queryKey: ["extension-updates", server?.id ?? ""],
     queryFn: ({ signal }) => api.extensionUpdates(server!.id, signal),
-    enabled: Boolean(folder),
+    enabled: Boolean(folder && !server?.recoveryRequired),
     refetchInterval: 60_000,
   })
   if (!folder || !data?.unseen) return undefined
@@ -742,12 +743,14 @@ function MobileShortcuts({ server }: { server: ServerSummaryDto }) {
   )
 }
 
+const RecoveryPage = lazy(() => import("@/components/recovery-review"))
+
 export function AppShell() {
   const mainRef = useRef<HTMLElement>(null)
   const location = useLocation()
   const serverId = location.pathname.match(/^\/servers\/([^/]+)/)?.[1]
   const live = usePanelUpdates(!/^\/servers\/[^/]+\/console\/?$/.test(location.pathname))
-  const roster = useQuery({ queryKey: ["servers"], queryFn: api.servers, refetchInterval: live ? 60_000 : 15_000 })
+  const roster = useQuery({ queryKey: ["servers"], queryFn: api.servers, refetchInterval: live ? false : 15_000 })
   const { data: servers = [], isPending: serversLoading } = roster
   const currentServer = servers.find((server) => server.id === serverId)
   const [defaultOpen] = useState(() => readPreference(sidebarStorageKey) !== "true")
@@ -773,24 +776,41 @@ export function AppShell() {
   useLayoutEffect(() => {
     const viewport = window.visualViewport
     const shell = mainRef.current?.parentElement
-    if (!viewport || !shell || !isConsole) return
+    if (!viewport || !shell) return
+    let frame = 0
     const measure = () => {
       if (viewport.scale !== 1) return
       shell.style.setProperty("--workspace-height", `${viewport.height}px`)
+      document.documentElement.style.setProperty("--panel-visible-height", `${viewport.height}px`)
+      document.documentElement.style.setProperty("--panel-visible-top", `${viewport.offsetTop}px`)
+      cancelAnimationFrame(frame)
+      if (viewport.height < window.innerHeight - 100)
+        frame = requestAnimationFrame(() => {
+          const field = document.activeElement
+          if (!(field instanceof HTMLElement) || !field.matches("input,textarea,[contenteditable=true]")) return
+          const bounds = field.getBoundingClientRect()
+          if (bounds.bottom > viewport.offsetTop + viewport.height || bounds.top < viewport.offsetTop)
+            field.scrollIntoView({ block: "nearest" })
+        })
       shell.toggleAttribute(
         "data-keyboard",
         viewport.height < window.innerHeight - 100 ||
-          (viewport.height < 510 && !!mainRef.current?.contains(document.activeElement))
+          (isConsole && viewport.height < 510 && !!mainRef.current?.contains(document.activeElement))
       )
     }
     measure()
     viewport.addEventListener("resize", measure)
+    viewport.addEventListener("scroll", measure)
     window.addEventListener("focusin", measure)
     window.addEventListener("focusout", measure)
     return () => {
       viewport.removeEventListener("resize", measure)
+      viewport.removeEventListener("scroll", measure)
       window.removeEventListener("focusin", measure)
       window.removeEventListener("focusout", measure)
+      cancelAnimationFrame(frame)
+      document.documentElement.style.removeProperty("--panel-visible-height")
+      document.documentElement.style.removeProperty("--panel-visible-top")
       shell.style.removeProperty("--workspace-height")
       shell.removeAttribute("data-keyboard")
     }
@@ -834,6 +854,7 @@ export function AppShell() {
               tabIndex={-1}
               className="flex min-w-0 flex-1 scroll-mt-[var(--panel-header-height)] flex-col"
             >
+              <WriteNotices />
               {serverId && <QueryFeedback query={roster} title="Couldn’t refresh the server list" />}
               <RouteBoundary key={location.pathname}>
                 <Suspense fallback={<PageFallback />}>
@@ -845,12 +866,7 @@ export function AppShell() {
                       {missing ? (
                         <UnavailableRoute reason="This server is missing or was removed." />
                       ) : section && section.path && section.path !== "/console" && currentServer?.recoveryRequired ? (
-                        <UnavailableRoute
-                          serverId={serverId}
-                          reason={
-                            currentServer.recoveryReason || "Recovery required. Review this server before changing it."
-                          }
-                        />
+                        <RecoveryPage server={currentServer} stale={roster.isError} />
                       ) : unsupported ? (
                         <UnavailableRoute
                           serverId={serverId}

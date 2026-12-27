@@ -30,6 +30,12 @@ public static class OperationalEndpoints
             { return Results.Json(new { status = "unavailable", message = "Database or runtime readiness could not be confirmed." }, statusCode: 503); }
         }).AllowAnonymous();
         var api = app.MapGroup("/api/v1").RequireAuthorization();
+        api.MapGet("/write-receipts/{id:guid}", (Guid id, HttpContext context, WriteReceipts receipts) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            var owner = context.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value;
+            return Results.Ok(new { status = owner is null ? null : receipts.Read(id, owner) });
+        });
         api.MapPost("/archives/plan", (ArchivePlanRequest request, BackupService backups, CancellationToken token) =>
             backups.PlanAsync(request, token));
         api.MapPost("/servers/{id:guid}/export", async (Guid id, HttpRequest http, ServerExportService exports, CancellationToken token) =>
@@ -99,6 +105,7 @@ public static class OperationalEndpoints
             await backups.RecoverInterruptedRestoresAsync(db, token, id);
             await software.RecoverInterruptedAsync(db, token, id);
             await ExtensionReplacement.RecoverInterruptedAsync(paths, db, permissions, loggers.CreateLogger<ModrinthModInstallerService>(), token, id);
+            await ExtractionTransaction.RecoverAsync(paths, db, loggers.CreateLogger<ExtractionTransaction>(), token, id);
             var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == id, token) ?? throw PanelProblems.NotFound("Server");
             if (server.RecoveryRequired) throw PanelProblems.Conflict("RECOVERY_REQUIRED", server.RecoveryReason ?? "Recovery still requires repair. Artifacts were preserved.");
             return Results.Ok(new { recovered = true });

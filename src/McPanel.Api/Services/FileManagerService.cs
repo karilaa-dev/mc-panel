@@ -164,13 +164,60 @@ public sealed partial class FileManagerService(
         if (permissions is not null) await permissions.NormalizeMutationsAsync(serverId, [source, destination], CancellationToken.None);
     }
 
-    public async Task DeleteAsync(Guid serverId, string relativePath, CancellationToken cancellationToken)
+    public async Task<DeletePreviewDto> PreviewDeleteAsync(Guid serverId, string relativePath, CancellationToken token)
     {
-        if (string.IsNullOrWhiteSpace(relativePath)) throw PanelProblems.Validation("The server root cannot be deleted through the file manager.");
-        using var mutation = await AcquireMutationAsync(serverId, cancellationToken);
+        using var mutation = await AcquireMutationAsync(serverId, token);
+        return await InspectDeletionAsync(mutation, relativePath, token);
+    }
+
+    // Hash only the selected subtree, with stable ordering and unambiguous record boundaries.
+    private async Task<DeletePreviewDto> InspectDeletionAsync(MutationLease mutation, string relativePath, CancellationToken token)
+    {
         var path = resolver.Resolve(mutation.Root, relativePath, false);
+        var relative = resolver.Relative(mutation.Root, path);
+        if (relative == ".") throw PanelProblems.Validation("The server root cannot be deleted through the file manager.");
         RejectProtectedGatePath(mutation, path);
         RejectProtectedContainer(mutation, path);
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var pending = new Stack<string>();
+        pending.Push(path);
+        long size = 0;
+        var files = 0;
+        var modified = File.GetLastWriteTimeUtc(path);
+        while (pending.TryPop(out var entry))
+        {
+            token.ThrowIfCancellationRequested();
+            var attributes = File.GetAttributes(entry);
+            if (attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw PanelProblems.Validation("Cannot confirm a deletion containing symbolic links.");
+            var directory = attributes.HasFlag(FileAttributes.Directory);
+            var name = resolver.Relative(mutation.Root, entry);
+            var timestamp = File.GetLastWriteTimeUtc(entry);
+            string? content = null;
+            if (directory)
+            {
+                foreach (var child in Directory.EnumerateFileSystemEntries(entry).Order(StringComparer.Ordinal))
+                    pending.Push(child);
+            }
+            else
+            {
+                var snapshot = await DescribeAsync(mutation.Root, entry, token);
+                content = snapshot.Revision;
+                size += snapshot.Size;
+                files++;
+            }
+            digest.AppendData(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { name, timestamp, content }));
+        }
+        return new(relative, Directory.Exists(path), size, files, modified, Convert.ToHexString(digest.GetHashAndReset()));
+    }
+
+    public async Task DeleteAsync(Guid serverId, string relativePath, CancellationToken cancellationToken, string? expectedRevision = null)
+    {
+        using var mutation = await AcquireMutationAsync(serverId, cancellationToken);
+        var current = await InspectDeletionAsync(mutation, relativePath, cancellationToken);
+        if (current.Revision != expectedRevision)
+            throw PanelProblems.Conflict("FILE_REVISION_CONFLICT", "Deletion needs a fresh confirmation. Review the current contents before deleting.");
+        var path = resolver.Resolve(mutation.Root, current.Path, false);
         if (File.Exists(path)) File.Delete(path);
         else if (Directory.Exists(path)) Directory.Delete(path, true);
         else throw PanelProblems.NotFound("Path");

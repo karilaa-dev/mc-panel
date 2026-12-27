@@ -3,11 +3,11 @@
 // accounts, remote server, host service, sudo or shared data directory are used.
 import assert from "node:assert/strict"
 import { spawn, execFile } from "node:child_process"
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { once } from "node:events"
 import { setTimeout as pause } from "node:timers/promises"
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { withBrowser } from "./browser-harness.mjs"
 
@@ -100,6 +100,7 @@ public class Sample {
     ["--create", "--file", join(source, "server.jar"), "--main-class", "Sample", "Sample.class"],
     options
   )
+  await writeFile(join(source, "world-note.txt"), "before backup")
   await writeFile(join(source, "server.properties"), "server-port=25592\nmax-players=20\nmotd=Test meadow\n")
   const args = [
     app,
@@ -129,6 +130,30 @@ public class Sample {
 }
 try {
   const id = await importFixture()
+  // Simulate a panel shutdown between installing one ZIP member and marking the
+  // transaction committed. The test deliberately uses a persisted journal fixture.
+  const slot = id.replaceAll("-", "")
+  const working = join(data, "staging", "zip-transaction-" + slot)
+  const notePath = join(data, "instances", slot, "world-note.txt")
+  const digest = (value) => createHash("sha256").update(value).digest("hex").toUpperCase()
+  await mkdir(join(working, "incoming"), { recursive: true })
+  await rename(notePath, join(working, "old-0"))
+  await writeFile(notePath, "interrupted extraction")
+  await writeFile(
+    join(working, "plan.json"),
+    JSON.stringify({
+      ServerId: id,
+      Directories: [],
+      Entries: [
+        {
+          Source: "world-note.txt",
+          Target: "world-note.txt",
+          Digest: digest("interrupted extraction"),
+          Original: digest("before backup"),
+        },
+      ],
+    })
+  )
   // Skip host cgroup delegation in this child only. The API runs in Production
   // and must contact the separate runtime over the temporary Unix socket.
   service(["--mcpanel-runtime-host"], {
@@ -146,6 +171,9 @@ try {
   )
   service([], env)
   await until(() => token && base, "first-run setup", 55_000)
+  assert.equal(await readFile(notePath, "utf8"), "before backup")
+  await assert.rejects(access(working), { code: "ENOENT" })
+  console.log("Startup rolled back a simulated interrupted ZIP replacement")
   const live = await fetch(base + "/health/live")
   assert.equal((await live.json()).status, "live")
   const response = await fetch(base + "/health/ready")
@@ -258,6 +286,46 @@ try {
     await main.getByText("Backup", { exact: true }).first().waitFor()
     assert.deepEqual(errors, [])
     console.log("Backup review, verified local capture, download link and Activity passed")
+
+    // Exercise the API and filesystem together on the disposable instance only.
+    const backup = (await read(serverPath + "/backups")).find(
+      (b) => b.state === "Completed" && b.available && b.verifiedAt
+    )
+    const tokenHeader = { "X-XSRF-TOKEN": (await read("/auth/antiforgery")).token }
+    const note = serverPath + "/files/content?path=world-note.txt"
+    const removeNote = serverPath + "/files?path=world-note.txt"
+    const deletePreview = await read(serverPath + "/files/delete-preview?path=world-note.txt")
+    const snapshot = await read(note)
+    assert.equal(snapshot.content, "before backup")
+    const writeId = randomUUID()
+    const edit = await page.request.put(base + "/api/v1" + note, {
+      headers: { ...tokenHeader, "X-McPanel-Write-Id": writeId },
+      data: { content: "after backup", revision: snapshot.revision },
+    })
+    assert.equal(edit.status(), 204)
+    await until(async () => (await read("/write-receipts/" + writeId)).status === 204, "file write acknowledgement")
+    const deletion = await page.request.delete(base + "/api/v1" + removeNote, {
+      headers: { ...tokenHeader, "X-File-Revision": deletePreview.revision },
+    })
+    assert.equal(deletion.status(), 409)
+    assert.equal((await read(note)).content, "after backup")
+    const restore = await page.request.post(base + "/api/v1" + serverPath + "/backups/" + backup.id + "/restore", {
+      headers: { ...tokenHeader, "Idempotency-Key": randomUUID() },
+    })
+    assert.equal(restore.status(), 202)
+    const restoreJob = await restore.json()
+    await until(
+      async () => {
+        const job = await read("/jobs/" + restoreJob.id)
+        assert.ok(["Queued", "Running", "Completed"].includes(job.state), "Restore failed")
+        return job.state === "Completed"
+      },
+      "verified restore",
+      35000
+    )
+    assert.equal((await read(note)).content, "before backup")
+    assert.equal((await read(serverPath)).state, "Stopped")
+    console.log("Write receipt, stale deletion guard and verified backup restore passed")
 
     // The host uses UTC, the browser uses Tokyo, and the schedule uses Los Angeles.
     // January 5 at 04:00 Pacific always maps to noon UTC in the winter fixture.

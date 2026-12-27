@@ -80,6 +80,30 @@ describe("FilesPage mutation availability", () => {
     expect(mockedApi.transferFile.mock.calls.map(([, ,file,revision])=>[file.name,revision])).toEqual([["a","r1"],["b",undefined]])
   })
 
+  it("checks a canceled upload receipt without sending another copy", async () => {
+    const user = userEvent.setup()
+    mockedApi.server.mockResolvedValue(server("Stopped"))
+    mockedApi.files.mockResolvedValue([entry("other")])
+    mockedApi.transferFile.mockRejectedValueOnce({ code: "OUTCOME_UNKNOWN", receipt: "first" })
+    const { container } = renderPage()
+    await screen.findByRole("button", { name: "other" })
+    const input = container.querySelector<HTMLInputElement>("input[type=file]")!
+    input.removeAttribute("aria-hidden")
+    await user.upload(input, new File(["bytes"], "example"))
+    await user.click(await screen.findByRole("button", { name: "Upload ready (1)" }))
+    const check = await screen.findByRole("button", { name: "Check upload" })
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull()
+    const lookup = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ status: 204 }))
+    try {
+      await user.click(check)
+      expect(await screen.findByText(/1 uploaded/)).toBeVisible()
+      expect(lookup).toHaveBeenCalledWith("/api/v1/write-receipts/first", expect.anything())
+      expect(mockedApi.transferFile).toHaveBeenCalledOnce()
+    } finally {
+      lookup.mockRestore()
+    }
+  })
+
   it("requires a new preview when the ZIP destination changes",async()=>{
     const user=userEvent.setup()
     mockedApi.server.mockResolvedValue(server("Stopped"))

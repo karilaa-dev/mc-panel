@@ -14,5 +14,8 @@ public sealed class RecoveryStateTests
         typeof(ProcessSupervisor).GetMethod("ApplySnapshot", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [server, snapshot, false]);
         Assert.Equal(ServerState.Error, server.State);
         Assert.True(server.RecoveryRequired);
+        Assert.Equal(ServerState.Running, ServerLifecycle.DisplayState(server, true));
+        Assert.Equal(ServerState.Error, ServerLifecycle.DisplayState(server, false));
+        Assert.Equal(ServerState.Error, server.State);
     }
 }

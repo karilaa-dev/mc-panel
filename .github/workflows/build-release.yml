@@ -66,11 +66,12 @@ jobs:
       - name: Build the frontend
         run: npm run build --prefix src/McPanel.Web
 
-      - name: Test release UI in Chromium
+      - name: Test release UI and cross-browser recovery
         working-directory: src/McPanel.Web
         run: |
           npx --no-install playwright install --with-deps --only-shell chromium
-          npm run test:browser
+          npx --no-install playwright install --with-deps firefox webkit
+          MCPANEL_REPAIR_BROWSERS=chromium,firefox,webkit npm run test:browser
 
       - name: Test the API
         run: dotnet test McPanel.slnx --configuration Release

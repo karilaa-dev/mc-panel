@@ -112,6 +112,7 @@ public sealed record SelectServerIconRequest(string Revision);
 
 public sealed record FileEntryDto(string Name, string Path, bool IsDirectory, long Size, DateTimeOffset ModifiedAt, bool CanEditText = true, string? ManagedBy = null);
 public sealed record FileContentDto(string Content, string Revision = "", string Encoding = "utf-8");
+public sealed record DeletePreviewDto(string Path, bool IsDirectory, long Size, int Files, DateTimeOffset ModifiedAt, string Revision);
 public sealed record FileRevisionDto(string Path, long Size, DateTimeOffset ModifiedAt, string Revision);
 public sealed record ArchivePreviewDto(string Destination, int Files, long Bytes, IReadOnlyList<FileRevisionDto> Replacements, string Revision);
 public sealed record SaveFileRequest(string Content, string? Revision = null);

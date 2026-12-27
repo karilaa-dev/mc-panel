@@ -242,7 +242,8 @@ public sealed class ServerQueryService(
         }
         catch { }
         var connection = GateConfigurationService.ResolveAddress(server, settings.GlobalServerHost, hasGateHostnameRoute);
-        return new(server.Id, server.Name, server.Kind, server.Version, server.State, server.Port, server.MemoryMb,
+        var displayState = ServerLifecycle.DisplayState(server, server.RecoveryRequired && supervisor.IsRunning(server.Id));
+        return new(server.Id, server.Name, server.Kind, server.Version, displayState, server.Port, server.MemoryMb,
             server.MemoryMb, playerCount ?? 0, maxPlayers, runtime.CpuPercent, runtime.MemoryUsedMb, runtime.MemoryPeakMb,
             runtime.SwapUsedMb, runtime.AnonymousMemoryMb, runtime.FileMemoryMb, runtime.KernelMemoryMb, runtime.SocketMemoryMb,
             runtime.MemoryEnforced, runtime.UptimeSeconds, server.RestartRequired, server.StartOnBoot,

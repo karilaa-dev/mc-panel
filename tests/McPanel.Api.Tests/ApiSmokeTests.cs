@@ -112,8 +112,29 @@ public sealed class ApiSmokeTests : IAsyncLifetime
         csrf = authenticatedAntiforgery.GetProperty("token").GetString()!;
         using var invalidCreate = new HttpRequestMessage(HttpMethod.Post, "/api/v1/servers") { Content = JsonContent.Create(new { eulaAccepted = true }) };
         invalidCreate.Headers.Add("X-XSRF-TOKEN", csrf);
+        var failedWrite = Guid.NewGuid();
+        invalidCreate.Headers.Add(WriteReceipts.Header, failedWrite.ToString());
         var invalidResponse = await client.SendAsync(invalidCreate);
         Assert.Equal(HttpStatusCode.BadRequest, invalidResponse.StatusCode);
+        var unconfirmed = await client.GetFromJsonAsync<JsonElement>($"/api/v1/write-receipts/{failedWrite}");
+        Assert.Equal(JsonValueKind.Null, unconfirmed.GetProperty("status").ValueKind);
+
+        var write = Guid.NewGuid();
+        async Task<HttpStatusCode> Rescan()
+        {
+            using var scan = new HttpRequestMessage(HttpMethod.Post, "/api/v1/java/rescan");
+            scan.Headers.Add("X-XSRF-TOKEN", csrf);
+            scan.Headers.Add(WriteReceipts.Header, write.ToString());
+            using var response = await client.SendAsync(scan);
+            return response.StatusCode;
+        }
+        Assert.Equal(HttpStatusCode.OK, await Rescan());
+        var receipt = await client.GetFromJsonAsync<JsonElement>($"/api/v1/write-receipts/{write}");
+        Assert.Single(receipt.EnumerateObject());
+        Assert.Equal(200, receipt.GetProperty("status").GetInt32());
+        Assert.Equal(HttpStatusCode.Conflict, await Rescan());
+        using var anonymous = _factory!.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync($"/api/v1/write-receipts/{write}")).StatusCode);
     }
 
     [Fact]

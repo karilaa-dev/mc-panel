@@ -17,6 +17,7 @@ import {
   InfoCircleFilledIcon,
   ShareIcon,
 } from "@/components/icons"
+import { forgetRequest, pendingRequest, rememberRequest } from "@/lib/pending-requests"
 import { ApiError, api } from "@/lib/api"
 import { creationConflicts, requestIdentity, suggestedServer } from "@/lib/creation"
 import { useExpiredDraft, useRetainFields } from "@/hooks/use-expired-draft"
@@ -195,7 +196,11 @@ export function CreateServerPage() {
   const suggestion = suggestedServer(servers, "My server")
   const gateSuggestion = suggestedServer(servers, "Gate Proxy")
   const [identify] = useState(requestIdentity)
-  const [unknownRequest, setUnknownRequest] = useState("")
+  const [unknownRequest, setUnknownRequest] = useState(() => pendingRequest(queryClient, "creation")?.requestId ?? "")
+  function clearConfirmation(requestId: string) {
+    forgetRequest(queryClient, "creation", requestId)
+    setUnknownRequest("")
+  }
   const review = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!unknownRequest) return
@@ -382,13 +387,14 @@ export function CreateServerPage() {
   const submitReady = versionReady && runtimeReady && uploadReady && !blocked
   const findJob = useMutation({
     mutationFn: (id: string) => api.jobByRequest(id),
-    onSuccess: (job) => {
+    onSuccess: (job, requestId) => {
+      clearConfirmation(requestId)
       void queryClient.invalidateQueries({ queryKey: ["servers"] })
       queryClient.setQueryData(["job", job.id], job)
       if (job.serverId) navigate(`/servers/${job.serverId}/creating/${job.id}`)
       else navigate(`/activity?job=${job.id}`)
     },
-    onError: () => toast.message("No confirmation yet. Check Activity or retry the same request without changing it."),
+    onError: () => toast.message("No confirmation yet. Check Activity or look up this job again before starting another installation."),
   })
   async function create<T extends object>(
     type: string,
@@ -402,9 +408,11 @@ export function CreateServerPage() {
       return
     }
     const request = identify(type, body)
+    rememberRequest(queryClient, "creation", type, request.clientRequestId)
     try {
       const job = await send(request)
-      if (!job.serverId) throw new Error("The server was queued, but its installation page could not be opened.")
+      if (!job.serverId) throw new ApiError("Check the queued installation in Activity.", 0, "OUTCOME_UNKNOWN")
+      clearConfirmation(request.clientRequestId)
       void queryClient.invalidateQueries({ queryKey: ["servers"] })
       navigate(`/servers/${job.serverId}/creating/${job.id}`)
     } catch (error) {
@@ -412,6 +420,7 @@ export function CreateServerPage() {
         setUnknownRequest(request.clientRequestId)
         return
       }
+      clearConfirmation(request.clientRequestId)
       toast.error(error instanceof Error ? error.message : "Could not create this server.")
     }
   }
@@ -556,7 +565,7 @@ export function CreateServerPage() {
                   <LinkButton href="/activity?view=jobs" target="_blank" rel="noopener">
                     Open Activity
                   </LinkButton>
-                  <Button disabled={findJob.isPending} onClick={() => setUnknownRequest("")}>
+                  <Button disabled={findJob.isPending} onClick={() => clearConfirmation(unknownRequest)}>
                     I checked Activity
                   </Button>
                 </div>

@@ -1,4 +1,4 @@
-import { useServerInterval } from "@/hooks/use-panel-updates"
+import { useLiveUpdates, useServerInterval } from "@/hooks/use-panel-updates"
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from "react"
 import { category, categoryNames, gateIssues, gateMinimum, type GateIssue } from "@/lib/gate-validation"
 import { GateResources } from "@/components/gate-resources"
@@ -165,10 +165,11 @@ export function GateProxyPage() {
       },
       { replace: true, preventScrollReset: true }
     )
+  const live = useLiveUpdates()
   const gate = useQuery({
     queryKey: ["gate", serverId],
     queryFn: ({ signal }) => api.gate(serverId, signal),
-    refetchInterval: 15_000,
+    refetchInterval: (query) => live && query.state.data?.runtime.state === "Stopped" ? false : 15_000,
   })
   const server = useQuery({
     queryKey: ["server", serverId],

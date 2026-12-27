@@ -187,11 +187,12 @@ function ServerRow({ server, incidents }: { server: ServerSummaryDto; incidents:
 
 export function DashboardPage() {
   const serversQuery = useQuery({ queryKey: ["servers"], queryFn: api.servers })
-  const incidentQuery = useQuery({ queryKey: ["incidents"], queryFn: api.incidents, refetchInterval: 15_000 })
+  const live = useLiveUpdates()
+  const incidentQuery = useQuery({ queryKey: ["incidents"], queryFn: api.incidents, refetchInterval: live ? 30_000 : 15_000 })
   const hostQuery = useQuery({
     queryKey: ["host"],
     queryFn: api.host,
-    refetchInterval: useLiveUpdates() ? 60_000 : 10_000,
+    refetchInterval: live ? false : 10_000,
   })
   const { data: servers, isLoading: serversLoading } = serversQuery
   const { data: host, isLoading: hostLoading } = hostQuery

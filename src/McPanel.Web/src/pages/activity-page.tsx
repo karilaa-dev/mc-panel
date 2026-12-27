@@ -1,3 +1,4 @@
+import { useLiveUpdates } from "@/hooks/use-panel-updates"
 import { useState } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -217,13 +218,14 @@ export function ActivityPage() {
   const [confirm, setConfirm] = useState<Action>()
   const client = useQueryClient()
   const servers = useQuery({ queryKey: ["servers"], queryFn: api.servers })
+  const live = useLiveUpdates()
   const history = useQuery({
     queryKey: ["activity", view, query],
     queryFn: ({ signal }) => api.activity(view, query, signal),
     refetchInterval: (q) =>
       view === "jobs" && q.state.data?.items.some((item) => "state" in item && !isTerminalJob(item.state))
         ? 3000
-        : 20000,
+        : live && view === "jobs" ? false : 20000,
   })
   const details = useQuery({
     queryKey: ["job", job],
