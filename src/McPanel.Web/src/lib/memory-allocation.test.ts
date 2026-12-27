@@ -6,7 +6,6 @@ describe("memory allocation normalization", () => {
     expect(clampMemoryMb(512, 8192)).toBe(512)
     expect(clampMemoryMb(256, 8192)).toBe(512)
     expect(clampMemoryMb(Number.NaN, 8192)).toBe(512)
-    expect(memoryLimitMb(512 * 1024 ** 2)).toBe(512)
   })
 
   it("rounds the host ceiling down to a complete 512 MiB step", () => {

@@ -662,17 +662,6 @@ public sealed partial class ServerInstallerService(
         }
     }
 
-    private static void CopyDirectory(string source, string destination)
-    {
-        if (!Directory.Exists(source)) return;
-        Directory.CreateDirectory(destination);
-        foreach (var file in Directory.EnumerateFiles(source)) File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), true);
-        foreach (var directory in Directory.EnumerateDirectories(source)) CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
-    }
-
-    private static string SoftwareName(ServerEntity server) =>
-        server.Kind == ServerKind.Velocity ? $"Velocity {server.Version}" : $"Minecraft {server.Version}";
-
     internal static bool IsModLoader(ServerKind kind) => kind is ServerKind.Fabric or ServerKind.Forge or ServerKind.NeoForge;
 
     private static void Validate(CreateServerRequest request)

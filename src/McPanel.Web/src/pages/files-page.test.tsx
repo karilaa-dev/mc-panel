@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
-import { FilesPage } from "@/pages/operations-pages"
+import { FilesPage } from "@/pages/files-page"
 import { makeServer, renderDataRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({

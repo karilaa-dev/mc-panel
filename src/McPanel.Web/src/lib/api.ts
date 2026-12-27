@@ -3,7 +3,6 @@ import { checkWrite, writeStatus } from "@/lib/write-receipts"
 import type {
   AdminDto,
   IncidentDto,
-  AuditEventDto,
   AuthStatusDto,
   BackupDto,
   ArchivePlanDto,
@@ -633,7 +632,6 @@ export const api = {
   incidents: (ctx?: { signal?: AbortSignal }) => request<IncidentDto[]>("/incidents", { signal: ctx?.signal }),
   activity: (view: ActivityView, params: string, signal?: AbortSignal) =>
     request<ActivityPageDto>(`/activity/${view}?${params}`, { signal }),
-  audit: () => request<AuditEventDto[]>("/audit"),
   cancelJob: (id: string) => post<JobDto>(`/jobs/${enc(id)}/cancel`),
   retryJob: (id: string, confirmedBackupId?: string, requestId?: string) =>
     requestJob(`/jobs/${enc(id)}/retry`, requestId, confirmedBackupId ? { confirmedBackupId } : {}),

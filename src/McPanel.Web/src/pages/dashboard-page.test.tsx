@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
-import { DashboardPage } from "@/pages/core-pages"
+import { DashboardPage } from "@/pages/dashboard-page"
 
 vi.mock("@/components/host-activity-chart", () => ({ HostActivityChart: () => null }))
 vi.mock("@/lib/api", () => ({ api: { servers: vi.fn(), host: vi.fn(), incidents: vi.fn().mockResolvedValue([]) } }))

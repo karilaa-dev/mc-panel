@@ -3,7 +3,7 @@ import { act, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
-import { ServerOverviewPage } from "@/pages/core-pages"
+import { ServerOverviewPage } from "@/pages/overview-page"
 import { makeServer, renderRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({
@@ -60,7 +60,8 @@ describe("ServerOverviewPage lifecycle controls", () => {
     { state: "Error", primary: "Error", update: false, restart: false, kill: false, remove: true },
   ])("gates actions while the server is $state", async ({ state, primary, update, restart, kill, remove }) => {
     renderPage(state)
-    await screen.findByText("Test server")
+    const title = await screen.findByText("Test server")
+    expect(within(title.parentElement!).getByText(state === "BackingUp" ? "Backing up" : state)).toBeVisible()
 
     expect(screen.getByRole("button", { name: "Update" }).matches(":disabled, [aria-disabled=true]")).toBe(!update)
     expect(screen.getByRole("button", { name: "Restart" }).matches(":disabled, [aria-disabled=true]")).toBe(!restart)

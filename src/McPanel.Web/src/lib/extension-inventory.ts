@@ -2,7 +2,7 @@ import type { ModFileDto } from "./contracts"
 
 export const inventoryDefaults = { search: "", status: "Any", parser: "All", sort: "Folder order", page: 1 }
 export type InventoryFilters = typeof inventoryDefaults
-export const inventoryPageSize = 50
+const inventoryPageSize = 50
 const matches = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
 
 export const primaryName = (file: ModFileDto) => {

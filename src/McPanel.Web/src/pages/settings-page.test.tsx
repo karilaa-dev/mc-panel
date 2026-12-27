@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api, ApiError } from "@/lib/api"
 import type { RuntimeConfigurationDto, ServerPropertiesDto, ServerState } from "@/lib/contracts"
-import { RuntimeSettingsPage, ServerPropertiesPage } from "@/pages/core-pages"
+import { RuntimeSettingsPage, ServerPropertiesPage } from "@/pages/server-settings-pages"
 import { createTestQueryClient,makeServer, renderDataRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", async (importOriginal) => ({

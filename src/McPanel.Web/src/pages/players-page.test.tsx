@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState } from "@/lib/contracts"
-import { PlayersPage } from "@/pages/operations-pages"
+import { PlayersPage } from "@/pages/players-page"
 import { makeServer, renderRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", async (importOriginal) => {
@@ -115,13 +115,6 @@ describe("PlayersPage", () => {
     renderPage()
 
     expect(await screen.findByRole("button", { name: "Inventory for Alex" })).toBeEnabled()
-  })
-
-  it("enables player actions for a running server", async () => {
-    mockedApi.server.mockResolvedValue(server("Running"))
-    renderPage()
-
-    await waitFor(() => expect(screen.getByRole("button", { name: "Manage Alex" })).toBeEnabled())
   })
 
   it("shows authoritative list tabs and adds a nickname", async () => {

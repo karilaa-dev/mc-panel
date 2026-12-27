@@ -36,7 +36,7 @@ public sealed class GateReleaseServiceTests : IDisposable
     public async Task Explicit_version_install_preserves_rollback_and_rejects_a_different_requested_version()
     {
         if (OperatingSystem.IsWindows()) return;
-        await Service("1.3.0", Script("1.3.0")).InstallLatestAsync(_serverId, default);
+        await Service("1.3.0", Script("1.3.0")).InstallAsync(_serverId, null, default);
         var service = Service("1.2.3", Script("1.2.3"));
         await Assert.ThrowsAsync<PanelException>(() => service.InstallAsync(_serverId, "1.1.0", default));
         Assert.Equal("1.3.0", service.Installed(_serverId)!.Version);
@@ -64,7 +64,7 @@ public sealed class GateReleaseServiceTests : IDisposable
     {
         var service = Service("1.2.3", Script("1.2.3"), checksumOverride: new string('0', 64));
 
-        var exception = await Assert.ThrowsAsync<PanelException>(() => service.InstallLatestAsync(_serverId, CancellationToken.None));
+        var exception = await Assert.ThrowsAsync<PanelException>(() => service.InstallAsync(_serverId, null, CancellationToken.None));
 
         Assert.Equal("GATE_CHECKSUM_MISMATCH", exception.Code);
         Assert.False(File.Exists(_paths.GateInstallManifest(_serverId)));
@@ -74,9 +74,9 @@ public sealed class GateReleaseServiceTests : IDisposable
     public async Task Verified_versions_activate_atomically_and_previous_version_can_be_restored()
     {
         if (OperatingSystem.IsWindows()) return;
-        var first = await Service("1.2.3", Script("1.2.3")).InstallLatestAsync(_serverId, CancellationToken.None);
+        var first = await Service("1.2.3", Script("1.2.3")).InstallAsync(_serverId, null, CancellationToken.None);
         var secondService = Service("1.3.0", Script("1.3.0"));
-        var second = await secondService.InstallLatestAsync(_serverId, CancellationToken.None);
+        var second = await secondService.InstallAsync(_serverId, null, CancellationToken.None);
 
         Assert.Equal("1.2.3", second.PreviousVersion);
         Assert.True(File.Exists(first.Executable));

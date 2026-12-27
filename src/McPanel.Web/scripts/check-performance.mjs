@@ -206,7 +206,7 @@ await withBrowser(async (browser) => {
     assert.ok(dashboard.idleJsGzip < 350000, "Dashboard exceeded the compressed JS budget")
     assert.ok(
       !Object.keys(dashboard.scripts).some((name) =>
-        /^(mods-page|code-editor|operations-pages|gate-proxy-page|velocity-backends-page|terminal-view|console-page|players-page|files-page|backups-page|create-server-page|server-settings-pages|auth-screen)-/.test(
+        /^(mods-page|code-editor|gate-proxy-page|velocity-backends-page|terminal-view|console-page|players-page|files-page|backups-page|create-server-page|server-settings-pages|auth-screen)-/.test(
           name
         )
       ),

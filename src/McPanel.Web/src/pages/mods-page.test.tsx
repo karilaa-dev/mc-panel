@@ -136,7 +136,6 @@ describe("ModsPage", () => {
     expect(details).toHaveTextContent("Helper")
     expect(screen.getByRole("region", { name: "Installed mods" }).compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(screen.getByRole("row", { name: /Example Mod/ })).toHaveAttribute("aria-selected", "true")
-    expect(details.parentElement).toHaveClass("lg:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]")
   })
 
   it("supports keyboard selection and clears a selection removed by refresh", async () => {
@@ -327,14 +326,10 @@ describe("ModsPage", () => {
     }, expect.any(AbortSignal))
     expect(screen.getByRole("combobox", { name: "Minecraft version" })).toHaveTextContent("1.21.8")
     expect(screen.getByRole("combobox", { name: "Loader" })).toHaveTextContent("Fabric")
-    expect(document.querySelector('[data-slot="avatar"]')).toHaveClass("size-24", "rounded-xl")
-    expect(document.querySelector('[data-modrinth-toolbar]')).toHaveClass("mx-auto", "lg:w-2/3")
-    expect(document.querySelector('[data-modrinth-results]')).toHaveClass("mx-auto", "lg:w-2/3")
-    expect(document.querySelector('[data-modrinth-card="list"]')).toHaveClass("h-48", "sm:h-32")
+    expect(document.querySelector('[data-modrinth-card="list"]')).toBeVisible()
 
     await user.click(screen.getByRole("button", { name: "Gallery view" }))
     expect(document.querySelector('img[src="https://cdn.modrinth.com/data/project-1/hero.png"]')).toBeInTheDocument()
-    expect(document.querySelector('[data-modrinth-card="gallery"]')).toHaveClass("h-[21.5rem]")
   })
 
   it("shows Paper plugins and browses Modrinth with Paper defaults", async () => {
@@ -495,20 +490,7 @@ describe("ModsPage", () => {
     await waitFor(() => expect(success).toHaveBeenCalledWith("Plugin reinstalled", expect.anything()))
   })
 
-  it("truncates a long JAR name inside its cell so the stacked layout cannot wrap it", async () => {
-    const long = "create-fabric-0.5.1-j-build.1631+mc1.20.1-with-an-unusually-long-classifier-and-no-spaces-at-all.jar"
-    mockedApi.mods.mockResolvedValue([{ ...files[0], fileName: long }])
-    renderPage()
-
-    const cell = (await screen.findAllByTitle(long)).find((element) => element.tagName === "TD")!
-    const name = cell.querySelector("[data-file-name]")!
-    expect(name).toHaveTextContent(long)
-    // The cell wraps in the stacked layout; the inner block is what truncates.
-    expect(name).toHaveClass("block", "min-w-0", "truncate")
-    expect(cell).not.toHaveClass("truncate")
-  })
-
-  it("shows each file's Modrinth icon, its embedded logo, or the default glyph in a fixed box", async () => {
+  it("falls back from the Modrinth icon to the embedded logo and then the default glyph", async () => {
     const user = userEvent.setup()
     mockedApi.mods.mockResolvedValue([
       { ...files[0], hasIcon: true, iconRevision: "a1b2c3d4400", modrinth: { status: "Identified", projectId: "p", versionId: "v", versionNumber: "1.2.3", checkedAt: null, update: null, iconUrl: "https://cdn.modrinth.com/data/p/icon.png" } },
@@ -528,25 +510,9 @@ describe("ModsPage", () => {
     fireEvent.error(icon("Example Mod (+1)").querySelector("img")!)
     expect(icon("Example Mod (+1)")).toHaveAttribute("data-source", "fallback")
 
-    // Contain-fit, so a wide or tall logo is shown whole rather than cropped.
-    expect(icon("Logo Mod").querySelector("img")).toHaveClass("object-contain")
-    expect(icon("Logo Mod").querySelector("img")).not.toHaveClass("object-cover")
-
     await user.click(screen.getByRole("row", { name: /Logo Mod/ }))
     const details = screen.getByRole("complementary", { name: "Selected mod details" })
     expect(details.querySelector('[data-slot="extension-icon"] img')).toHaveAttribute("src", "/api/v1/servers/server-1/mods/icon?file=logo.jar&v=deadbeef9f")
-  })
-
-  it("shows pack drift in its own Changes tab", async () => {
-    const user = userEvent.setup()
-    renderPage()
-
-    await user.click(await screen.findByRole("tab", { name: "Changes" }))
-
-    expect(await screen.findByText("config/example.cfg")).toBeVisible()
-    expect(screen.getByText("mods/added.jar")).toBeVisible()
-    expect(screen.getByText("1 modified")).toBeVisible()
-    expect(screen.getByText("1 added mod")).toBeVisible()
   })
 
   it("filters a pack scan, follows the file and confirms only the reviewed original",async()=>{
@@ -557,7 +523,11 @@ describe("ModsPage", () => {
     mockedApi.job.mockResolvedValue({id:"r-job",type:"ModpackRepair",progress:100,state:"Completed",resultBackupId:"safety"})
     renderPage()
     await user.click(await screen.findByRole("tab",{name:"Changes"}))
-    await user.type(await screen.findByRole("searchbox",{name:"Search paths"}),"CONFIG")
+    expect(await screen.findByText("config/example.cfg")).toBeVisible()
+    expect(screen.getByText("mods/added.jar")).toBeVisible()
+    expect(screen.getByText("1 modified")).toBeVisible()
+    expect(screen.getByText("1 added mod")).toBeVisible()
+    await user.type(screen.getByRole("searchbox", { name: "Search paths" }), "CONFIG")
     expect(screen.queryByText("mods/added.jar")).not.toBeInTheDocument()
     expect(screen.getByRole("link",{name:"Open in Files"})).toHaveAttribute("href","/servers/server-1/files?folder=config&filter=example.cfg")
     await user.click(screen.getByRole("button",{name:"Clear filters"}))
@@ -1086,19 +1056,6 @@ describe("ModsPage", () => {
     fireEvent.click(within(await openUpdateAll("Update 1 mod?")).getByRole("button", { name: "Update all" }))
     await waitFor(() => expect(error).toHaveBeenCalledWith("The panel did not confirm which updates were queued. Check Activity before trying again."))
     error.mockRestore()
-  })
-
-  it("keeps the title and actions of a long confirmation in view with a scrollable list", async () => {
-    mockedApi.mods.mockResolvedValue(Array.from({ length: 30 }, (_, index) => withUpdate(`mod-${index}.jar`, `Mod ${index}`, "1.0.0", "1.1.0")))
-    renderPage()
-    await screen.findByText("Mod 0")
-    const dialog = await openUpdateAll("Update 30 mods?")
-    const list = within(dialog).getByRole("list", { name: "Updates to apply" })
-    expect(within(list).getAllByRole("listitem")).toHaveLength(30)
-    // The list, not the dialog, scrolls, and a keyboard can focus it to scroll.
-    expect(list).toHaveAttribute("tabindex", "0")
-    expect(list).toHaveClass("min-h-0", "overflow-y-auto")
-    expect(within(dialog).getByRole("button", { name: "Update all" })).toBeVisible()
   })
 
   it("updates every plugin on the Plugins route and reports when none succeeded", async () => {

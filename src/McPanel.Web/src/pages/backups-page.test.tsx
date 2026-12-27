@@ -4,7 +4,7 @@ import { Link } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
-import { BackupsPage } from "@/pages/operations-pages"
+import { BackupsPage } from "@/pages/backups-page"
 import { makeServer, renderDataRoute } from "@/test-helpers"
 
 vi.mock("@/lib/api", () => ({

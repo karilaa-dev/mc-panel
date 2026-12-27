@@ -5,7 +5,7 @@ import { Link, MemoryRouter, Route, Routes } from "react-router-dom"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ConsoleEventDto, ServerState, ServerSummaryDto } from "@/lib/contracts"
-import { ConsolePage } from "@/pages/operations-pages"
+import { ConsolePage } from "@/pages/console-page"
 
 type HubHandler = (...args: unknown[]) => void
 

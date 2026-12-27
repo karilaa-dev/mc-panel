@@ -119,9 +119,6 @@ public sealed class GateReleaseService(ValidatedDownloadClient downloads, PanelP
         finally { _lock.Release(); }
     }
 
-    public Task<GateInstallManifest> InstallLatestAsync(Guid serverId, CancellationToken cancellationToken) =>
-        InstallAsync(serverId, null, cancellationToken);
-
     public async Task<GateInstallManifest> InstallAsync(Guid serverId, string? version, CancellationToken cancellationToken)
     {
         var release = await ResolveAsync(version, cancellationToken);

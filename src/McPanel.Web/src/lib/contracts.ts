@@ -140,11 +140,11 @@ export interface ServerPropertyDto {
   supportedRanges: PropertyVersionRangeDto[]
 }
 
-export type PropertyCompatibility = "Supported" | "IntroducedLater" | "RemovedBefore" | "UnknownVersion"
-export type PropertySection =
+type PropertyCompatibility = "Supported" | "IntroducedLater" | "RemovedBefore" | "UnknownVersion"
+type PropertySection =
   | "General" | "World" | "Gameplay" | "Players & permissions" | "Network & status"
   | "Security" | "Resource packs" | "Remote administration" | "Performance" | "Other"
-export interface PropertyVersionRangeDto { from: string; to?: string | null }
+interface PropertyVersionRangeDto { from: string; to?: string | null }
 export interface ServerPropertyDefinitionDto {
   key: string
   suggestedValue: string
@@ -362,7 +362,7 @@ interface GateConfigurationFields {
   externalBackends: GateExternalBackendDto[]
   classic: GateClassicConfigurationDto
 }
-export interface GateConfigurationDto extends GateConfigurationFields {
+interface GateConfigurationDto extends GateConfigurationFields {
   minimumMemoryMb?: number
   hasVelocitySecret: boolean
   hasBungeeGuardSecret: boolean
@@ -383,7 +383,7 @@ export interface GateBackendCheckDto {
   settings?: GateBackendSettingCheckDto[]
   runtimeNote?: string | null
 }
-export interface GateBackendSettingCheckDto {
+interface GateBackendSettingCheckDto {
   file: string
   setting: string
   currentValue: string
@@ -391,7 +391,7 @@ export interface GateBackendSettingCheckDto {
   status: "Passed" | "Problem" | "Warning" | "Unknown" | "Info"
   message: string
 }
-export interface GateRouteDto {
+interface GateRouteDto {
   serverId: string
   serverName: string
   backendAddress: string
@@ -497,7 +497,7 @@ export interface BackupSettingsDto {
   retentionDays?: number
   retentionBytes?: number
 }
-export type ArchiveOperation = "Backup" | "Restore" | "ServerExport" | "InstancesExport"
+type ArchiveOperation = "Backup" | "Restore" | "ServerExport" | "InstancesExport"
 export interface ArchivePlanRequest {
   operation: ArchiveOperation
   serverIds: string[]
@@ -652,19 +652,19 @@ export interface ConsoleEventDto {
   text: string
 }
 
-export interface PaperBuildDto {
+interface PaperBuildDto {
   id: string
   channel: string
   experimental: boolean
   downloadName?: string
 }
 
-export interface FabricVersionDto {
+interface FabricVersionDto {
   version: string
   stable: boolean
 }
 
-export interface LoaderBuildDto {
+interface LoaderBuildDto {
   version: string
   channel: string
   experimental: boolean
@@ -691,14 +691,14 @@ export interface CatalogDto {
 
 export type VelocityForwardingMode = "NONE" | "LEGACY" | "BUNGEEGUARD" | "MODERN"
 
-export interface VelocityBackendDto {
+interface VelocityBackendDto {
   name: string
   address: string
   serverId?: string | null
   serverName?: string | null
 }
 
-export interface VelocityForcedHostDto {
+interface VelocityForcedHostDto {
   hostname: string
   servers: string[]
 }
@@ -731,7 +731,7 @@ export interface VelocitySecretDto {
 
 export type ModParseStatus = "Parsed" | "Partial" | "Invalid" | "Unrecognized"
 
-export interface ModDeclarationDto {
+interface ModDeclarationDto {
   id?: string | null
   name?: string | null
   version?: string | null
@@ -755,9 +755,9 @@ export interface ModFileDto {
   iconRevision?: string | null
 }
 
-export type ExtensionIdentityStatus = "Pending" | "Identified" | "Unlisted"
+type ExtensionIdentityStatus = "Pending" | "Identified" | "Unlisted"
 
-export interface ExtensionUpdateDto {
+interface ExtensionUpdateDto {
   versionId: string
   versionNumber: string
   versionName?: string | null
@@ -766,7 +766,7 @@ export interface ExtensionUpdateDto {
   seen: boolean
 }
 
-export interface ExtensionIdentityDto {
+interface ExtensionIdentityDto {
   status: ExtensionIdentityStatus
   versionType?: string | null
   projectId?: string | null
@@ -878,7 +878,7 @@ export interface PluginInstallResultDto {
   replacedFiles?: string[]
 }
 
-export interface ModpackSummaryDto {
+interface ModpackSummaryDto {
   name: string
   version: string
   projectId?: string | null
@@ -984,7 +984,7 @@ export interface CreateModpackServerRequest extends CreateServerBase {
   selectedOptionalFiles?: string[]
 }
 
-export type ModpackChangeStatus = "Added" | "Modified" | "Removed"
+type ModpackChangeStatus = "Added" | "Modified" | "Removed"
 
 export interface ModpackRepairPreviewDto {
   path: string
@@ -1028,7 +1028,7 @@ export interface CustomJarImportDto {
   size: number
 }
 
-export interface CustomJarCandidateDto {
+interface CustomJarCandidateDto {
   path: string
   size: number
 }
@@ -1060,7 +1060,7 @@ export interface CreateGateServerRequest extends CreateServerBase {
 }
 
 export type ActivityView = "incidents" | "jobs" | "audit"
-export type ActivityEntry = JobDto | AuditEventDto | IncidentDto
+type ActivityEntry = JobDto | AuditEventDto | IncidentDto
 export interface ActivityPageDto {
   items: ActivityEntry[]
   total: number

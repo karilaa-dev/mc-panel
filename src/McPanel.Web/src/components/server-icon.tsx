@@ -12,7 +12,6 @@ import { EmptyState, QueryFeedback, Skeleton } from "@/components/feedback"
 import { ConfirmDialog, Modal, ModalClose } from "@/components/modal"
 
 import { ServerAvatar } from "./server-avatar"
-export { ServerAvatar }
 
 const acceptedTypes = new Set(["image/png", "image/jpeg", "image/webp"])
 

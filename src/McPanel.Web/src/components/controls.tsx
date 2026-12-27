@@ -8,7 +8,7 @@ import { Toggle } from "@cloudflare/kumo/primitives/toggle"
 import { ToggleGroup } from "@cloudflare/kumo/primitives/toggle-group"
 
 /** An info button that explains a setting on hover or focus. */
-export function HelpTooltip({ label, children }: { label: string; children: ReactNode }) {
+function HelpTooltip({ label, children }: { label: string; children: ReactNode }) {
   return <Tooltip
     side="right"
     content={<span className="block max-w-xs text-pretty">{children}</span>}

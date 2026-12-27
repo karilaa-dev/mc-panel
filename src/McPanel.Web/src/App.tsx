@@ -178,7 +178,7 @@ function AppRoutes() {
 
 const router = createBrowserRouter([{ path: "*", element: <AppRoutes /> }])
 
-export function App() {
+export default function App() {
   return (
     <Toasty toastManager={toastManager}>
       <TooltipProvider>
@@ -189,5 +189,3 @@ export function App() {
     </Toasty>
   )
 }
-
-export default App

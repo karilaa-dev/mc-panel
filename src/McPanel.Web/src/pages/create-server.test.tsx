@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter, useLocation } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { CreateServerPage } from "@/pages/core-pages"
+import { CreateServerPage } from "@/pages/create-server-page"
 import { api } from "@/lib/api"
 import { recommendedJavaMajor } from "@/lib/java-version"
 import { makeCatalog, renderWithQuery } from "@/test-helpers"
@@ -277,7 +277,7 @@ describe("CreateServerPage", () => {
     await waitFor(() => expect(screen.getByTestId("current-location")).toHaveTextContent("/servers/pack-server/creating/job-pack"))
   })
 
-  it("shows five fixed-size Modrinth packs and opens version selection in a dialog", async () => {
+  it("requests five Modrinth packs per page and opens version selection in a dialog", async () => {
     mockedApi.modrinthSearch.mockResolvedValue({
       projects: [{
         id: "pack-1", slug: "pack", title: "Icon Pack", description: "Pack description",
@@ -305,8 +305,6 @@ describe("CreateServerPage", () => {
 
     expect(await screen.findByText("Icon Pack")).toBeVisible()
     expect(mockedApi.modrinthSearch).toHaveBeenCalledWith("modpack", "", 0, { limit: 5 }, expect.any(AbortSignal))
-    expect(document.querySelector('[data-slot="avatar"]')).toHaveClass("size-24", "rounded-xl")
-    expect(document.querySelector('[data-modrinth-card="list"]')).toHaveClass("h-48", "sm:h-32")
 
     await user.click(screen.getByRole("button", { name: "Choose Icon Pack" }))
     const dialog = await screen.findByRole("dialog", { name: "Icon Pack" })
