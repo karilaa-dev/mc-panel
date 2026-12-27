@@ -6,16 +6,13 @@ import {
   AlertTriangleFilledIcon,
   ArrowDownIcon,
   ArrowUpIcon,
-  CopyIcon,
   InfoCircleFilledIcon,
-  KeyIcon,
   PlusIcon,
   SignRightIcon,
-  SparklesIcon,
   TrashIcon,
   XIcon,
 } from "@/components/icons"
-import { useProxySecret } from "@/hooks/use-proxy-secret"
+import { ForwardingSecret } from "@/components/forwarding-secret"
 import { api } from "@/lib/api"
 import { serverKindLabel } from "@/lib/server-kind"
 import { toast } from "@/lib/toast"
@@ -32,7 +29,6 @@ import { ProxyDraft } from "@/components/proxy-draft"
 import { useProxyDraft } from "@/hooks/use-proxy-draft"
 import { SwitchField } from "@/components/controls"
 import { EmptyState, ErrorBanner, QueryFeedback, SectionSkeleton } from "@/components/feedback"
-import { ConfirmDialog } from "@/components/modal"
 import { Page } from "@/components/page"
 import { Section } from "@/components/section"
 
@@ -679,7 +675,7 @@ function VelocityBackendsEditor({
           checked={draft.onlineMode}
           onCheckedChange={(checked) => setDraft((current) => ({ ...current, onlineMode: checked }))}
         />
-        <ForwardingSecret serverId={config.serverId} hasSecret={config.hasForwardingSecret} />
+        <ForwardingSecret key={config.serverId} serverId={config.serverId} kind="native" hasSecret={config.hasForwardingSecret} />
       </Section>
 
       <VelocityBackendChecks
@@ -708,66 +704,5 @@ function VelocityBackendsEditor({
         unchanged.
       </p>
     </Page>
-  )
-}
-
-function ForwardingSecret({ serverId, hasSecret }: { serverId: string; hasSecret: boolean }) {
-  const { secret, copy, changed, pending, show, generate } = useProxySecret(serverId, "native")
-  const present = hasSecret || changed || Boolean(secret)
-  return (
-    <div data-secret className="flex flex-col gap-3 rounded-lg bg-kumo-elevated px-4 py-3.5 ring ring-kumo-hairline">
-      <div className="flex flex-col gap-1">
-        <p className="font-medium text-kumo-default">Forwarding secret</p>
-        <p className="text-sm text-kumo-subtle">
-          Modern and BungeeGuard forwarding use a shared secret. If you replace it here, update the secret on each
-          backend.
-        </p>
-      </div>
-      {present && (
-        <Input
-          aria-label="Forwarding secret value"
-          className="font-mono"
-          type={secret ? "text" : "password"}
-          readOnly
-          value={secret ?? "Secret is hidden"}
-        />
-      )}
-      {secret && <p className="text-sm text-kumo-subtle">Hidden after copying, leaving this tab or 30 seconds.</p>}
-      {changed && (
-        <p role="status" className="text-sm">
-          Update the shared value on every affected backend. Recheck settings and restart the backends before the proxy.
-        </p>
-      )}
-      <div className="flex flex-wrap gap-2">
-        {present && (
-          <Button icon={KeyIcon} loading={pending} onClick={show}>
-            {secret ? "Hide" : "Reveal"}
-          </Button>
-        )}
-        {present && (
-          <Button icon={CopyIcon} disabled={!secret || pending} onClick={(event) => void copy(event.currentTarget)}>
-            Copy
-          </Button>
-        )}
-        {present ? (
-          <ConfirmDialog
-            trigger={
-              <Button icon={SparklesIcon} disabled={pending}>
-                Generate new secret
-              </Button>
-            }
-            title="Replace the forwarding secret?"
-            description="Players cannot join forwarded backends until each one uses the new secret and the proxy restarts."
-            confirmLabel="Generate new secret"
-            tone="danger"
-            onConfirm={() => generate(true)}
-          />
-        ) : (
-          <Button icon={SparklesIcon} loading={pending} onClick={() => generate(false)}>
-            Generate secret
-          </Button>
-        )}
-      </div>
-    </div>
   )
 }

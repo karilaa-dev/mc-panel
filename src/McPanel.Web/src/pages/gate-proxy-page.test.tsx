@@ -165,6 +165,9 @@ describe("GateProxyPage", () => {
 
     await waitFor(() => expect(mockedApi.generateGateSecret).toHaveBeenCalledWith("gate-1", "velocity", false))
     expect(await screen.findByDisplayValue("generated-secret")).toBeVisible()
+    await user.click(screen.getByText("BungeeGuard"))
+    expect(screen.queryByDisplayValue("generated-secret")).not.toBeInTheDocument()
+    expect(screen.getByText("BungeeGuard secret")).toBeVisible()
   })
 
   it("confirms before replacing an existing forwarding secret", async () => {

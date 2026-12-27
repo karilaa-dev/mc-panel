@@ -10,13 +10,10 @@ import { Badge, Banner, Button, Checkbox, Input, InputArea, Label, Select, Tabs 
 import {
   AlertCircleFilledIcon,
   ChevronDownIcon,
-  CopyIcon,
   InfoCircleFilledIcon,
-  KeyIcon,
   RefreshIcon,
-  SparklesIcon,
 } from "@/components/icons"
-import { useProxySecret } from "@/hooks/use-proxy-secret"
+import { ForwardingSecret } from "@/components/forwarding-secret"
 import { api } from "@/lib/api"
 import { toast } from "@/lib/toast"
 import {
@@ -75,7 +72,13 @@ type ClassicField =
       hint?: string
     }
 
-const Validation = createContext<{ issues: GateIssue[]; focus?: GateIssue }>({ issues: [] })
+const GateEditor = createContext<GateEditorState | null>(null)
+function useGateEditor() {
+  const editor = useContext(GateEditor)
+  if (!editor) throw new Error("Gate controls require the Gate editor.")
+  return editor
+}
+
 const advancedFor = (key: string) => {
   if (key.startsWith("via")) return "Via overrides"
   if (key.startsWith("bedrock")) return "Bedrock overrides"
@@ -321,7 +324,9 @@ function GateSettings({
       : []),
     { value: "maintenance", label: "Maintenance" },
   ]
-  const featureProps: GateFeatureProps = {
+  const editor: GateEditorState = {
+    issues,
+    focus,
     serverId: server.id,
     serverName: server.name,
     gate,
@@ -426,7 +431,7 @@ function GateSettings({
         />
       )}
       <Tabs variant="underline" value={activeTab} onValueChange={setTab} tabs={tabs} />
-      <Validation value={{ issues, focus }}>
+      <GateEditor value={editor}>
         <div
           role="tabpanel"
           aria-label={tabs.find((item) => item.value === activeTab)?.label}
@@ -536,23 +541,23 @@ function GateSettings({
           )}
           {activeTab === "players" && (
             <div className="flex flex-col gap-6">
-              <PlayerSettings {...featureProps} />
+              <PlayerSettings />
             </div>
           )}
           {activeTab === "status" && (
             <div className="flex flex-col gap-6">
-              <ServerListSettings {...featureProps} />
+              <ServerListSettings />
             </div>
           )}
           {activeTab === "compatibility" && (
             <div className="flex flex-col gap-6">
               <GateResources form={form} gate={gate} />
-              <CompatibilitySettings {...featureProps} />
+              <CompatibilitySettings />
             </div>
           )}
           {activeTab === "network" && (
             <div className="flex flex-col gap-6">
-              <NetworkSettings {...featureProps} />
+              <NetworkSettings />
             </div>
           )}
           {activeTab === "maintenance" && (
@@ -619,19 +624,21 @@ function GateSettings({
                   title="Logs and shutdown"
                   description="Choose what Gate logs and what players see when it stops."
                 >
-                  <ClassicFields fields={diagnosticFields} classic={form.classic} setClassic={setClassic} />
+                  <ClassicFields fields={diagnosticFields} />
                 </Section>
               )}
             </>
           )}
         </div>
-      </Validation>
+      </GateEditor>
     </Page>
   )
 }
 
 type SetClassic = <K extends keyof GateClassicConfigurationDto>(key: K, value: GateClassicConfigurationDto[K]) => void
-type GateFeatureProps = {
+type GateEditorState = {
+  issues: GateIssue[]
+  focus?: GateIssue
   serverId: string
   serverName: string
   dirty: boolean
@@ -641,8 +648,8 @@ type GateFeatureProps = {
   setClassic: SetClassic
 }
 
-function PlayerSettings({ serverId, gate, form, setValue, setClassic, dirty }: GateFeatureProps) {
-  const { classic } = form
+function PlayerSettings() {
+  const { serverId, gate, form, setValue, dirty } = useGateEditor()
   return (
     <>
       <Section
@@ -662,17 +669,16 @@ function PlayerSettings({ serverId, gate, form, setValue, setClassic, dirty }: G
               options={forwardingKinds.map((kind) => ({ value: kind, label: kind }))}
             />
           </div>
-          <SecretControls
-            key={form.classicForwardingMode}
-            serverId={serverId}
-            kind={form.classicForwardingMode === "BungeeGuard" ? "bungeeguard" : "velocity"}
-            enabled={form.classicForwardingMode === "Velocity" || form.classicForwardingMode === "BungeeGuard"}
-            hasSecret={
-              form.classicForwardingMode === "BungeeGuard"
+          {(form.classicForwardingMode === "Velocity" || form.classicForwardingMode === "BungeeGuard") && (
+            <ForwardingSecret
+              key={`${serverId}:${form.classicForwardingMode}`}
+              serverId={serverId}
+              kind={form.classicForwardingMode === "BungeeGuard" ? "bungeeguard" : "velocity"}
+              hasSecret={form.classicForwardingMode === "BungeeGuard"
                 ? gate.configuration.hasBungeeGuardSecret
-                : gate.configuration.hasVelocitySecret
-            }
-          />
+                : gate.configuration.hasVelocitySecret}
+            />
+          )}
           <ClassicFields
             fields={[
               {
@@ -691,8 +697,6 @@ function PlayerSettings({ serverId, gate, form, setValue, setClassic, dirty }: G
                 description: "Enforce the player public-key security standard introduced in Minecraft 1.19.",
               },
             ]}
-            classic={classic}
-            setClassic={setClassic}
           />
         </div>
       </Section>
@@ -700,20 +704,21 @@ function PlayerSettings({ serverId, gate, form, setValue, setClassic, dirty }: G
         title="Authentication details"
         description="Duplicate logins, session services, and client proxy checks."
       >
-        <ClassicFields fields={authDetailFields} classic={classic} setClassic={setClassic} />
+        <ClassicFields fields={authDetailFields} />
       </AdvancedSettings>
       <Section
         title="Player commands"
         description="Control server switching, command permissions, and backend plugin messages."
       >
-        <ClassicFields fields={playerCommandFields} classic={classic} setClassic={setClassic} />
+        <ClassicFields fields={playerCommandFields} />
       </Section>
       <GateBackendChecks serverId={serverId} form={form} dirty={dirty} />
     </>
   )
 }
 
-function ServerListSettings({ serverName, form, setClassic }: GateFeatureProps) {
+function ServerListSettings() {
+  const { serverName, form, setClassic } = useGateEditor()
   const retained = useRetainedField()
   const { classic } = form
   return (
@@ -749,8 +754,6 @@ function ServerListSettings({ serverName, form, setClassic }: GateFeatureProps) 
                 nullable: true,
               },
             ]}
-            classic={classic}
-            setClassic={setClassic}
           />
           <div className="grid gap-4 @xl/section:grid-cols-2">
             <ClassicFieldItem
@@ -761,8 +764,6 @@ function ServerListSettings({ serverName, form, setClassic }: GateFeatureProps) 
                 label: "Announce Forge compatibility",
                 description: "Present Gate as Forge/FML-compatible in Java server-list status responses.",
               }}
-              classic={classic}
-              setClassic={setClassic}
             />
           </div>
         </div>
@@ -804,8 +805,6 @@ function ServerListSettings({ serverName, form, setClassic }: GateFeatureProps) 
                 ] as const)
               : []),
           ]}
-          classic={classic}
-          setClassic={setClassic}
         />
       </Section>
     </>
@@ -813,12 +812,13 @@ function ServerListSettings({ serverName, form, setClassic }: GateFeatureProps) 
 }
 
 function useRetainedField() {
-  const { issues, focus } = useContext(Validation)
+  const { issues, focus } = useGateEditor()
   return (prefix: string) =>
     Boolean(focus?.key.startsWith(prefix) || issues.some((item) => item.key.startsWith(prefix)))
 }
 
-function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
+function CompatibilitySettings() {
+  const { gate, form, setClassic } = useGateEditor()
   const retained = useRetainedField()
   const showBedrock = form.classic.bedrockEnabled || retained("bedrock")
   const javaErrors =
@@ -858,8 +858,6 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                 ]
               : []),
           ]}
-          classic={classic}
-          setClassic={setClassic}
         />
       </Section>
       {(classic.viaEnabled || retained("via")) && (
@@ -870,8 +868,6 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                 key={index}
                 className="grid gap-4 @xl/section:grid-cols-2"
                 fields={pair}
-                classic={classic}
-                setClassic={setClassic}
               />
             ))}
             <ClassicFields
@@ -895,8 +891,6 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                     "Disable ViaLite artifact lookups and downloads. Any configured library or binary must already exist locally.",
                 },
               ]}
-              classic={classic}
-              setClassic={setClassic}
             />
           </div>
         </AdvancedSettings>
@@ -950,15 +944,11 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                   ]
                 : []),
             ]}
-            classic={classic}
-            setClassic={setClassic}
           />
           {showBedrock && (
             <ClassicFields
               className="grid gap-4 @3xl/section:grid-cols-3"
               fields={bedrockCoreFields}
-              classic={classic}
-              setClassic={setClassic}
             />
           )}
         </div>
@@ -980,8 +970,6 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                     description: "HTTPS address used to download the managed Geyser Standalone JAR.",
                     nullable: true,
                   }}
-                  classic={classic}
-                  setClassic={setClassic}
                 />
                 <ClassicFields
                   className="grid gap-4 @xl/section:grid-cols-2"
@@ -1004,8 +992,6 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                       placeholder: "java",
                     },
                   ]}
-                  classic={classic}
-                  setClassic={setClassic}
                 />
                 <ClassicFieldItem
                   field={{
@@ -1015,8 +1001,6 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                     label: "Automatically update Geyser",
                     description: "Allow Gate to replace the managed Geyser Standalone JAR when an update is available.",
                   }}
-                  classic={classic}
-                  setClassic={setClassic}
                 />
               </>
             )}
@@ -1027,8 +1011,6 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                     key={index}
                     className="grid gap-4 @xl/section:grid-cols-2"
                     fields={pair}
-                    classic={classic}
-                    setClassic={setClassic}
                   />
                 ))}
                 <ClassicFieldItem
@@ -1040,8 +1022,6 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                     description:
                       "Disable Geyserlite artifact lookups and downloads. Configured files must already exist locally.",
                   }}
-                  classic={classic}
-                  setClassic={setClassic}
                 />
               </>
             )}
@@ -1077,8 +1057,6 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
                     "Forward Floodgate identity to selected backends sharing this Gate instance’s Floodgate key. This requires Velocity or None forwarding.",
                 },
               ]}
-              classic={classic}
-              setClassic={setClassic}
             />
             {classic.bedrockBackendFloodgateEnabled && (
               <div className="flex flex-col gap-2">
@@ -1116,16 +1094,17 @@ function CompatibilitySettings({ gate, form, setClassic }: GateFeatureProps) {
   )
 }
 
-function NetworkSettings({ form, setClassic }: GateFeatureProps) {
+function NetworkSettings() {
+  const { form } = useGateEditor()
   const retained = useRetainedField()
   const { classic } = form
   return (
     <>
       <Section title="Connections and failover" description="Control backend connection timeouts, transfers, and recovery after a disconnect.">
         <div className="flex flex-col gap-5">
-          <ClassicFieldItem field={{ kind: "bool", key: "failoverOnUnexpectedServerDisconnect", id: "gate-failover", label: "Fail over after unexpected disconnect", description: "Try the configured default backend when the player’s current backend disconnects unexpectedly." }} classic={classic} setClassic={setClassic} />
-          <ClassicFields className="grid gap-4 @xl/section:grid-cols-2" fields={timeoutFields} classic={classic} setClassic={setClassic} />
-          <ClassicFieldItem field={{ kind: "bool", key: "acceptTransfers", id: "gate-accept-transfers", label: "Accept transfer packets", description: "Allow Minecraft 1.20.5+ clients to be transferred to this Gate instance by another server." }} classic={classic} setClassic={setClassic} />
+          <ClassicFieldItem field={{ kind: "bool", key: "failoverOnUnexpectedServerDisconnect", id: "gate-failover", label: "Fail over after unexpected disconnect", description: "Try the configured default backend when the player’s current backend disconnects unexpectedly." }} />
+          <ClassicFields className="grid gap-4 @xl/section:grid-cols-2" fields={timeoutFields} />
+          <ClassicFieldItem field={{ kind: "bool", key: "acceptTransfers", id: "gate-accept-transfers", label: "Accept transfer packets", description: "Allow Minecraft 1.20.5+ clients to be transferred to this Gate instance by another server." }} />
         </div>
       </Section>
       <Section title="Traffic limits" description="Limit connections, logins, and packet traffic.">
@@ -1135,22 +1114,16 @@ function NetworkSettings({ form, setClassic }: GateFeatureProps) {
               prefix="connections"
               title="Connection quota"
               description="Rate-limit new TCP connections per IP block before login begins."
-              classic={classic}
-              setClassic={setClassic}
             />
             <QuotaFields
               prefix="logins"
               title="Login quota"
               description="Rate-limit completed login attempts per IP block to reduce automated abuse."
-              classic={classic}
-              setClassic={setClassic}
             />
           </div>
           <ClassicFields
             className="grid gap-4 @3xl/section:grid-cols-3"
             fields={packetRateFields}
-            classic={classic}
-            setClassic={setClassic}
           />
         </div>
       </Section>
@@ -1191,16 +1164,12 @@ function NetworkSettings({ form, setClassic }: GateFeatureProps) {
                 ]
               : []),
           ]}
-          classic={classic}
-          setClassic={setClassic}
         />
       </Section>
       <AdvancedSettings title="Packet compression" description="Tune compression to balance CPU use and bandwidth.">
         <ClassicFields
           className="grid gap-4 @xl/section:grid-cols-2"
           fields={compressionFields}
-          classic={classic}
-          setClassic={setClassic}
         />
       </AdvancedSettings>
     </>
@@ -1216,7 +1185,7 @@ function AdvancedSettings({
   description: string
   children: ReactNode
 }) {
-  const { focus } = useContext(Validation)
+  const { focus } = useGateEditor()
   const [selection, choose] = useState<{ open: boolean; at?: GateIssue }>({ open: false })
   const open = (focus && focus !== selection.at && advancedFor(focus.key) === title) || selection.open
   return (
@@ -1242,221 +1211,82 @@ function AdvancedSettings({
   )
 }
 
-function ClassicFields({
-  fields,
-  classic,
-  setClassic,
-  className = "flex flex-col gap-5",
-}: {
+function ClassicFields({ fields, className = "flex flex-col gap-5" }: {
   fields: readonly ClassicField[]
-  classic: GateClassicConfigurationDto
-  setClassic: SetClassic
   className?: string
 }) {
   return (
     <div className={className}>
-      {fields.map((field) => (
-        <ClassicFieldItem key={field.key} field={field} classic={classic} setClassic={setClassic} />
-      ))}
+      {fields.map((field) => <ClassicFieldItem key={field.key} field={field} />)}
     </div>
   )
 }
 
-type ClassicItemProps = { field: ClassicField; classic: GateClassicConfigurationDto; setClassic: SetClassic }
-function ClassicFieldItem(props: ClassicItemProps) {
-  const issue = useContext(Validation).issues.find((item) => item.key === props.field.key)
+function ClassicFieldItem({ field }: { field: ClassicField }) {
+  const { issues, form: { classic }, setClassic } = useGateEditor()
+  const issue = issues.find((item) => item.key === field.key)
   const hint = issue ? `gate-problem-${issue.key}` : undefined
+  const validity = { "aria-invalid": !!hint, "aria-describedby": hint }
+
+  function control() {
+    switch (field.kind) {
+      case "bool":
+        return <SwitchField id={field.id} label={field.label} tooltip={field.description}
+          checked={classic[field.key]} onCheckedChange={(value) => setClassic(field.key, value)} />
+      case "select":
+        return <Select aria-label={field.label} className="w-full" items={[...field.options]}
+          value={classic[field.key]} onValueChange={(next) => next && setClassic(field.key, next)} />
+      case "number":
+        return <Input {...validity} id={field.id} aria-label={field.label}
+          type="number" min={field.min} max={field.max} step={field.step}
+          value={classic[field.key]} onChange={(event) => setClassic(field.key, Number(event.target.value))} />
+      case "text":
+        return <Input {...validity} id={field.id} aria-label={field.label}
+          placeholder={field.placeholder} value={classic[field.key] ?? ""}
+          onChange={(event) => setClassic(field.key, field.nullable ? event.target.value || null : event.target.value)} />
+      case "lines":
+      case "textarea":
+        return <InputArea {...validity} id={field.id} rows={field.rows}
+          className={field.kind === "lines" || field.mono ? "font-mono text-sm" : undefined}
+          value={field.kind === "lines" ? classic[field.key].join("\n") : classic[field.key]}
+          onChange={(event) => field.kind === "lines"
+            ? setClassic(field.key, event.target.value.split(/\r?\n/))
+            : setClassic(field.key, event.target.value)} />
+    }
+  }
+
   return (
-    <div className="min-w-0" data-gate-field={props.field.key} tabIndex={-1}>
-      <ClassicControl {...props} hint={hint} />
-      {issue && (
-        <p id={hint} className="mt-1 text-sm text-kumo-danger">
-          {issue.message}
-        </p>
+    <div className="min-w-0" data-gate-field={field.key} tabIndex={-1}>
+      {field.kind === "bool" ? control() : (
+        <div className="flex flex-col gap-2">
+          <FieldLabel htmlFor={field.kind === "select" ? undefined : field.id} label={field.label} help={field.description} />
+          {control()}
+          {"hint" in field && field.hint && <p className="text-sm text-kumo-subtle">{field.hint}</p>}
+        </div>
       )}
+      {issue && <p id={hint} className="mt-1 text-sm text-kumo-danger">{issue.message}</p>}
     </div>
   )
 }
 
-function ClassicControl({ field, classic, setClassic, hint }: ClassicItemProps & { hint?: string }) {
-  const validity = { "aria-invalid": !!hint, "aria-describedby": hint }
-  switch (field.kind) {
-    case "bool":
-      return (
-        <SwitchField
-          id={field.id}
-          label={field.label}
-          tooltip={field.description}
-          checked={classic[field.key]}
-          onCheckedChange={(value) => setClassic(field.key, value)}
-        />
-      )
-    case "text":
-      return (
-        <div className="flex flex-col gap-2">
-          <FieldLabel htmlFor={field.id} label={field.label} help={field.description} />
-          <Input
-            {...validity}
-            id={field.id}
-            aria-label={field.label}
-            value={classic[field.key] ?? ""}
-            placeholder={field.placeholder}
-            onChange={(event) =>
-              setClassic(field.key, (field.nullable ? event.target.value || null : event.target.value) as never)
-            }
-          />
-        </div>
-      )
-    case "number":
-      return (
-        <div className="flex flex-col gap-2">
-          <FieldLabel htmlFor={field.id} label={field.label} help={field.description} />
-          <Input
-            {...validity}
-            id={field.id}
-            aria-label={field.label}
-            type="number"
-            value={classic[field.key]}
-            min={field.min}
-            max={field.max}
-            step={field.step}
-            onChange={(event) => setClassic(field.key, Number(event.target.value))}
-          />
-        </div>
-      )
-    case "select":
-      return (
-        <div className="flex flex-col gap-2">
-          <FieldLabel label={field.label} help={field.description} />
-          <Select aria-label={field.label} className="w-full" items={field.options.map((option) => ({ ...option }))} value={classic[field.key]} onValueChange={(nextValue) => nextValue && setClassic(field.key, nextValue as string)} />
-        </div>
-      )
-    case "lines":
-      return (
-        <div className="flex flex-col gap-2">
-          <FieldLabel htmlFor={field.id} label={field.label} help={field.description} />
-          <InputArea
-            {...validity}
-            id={field.id}
-            className="font-mono text-sm"
-            rows={field.rows}
-            value={classic[field.key].join("\n")}
-            onChange={(event) => setClassic(field.key, event.target.value.split(/\r?\n/))}
-          />
-          <p className="text-sm text-kumo-subtle">{field.hint}</p>
-        </div>
-      )
-    case "textarea":
-      return (
-        <div className="flex flex-col gap-2">
-          <FieldLabel htmlFor={field.id} label={field.label} help={field.description} />
-          <InputArea
-            {...validity}
-            id={field.id}
-            className={field.mono ? "font-mono text-sm" : undefined}
-            rows={field.rows}
-            value={classic[field.key]}
-            onChange={(event) => setClassic(field.key, event.target.value)}
-          />
-          {field.hint && <p className="text-sm text-kumo-subtle">{field.hint}</p>}
-        </div>
-      )
-  }
-}
-
-function QuotaFields({ prefix, title, description, classic, setClassic }: {
-  prefix: "connections" | "logins"; title: string; description: string; classic: GateClassicConfigurationDto; setClassic: SetClassic
+function QuotaFields({ prefix, title, description }: {
+  prefix: "connections" | "logins"; title: string; description: string
 }) {
+  const { form: { classic } } = useGateEditor()
   const enabledKey = `${prefix}QuotaEnabled` as const
   return (
     <fieldset className="flex flex-col gap-4 rounded-lg p-4 ring ring-kumo-hairline">
       <legend className="px-1 text-base font-semibold text-kumo-default">{title}</legend>
       <div className="flex flex-col gap-4">
-        <ClassicFieldItem field={{ kind: "bool", key: enabledKey, id: `gate-${prefix}-quota`, label: "Enabled", description }} classic={classic} setClassic={setClassic} />
+        <ClassicFieldItem field={{ kind: "bool", key: enabledKey, id: `gate-${prefix}-quota`, label: "Enabled", description }} />
         {classic[enabledKey] && (
           <ClassicFields className="grid gap-4 @3xl/section:grid-cols-3" fields={[
             { kind: "number", key: `${prefix}QuotaOps`, id: `gate-${prefix}-ops`, label: "Operations / second", description: "Sustained number of operations permitted per second for each tracked IP block.", min: 0.0001, step: 0.1 },
             { kind: "number", key: `${prefix}QuotaBurst`, id: `gate-${prefix}-burst`, label: "Burst", description: "Short burst capacity allowed above the sustained rate before requests are limited.", min: 1 },
             { kind: "number", key: `${prefix}QuotaMaxEntries`, id: `gate-${prefix}-entries`, label: "Cached IP blocks", description: "Maximum number of IP blocks retained in the limiter cache.", min: 1 },
-          ]} classic={classic} setClassic={setClassic} />
+          ]} />
         )}
       </div>
     </fieldset>
-  )
-}
-
-function SecretControls({
-  serverId,
-  kind,
-  enabled,
-  hasSecret,
-}: {
-  serverId: string
-  kind: "velocity" | "bungeeguard"
-  enabled: boolean
-  hasSecret: boolean
-}) {
-  const { secret, copy, changed, pending, show, generate } = useProxySecret(serverId, kind)
-  const label = kind === "velocity" ? "Velocity" : "BungeeGuard"
-  if (!enabled) return null
-  const secretPresent = hasSecret || changed || Boolean(secret)
-  return (
-    <div data-secret className="flex flex-col gap-3 rounded-lg bg-kumo-elevated p-4 ring ring-kumo-hairline">
-      <FieldLabel
-        label={`${label} secret`}
-        help={`Shared secret used to prove player identity to ${label}-configured backends. Keep it private and update every affected backend after rotating it.`}
-      />
-      <p className="-mt-1 text-sm text-kumo-subtle">
-        {secretPresent
-          ? "A secret is configured. Reveal it to copy into compatible backends, or generate a replacement."
-          : "Generate a secret before starting Gate with this forwarding mode."}
-      </p>
-      {secretPresent && (
-        <Input
-          aria-label={`${label} secret value`}
-          className="font-mono"
-          type={secret ? "text" : "password"}
-          readOnly
-          value={secret ?? "Secret is hidden"}
-        />
-      )}
-      {secret && <p className="text-sm text-kumo-subtle">Hidden after copying, leaving this tab or 30 seconds.</p>}
-      {changed && (
-        <p role="status" className="text-sm">
-          Update this value on every affected backend. Recheck settings and restart the affected backends, then verify
-          Gate.
-        </p>
-      )}
-      <div className="flex flex-wrap gap-2">
-        {secretPresent && (
-          <Button icon={KeyIcon} loading={pending} onClick={show}>
-            {secret ? "Hide" : "Reveal"}
-          </Button>
-        )}
-        {secretPresent && (
-          <Button icon={CopyIcon} disabled={!secret || pending} onClick={(event) => void copy(event.currentTarget)}>
-            Copy
-          </Button>
-        )}
-        {secretPresent ? (
-          <ConfirmDialog
-            trigger={
-              <Button icon={SparklesIcon} disabled={pending}>
-                Generate new secret
-              </Button>
-            }
-            title={`Replace the existing ${label} secret?`}
-            description="Connections fail until every affected backend is updated to use the newly generated secret."
-            confirmLabel="Generate new secret"
-            tone="danger"
-            onConfirm={() => generate(true)}
-          />
-        ) : (
-          <Button icon={SparklesIcon} loading={pending} onClick={() => generate(false)}>
-            Generate secret
-          </Button>
-        )}
-      </div>
-    </div>
   )
 }

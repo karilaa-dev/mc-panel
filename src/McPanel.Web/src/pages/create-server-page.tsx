@@ -1,6 +1,6 @@
 import { useCustomJarUpload } from "@/hooks/use-custom-jar-upload"
 import { isTerminalJob, jobPhase } from "@/lib/job-lifecycle"
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { useForm, useWatch } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -23,9 +23,10 @@ import { creationConflicts, requestIdentity, suggestedServer } from "@/lib/creat
 import { useExpiredDraft, useRetainFields } from "@/hooks/use-expired-draft"
 import { useExpiry, uploadExpired } from "@/hooks/use-expiry"
 import { formatBytes } from "@/lib/format"
+import { BuildFields, Choice } from "@/components/build-fields"
 import {
-  catalogBuilds,
-  catalogLoaderBuilds,
+  resolveBuild,
+  type BuildSelection,
   catalogVersions,
   compatibleJavaRuntimes,
   pickOrFirst,
@@ -221,9 +222,7 @@ export function CreateServerPage() {
   const [selectedOptionalFiles, setSelectedOptionalFiles] = useState<string[]>([])
   const [selectedVersion, setSelectedVersion] = useState("")
   const [selectedJavaId, setSelectedJavaId] = useState(restored?.javaRuntimeId ?? "")
-  const [selectedBuild, setSelectedBuild] = useState("")
-  const [selectedLoader, setSelectedLoader] = useState("")
-  const [selectedInstaller, setSelectedInstaller] = useState("")
+  const [selected, setSelected] = useState<BuildSelection>({})
   const [memoryMb, setMemoryMb] = useState(restored?.memoryMb ?? 4096)
   const [showExperimental, setShowExperimental] = useState(false)
   const [gateVersion, setGateVersion] = useState("")
@@ -239,10 +238,12 @@ export function CreateServerPage() {
   const gatePort = customGatePort ?? gateSuggestion.port
   const [gateStartOnBoot, setGateStartOnBoot] = useState(false)
   const [gateSubmitting, setGateSubmitting] = useState(false)
+  const isGate = creationPath === "Gate"
+  const catalogNeeded = !isGate && (velocity || source === "Official")
   const catalogQuery = useQuery({
     queryKey: ["catalog", showExperimental],
     queryFn: ({ signal }) => api.catalog(showExperimental, signal),
-    enabled: creationPath !== "Gate" && (velocity || source === "Official"),
+    enabled: catalogNeeded,
   })
   const { data: catalog, isLoading: catalogLoading } = catalogQuery
   const javaQuery = useQuery({ queryKey: ["java"], queryFn: api.java, enabled: creationPath !== "Gate" })
@@ -264,39 +265,19 @@ export function CreateServerPage() {
       : source === "CustomJar"
         ? "CustomJar"
         : kind
-  const versions = useMemo(() => catalogVersions(catalog, serverKind), [catalog, serverKind])
-  const version = velocity
-    ? versions.includes(selectedVersion)
-      ? selectedVersion
-      : (versions[0] ?? "")
-    : source === "Modpack"
-      ? (packInspection?.minecraftVersion ?? "")
-      : source === "CustomJar"
-        ? selectedVersion.trim()
-        : versions.includes(selectedVersion)
-          ? selectedVersion
-          : (versions[0] ?? "")
+  const versions = catalogVersions(catalog, serverKind)
+  const version = !velocity && source === "Modpack" ? (packInspection?.minecraftVersion ?? "")
+    : serverKind === "CustomJar" ? selectedVersion.trim()
+    : versions.includes(selectedVersion) ? selectedVersion : (versions[0] ?? "")
   const requiredJava = recommendedJavaMajor(version, serverKind, catalog?.velocityJava)
   const compatibleJava = compatibleJavaRuntimes(java, serverKind, requiredJava)
   const javaId = pickOrFirst(compatibleJava, selectedJavaId, (runtime) => runtime.id)
   const selectedRuntime = java.find((runtime) => runtime.id === javaId)
-  const visibleBuilds = catalogBuilds(catalog, serverKind, version, showExperimental)
-  const build = pickOrFirst(visibleBuilds, selectedBuild, (item) => item.id)
-  const fabricLoaders = (catalog?.fabricLoaders ?? []).filter((item) => showExperimental || item.stable)
-  const installers = (catalog?.fabricInstallers ?? []).filter((item) => showExperimental || item.stable)
-  const visibleLoaderBuilds = catalogLoaderBuilds(catalog, serverKind, version, showExperimental)
-  const loaderVersion = pickOrFirst<{ version: string }>(
-    serverKind === "Fabric" ? fabricLoaders : visibleLoaderBuilds,
-    selectedLoader,
-    (item) => item.version
-  )
-  const installerVersion = pickOrFirst(installers, selectedInstaller, (item) => item.version)
-  const hostTotalMemoryLimitMb = systemInfo
-    ? systemInfo.memoryAllocationLimitBytes / 1024 ** 2
-    : DEFAULT_MEMORY_LIMIT_MB
-  const supportedMemoryLimitMb = systemInfo
-    ? memoryLimitMb(systemInfo.memoryAllocationLimitBytes)
-    : memoryLimitMb(DEFAULT_MEMORY_LIMIT_MB * 1024 ** 2)
+  const release = resolveBuild(catalog, serverKind, version, selected, { creating: true, experimental: showExperimental })
+  const { build, loaderVersion, installerVersion } = release.values
+  const memoryLimitBytes = systemInfo?.memoryAllocationLimitBytes ?? DEFAULT_MEMORY_LIMIT_MB * 1024 ** 2
+  const hostTotalMemoryLimitMb = memoryLimitBytes / 1024 ** 2
+  const supportedMemoryLimitMb = memoryLimitMb(memoryLimitBytes)
   const effectiveMemoryMb = clampMemoryMb(memoryMb, supportedMemoryLimitMb, MEMORY_MIN_MB)
   const memoryCapacityAvailable = supportedMemoryLimitMb >= MEMORY_MIN_MB
   const {
@@ -316,7 +297,6 @@ export function CreateServerPage() {
     },
   })
   const [eula, name, port] = useWatch({ control, name: ["eulaAccepted", "name", "port"] })
-  const isGate = creationPath === "Gate"
   const selectedName = isGate ? gateName : name
   const selectedPort = isGate ? gatePort : port
   const conflicts = creationConflicts(servers, selectedName, selectedPort)
@@ -347,15 +327,7 @@ export function CreateServerPage() {
     gcTime: 0,
   })
   const uploadReady = !staged || (!expired && !check.isError && !check.isFetching && check.isSuccess)
-  const catalogNeeded = !isGate && (velocity || source === "Official")
-  const staleBuild =
-    catalogNeeded &&
-    (Boolean(selectedVersion && selectedVersion !== version) ||
-      Boolean((serverKind === "Paper" || velocity) && selectedBuild && selectedBuild !== build) ||
-      Boolean(
-        ["Fabric", "Forge", "NeoForge"].includes(serverKind) && selectedLoader && selectedLoader !== loaderVersion
-      ) ||
-      Boolean(serverKind === "Fabric" && selectedInstaller && selectedInstaller !== installerVersion))
+  const staleBuild = catalogNeeded && (release.stale || Boolean(selectedVersion && selectedVersion !== version))
   const staleJava = !!selectedJavaId && javaId !== selectedJavaId
   const gateStale = !!gateVersion && gateVersion !== selectedGateVersion
   const installations = servers.reduce((sum, s) => sum + s.memoryMb, 0)
@@ -366,17 +338,8 @@ export function CreateServerPage() {
   const index = steps.indexOf(step)
   const previous = steps[index - 1]
   const next = steps[index + 1]
-  const distributionReady = velocity
-    ? true
-    : source === "Modpack"
-      ? Boolean(packInspection)
-      : source === "CustomJar"
-        ? Boolean(customJar && version)
-        : serverKind === "Fabric"
-          ? Boolean(loaderVersion && installerVersion)
-          : serverKind === "Forge" || serverKind === "NeoForge"
-            ? Boolean(loaderVersion)
-            : true
+  const distributionReady = catalogNeeded ? release.ready
+    : source === "Modpack" ? Boolean(packInspection) : Boolean(customJar)
   const versionReady = Boolean(
     version && distributionReady && !staleBuild && !expired && (!catalogNeeded || !catalogQuery.isError)
   )
@@ -456,9 +419,7 @@ export function CreateServerPage() {
         version,
         includeExperimental: showExperimental,
         ...(serverKind === "CustomJar" && customJar ? { customJarImportToken: customJar.token } : {}),
-        ...((serverKind === "Paper" || serverKind === "Velocity") && build ? { build } : {}),
-        ...(serverKind === "Fabric" ? { loaderVersion, installerVersion } : {}),
-        ...(serverKind === "Forge" || serverKind === "NeoForge" ? { loaderVersion } : {}),
+        ...release.values,
       },
       api.createServer
     )
@@ -482,18 +443,14 @@ export function CreateServerPage() {
     if (!next || !canAdvance) return
     if (step === "version" && catalogNeeded) {
       setSelectedVersion(version)
-      setSelectedBuild(build)
-      setSelectedLoader(loaderVersion)
-      setSelectedInstaller(installerVersion)
+      setSelected(release.values)
     }
     if (step === "runtime") setSelectedJavaId(javaId)
     setStep(next)
   }
   function resetBuild() {
     setSelectedVersion("")
-    setSelectedBuild("")
-    setSelectedLoader("")
-    setSelectedInstaller("")
+    setSelected({})
     setSelectedJavaId("")
   }
   const footer = (
@@ -810,12 +767,13 @@ export function CreateServerPage() {
               </FormStack>
             )}
 
-            {step === "version" && velocity && (
+            {step === "version" && catalogNeeded && (
               <FormStack>
                 <SwitchField
                   id="experimental"
                   label="Show experimental versions"
-                  description="Includes snapshot versions and beta builds."
+                  description={velocity ? "Includes snapshot versions and beta builds."
+                    : "Includes snapshots, unstable loader tools, and non-recommended builds."}
                   checked={showExperimental}
                   onCheckedChange={setShowExperimental}
                 />
@@ -823,137 +781,34 @@ export function CreateServerPage() {
                   <Banner
                     variant="alert"
                     icon={<AlertTriangleFilledIcon />}
-                    title="Experimental proxy build"
-                    description="Snapshot and beta builds can break plugins or disconnect players. Back up velocity.toml before using them."
+                    title={velocity ? "Experimental proxy build" : "Experimental server core"}
+                    description={velocity
+                      ? "Snapshot and beta builds can break plugins or disconnect players. Back up velocity.toml before using them."
+                      : "Snapshots and unstable builds can corrupt worlds or break plugins. Back up important data before using them."}
                   />
                 )}
                 {!catalogLoading && !versions.length ? (
                   <ErrorBanner
-                    title="Velocity versions unavailable"
-                    description="PaperMC’s download service could not be reached. Check the panel’s network connection and retry."
+                    title={velocity ? "Velocity versions unavailable" : "Catalog unavailable"}
+                    description={velocity
+                      ? "PaperMC’s download service could not be reached. Check the panel’s network connection and retry."
+                      : "Check the panel’s network connection and retry."}
                     onRetry={() => void catalogQuery.refetch()}
                   />
                 ) : (
-                  <Select
-                    label="Velocity version"
-                    className="w-full"
+                  <Choice
+                    label={velocity ? "Velocity version" : "Minecraft version"}
                     loading={catalogLoading}
-                    placeholder="Choose a version"
-                    items={versions.map((item) => ({ value: item, label: item }))}
+                    placeholder={velocity ? "Choose a version" : "Choose a release"}
+                    choices={versions.map((item) => ({ value: item, label: item }))}
                     value={version}
-                    onValueChange={(value) => {
-                      if (value) {
-                        resetBuild()
-                        setSelectedVersion(value as string)
-                      }
+                    onChange={(value) => {
+                      resetBuild()
+                      setSelectedVersion(value)
                     }}
                   />
                 )}
-                {visibleBuilds.length > 0 && (
-                  <Select
-                    label="Velocity build"
-                    className="w-full"
-                    items={visibleBuilds.map((item) => ({
-                      value: item.id,
-                      label: `${item.id} · ${item.channel}${item.experimental ? " (experimental)" : ""}`,
-                    }))}
-                    value={build}
-                    onValueChange={(value) => value && setSelectedBuild(value as string)}
-                  />
-                )}
-              </FormStack>
-            )}
-
-            {step === "version" && !velocity && source === "Official" && (
-              <FormStack>
-                <SwitchField
-                  id="experimental"
-                  label="Show experimental versions"
-                  description="Includes snapshots, unstable loader tools, and non-recommended builds."
-                  checked={showExperimental}
-                  onCheckedChange={setShowExperimental}
-                />
-                {showExperimental && (
-                  <Banner
-                    variant="alert"
-                    icon={<AlertTriangleFilledIcon />}
-                    title="Experimental server core"
-                    description="Snapshots and unstable builds can corrupt worlds or break plugins. Back up important data before using them."
-                  />
-                )}
-                {!catalogLoading && !versions.length ? (
-                  <ErrorBanner
-                    title="Catalog unavailable"
-                    description="Check the panel’s network connection and retry."
-                    onRetry={() => void catalogQuery.refetch()}
-                  />
-                ) : (
-                  <Select
-                    label="Minecraft version"
-                    className="w-full"
-                    loading={catalogLoading}
-                    placeholder="Choose a release"
-                    items={versions.map((item) => ({ value: item, label: item }))}
-                    value={version}
-                    onValueChange={(value) => {
-                      if (value) {
-                        resetBuild()
-                        setSelectedVersion(value as string)
-                      }
-                    }}
-                  />
-                )}
-                {serverKind === "Paper" && visibleBuilds.length > 0 && (
-                  <Select
-                    label="Paper build"
-                    className="w-full"
-                    items={visibleBuilds.map((item) => ({
-                      value: item.id,
-                      label: `${item.id} · ${item.channel}${item.experimental ? " (experimental)" : ""}`,
-                    }))}
-                    value={build}
-                    onValueChange={(value) => value && setSelectedBuild(value as string)}
-                  />
-                )}
-                {serverKind === "Fabric" && (
-                  <div className="grid gap-5 @xl/section:grid-cols-2">
-                    <Select
-                      label="Fabric loader"
-                      className="w-full"
-                      placeholder="Choose loader"
-                      items={fabricLoaders.map((item) => ({
-                        value: item.version,
-                        label: `${item.version}${item.stable ? "" : " (unstable)"}`,
-                      }))}
-                      value={loaderVersion}
-                      onValueChange={(value) => value && setSelectedLoader(value as string)}
-                    />
-                    <Select
-                      label="Fabric installer"
-                      className="w-full"
-                      placeholder="Choose installer"
-                      items={installers.map((item) => ({
-                        value: item.version,
-                        label: `${item.version}${item.stable ? "" : " (unstable)"}`,
-                      }))}
-                      value={installerVersion}
-                      onValueChange={(value) => value && setSelectedInstaller(value as string)}
-                    />
-                  </div>
-                )}
-                {(serverKind === "Forge" || serverKind === "NeoForge") && (
-                  <Select
-                    label={`${serverKind} version`}
-                    className="w-full"
-                    placeholder={`Choose ${serverKind} version`}
-                    items={visibleLoaderBuilds.map((item) => ({
-                      value: item.version,
-                      label: `${item.version} · ${item.channel}${item.experimental ? " (experimental)" : ""}`,
-                    }))}
-                    value={loaderVersion}
-                    onValueChange={(value) => value && setSelectedLoader(value as string)}
-                  />
-                )}
+                <BuildFields creating release={release} onChange={(patch) => setSelected({ ...selected, ...patch })} />
               </FormStack>
             )}
 

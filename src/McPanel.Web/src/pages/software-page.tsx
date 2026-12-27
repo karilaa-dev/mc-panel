@@ -4,15 +4,16 @@ import { DraftGuard } from "@/components/draft-guard"
 import { useExpiry } from "@/hooks/use-expiry"
 import { useCustomJarUpload } from "@/hooks/use-custom-jar-upload"
 import { isTerminalJob } from "@/lib/job-lifecycle"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useParams } from "react-router-dom"
-import { Banner, Button, Checkbox, Input, Label, Select, Tabs } from "@cloudflare/kumo"
+import { Banner, Button, Checkbox, Input, Label, Tabs } from "@cloudflare/kumo"
 import { AlertTriangleFilledIcon, ArrowsExchangeIcon, CircleCheckFilledIcon, CubeIcon, InfoCircleFilledIcon } from "@/components/icons"
 import { api } from "@/lib/api"
 import { createClientRequestId } from "@/lib/client-request-id"
 import type { ChangeServerSoftwareRequest, JobDto, ServerKind } from "@/lib/contracts"
-import { catalogBuilds, catalogLoaderBuilds, catalogVersions, compatibleJavaRuntimes, pickOrFirst, recommendedJavaMajor } from "@/lib/java-version"
+import { BuildFields, Choice } from "@/components/build-fields"
+import { resolveBuild, type BuildSelection, catalogVersions, compatibleJavaRuntimes, pickOrFirst, recommendedJavaMajor } from "@/lib/java-version"
 import { serverKindLabel } from "@/lib/server-kind"
 import { toast } from "@/lib/toast"
 import { FileInput, SegmentedControl, SwitchField } from "@/components/controls"
@@ -50,9 +51,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
   const [kind, setKind] = useState<OfficialKind>("Paper")
   const [version, setVersion] = useState("")
   const [javaRuntimeId, setJavaRuntimeId] = useState("")
-  const [build, setBuild] = useState("")
-  const [loader, setLoader] = useState("")
-  const [installer, setInstaller] = useState("")
+  const [selected, setSelected] = useState<BuildSelection>({})
   const [customSource, setCustomSource] = useState<"upload" | "existing">("upload")
   const jarUpload = useCustomJarUpload()
   const customJar = jarUpload.data
@@ -102,22 +101,19 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
     if (software.data.kind !== "CustomJar" && software.data.kind !== "Gate") setKind(software.data.kind)
     setVersion(software.data.version)
     setJavaRuntimeId(software.data.javaRuntimeId)
-    setBuild(software.data.build ?? "")
-    setLoader(software.data.loaderVersion ?? "")
-    setInstaller(software.data.installerVersion ?? "")
+    setSelected({
+      build: software.data.build ?? "",
+      loaderVersion: software.data.loaderVersion ?? "",
+      installerVersion: software.data.installerVersion ?? "",
+    })
     if (software.data.jarCandidates.some((candidate) => candidate.path === software.data?.launchTarget))
       setExistingJar(software.data.launchTarget)
   }
 
-  const versions = useMemo(() => catalogVersions(catalog.data, kind), [catalog.data, kind])
+  const versions = catalogVersions(catalog.data, kind)
   const selectedVersion = mode === "Official" && !versions.includes(version) ? (versions[0] ?? "") : version
-  const paperBuilds = catalogBuilds(catalog.data, kind, selectedVersion)
-  const selectedBuild = pickOrFirst(paperBuilds, build, (item) => item.id)
-  const fabricLoaders = catalog.data?.fabricLoaders ?? []
-  const fabricInstallers = catalog.data?.fabricInstallers ?? []
-  const loaderBuilds = catalogLoaderBuilds(catalog.data, kind, selectedVersion)
-  const selectedLoader = pickOrFirst<{ version: string }>(kind === "Fabric" ? fabricLoaders : loaderBuilds, loader, (item) => item.version)
-  const selectedInstaller = pickOrFirst(fabricInstallers, installer, (item) => item.version)
+  const release = resolveBuild(catalog.data, kind, selectedVersion, selected)
+  const { build, loaderVersion, installerVersion } = release.values
   const targetKind: ServerKind = mode === "CustomJar" ? "CustomJar" : kind
   const requiredJava = recommendedJavaMajor(selectedVersion, targetKind, catalog.data?.velocityJava)
   const compatibleJava = compatibleJavaRuntimes(java.data ?? [], targetKind, requiredJava)
@@ -126,12 +122,10 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
   const stopped = server.data?.state === "Stopped"
   const customReady = customSource === "upload" ? Boolean(customJar && !expired) : Boolean(existingJar)
   const targetDetail = mode === "CustomJar" ? (customSource === "upload" ? customJar?.fileName : existingJar)
-    : kind === "Paper" || kind === "Velocity" ? `build ${selectedBuild}`
-    : kind === "Fabric" ? `loader ${selectedLoader}, installer ${selectedInstaller}`
-    : kind === "Forge" || kind === "NeoForge" ? `loader ${selectedLoader}` : undefined
-  const selectionsReady = Boolean(selectedVersion && selectedJava) && (mode === "CustomJar" ? customReady
-    : kind === "Fabric" ? Boolean(selectedLoader && selectedInstaller)
-    : kind === "Forge" || kind === "NeoForge" ? Boolean(selectedLoader) : true)
+    : kind === "Paper" || kind === "Velocity" ? `build ${build ?? ""}`
+    : kind === "Fabric" ? `loader ${loaderVersion}, installer ${installerVersion}`
+    : kind === "Forge" || kind === "NeoForge" ? `loader ${loaderVersion}` : undefined
+  const selectionsReady = Boolean(selectedVersion && selectedJava) && (mode === "CustomJar" ? customReady : release.ready)
   const changeIntent: Omit<ChangeServerSoftwareRequest, "clientRequestId"> = {
     kind: targetKind,
     revision: software.data?.revision,
@@ -139,9 +133,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
     javaRuntimeId: selectedJava,
     includeExperimental: experimental,
     createBackup,
-    ...((kind === "Paper" || kind === "Velocity") && mode === "Official" && selectedBuild ? { build: selectedBuild } : {}),
-    ...(kind === "Fabric" && mode === "Official" ? { loaderVersion: selectedLoader, installerVersion: selectedInstaller } : {}),
-    ...((kind === "Forge" || kind === "NeoForge") && mode === "Official" ? { loaderVersion: selectedLoader } : {}),
+    ...(mode === "Official" ? release.values : {}),
     ...(mode === "CustomJar" && customSource === "upload" && customJar ? { customJarImportToken: customJar.token } : {}),
     ...(mode === "CustomJar" && customSource === "existing" ? { existingJarPath: existingJar } : {}),
   }
@@ -207,9 +199,9 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
     (targetKind !== software.data.kind ||
       version !== software.data.version ||
       !!customJar ||
-      build !== (software.data.build ?? "") ||
-      loader !== (software.data.loaderVersion ?? "") ||
-      installer !== (software.data.installerVersion ?? "") ||
+      selected.build !== (software.data.build ?? "") ||
+      selected.loaderVersion !== (software.data.loaderVersion ?? "") ||
+      selected.installerVersion !== (software.data.installerVersion ?? "") ||
       javaRuntimeId !== software.data.javaRuntimeId ||
       !createBackup ||
       experimental ||
@@ -418,41 +410,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
                   onChange={setVersion}
                   placeholder="Choose version"
                 />
-                {(kind === "Paper" || kind === "Velocity") && (
-                  <Choice
-                    label={`${kind} build`}
-                    value={selectedBuild}
-                    choices={paperBuilds.map((item) => ({ value: item.id, label: `${item.id} · ${item.channel}` }))}
-                    onChange={setBuild}
-                  />
-                )}
-                {kind === "Fabric" && (
-                  <>
-                    <Choice
-                      label="Fabric loader"
-                      value={selectedLoader}
-                      choices={fabricLoaders.map((item) => ({ value: item.version, label: item.version }))}
-                      onChange={setLoader}
-                    />
-                    <Choice
-                      label="Fabric installer"
-                      value={selectedInstaller}
-                      choices={fabricInstallers.map((item) => ({ value: item.version, label: item.version }))}
-                      onChange={setInstaller}
-                    />
-                  </>
-                )}
-                {(kind === "Forge" || kind === "NeoForge") && (
-                  <Choice
-                    label={`${kind} loader`}
-                    value={selectedLoader}
-                    choices={loaderBuilds.map((item) => ({
-                      value: item.version,
-                      label: `${item.version} · ${item.channel}`,
-                    }))}
-                    onChange={setLoader}
-                  />
-                )}
+                <BuildFields release={release} onChange={(patch) => setSelected({ ...selected, ...patch })} />
               </div>
             </>
           ) : (
@@ -609,15 +567,4 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
       </Modal>
     </>
   )
-}
-
-function Choice({ label, value, choices, onChange, placeholder = "Choose a value", loading }: {
-  label: string
-  value: string
-  choices: Array<{ value: string; label: string }>
-  onChange: (value: string) => void
-  placeholder?: string
-  loading?: boolean
-}) {
-  return <Select label={label} className="w-full" loading={loading} placeholder={placeholder} items={choices} value={value} onValueChange={(next) => next && onChange(next as string)} />
 }
