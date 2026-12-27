@@ -71,6 +71,33 @@ describe("BackupsPage restore availability", () => {
     expect(mockedApi.restoreBackup).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ["Paper", "Off", 0],
+    ["Velocity", "Automatic · optional for proxies", null],
+  ] as const)("keeps the saved grace period when %s hides an invalid draft", async (kind, mode, targetMinutes) => {
+    mockedApi.server.mockResolvedValue(server("Stopped", kind))
+    mockedApi.saveBackupTarget.mockResolvedValue({ targetMinutes, graceMinutes: 15, revision: "r2", source: mode, overdue: false })
+    const user = userEvent.setup()
+    renderPage()
+    await user.click(await screen.findByRole("button", { name: "Edit target" }))
+    const select = screen.getByRole("combobox", { name: "Overdue warnings" })
+    await user.click(select)
+    await user.click(await screen.findByRole("option", { name: "Custom maximum age" }))
+    const grace = screen.getByLabelText("Grace period in minutes")
+    await user.clear(grace)
+    await user.type(grace, "10081")
+    const save = screen.getByRole("button", { name: "Save target" })
+    expect(save).toBeDisabled()
+    await user.click(select)
+    await user.click(await screen.findByRole("option", { name: mode }))
+    expect(grace).not.toBeInTheDocument()
+    expect(save).toBeEnabled()
+    await user.click(save)
+    await waitFor(() => expect(mockedApi.saveBackupTarget).toHaveBeenCalledWith("server-1", {
+      targetMinutes, graceMinutes: 15, revision: "auto/15",
+    }))
+  })
+
   it("saves a separate verified-copy target and protects the current revision",async()=>{
     mockedApi.server.mockResolvedValue(server("Stopped"))
     mockedApi.saveBackupTarget.mockResolvedValue({targetMinutes:1440,graceMinutes:15,revision:"1440/15",source:"Custom maximum age",overdue:false})

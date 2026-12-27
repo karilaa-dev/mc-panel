@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using McPanel.Api.Data;
 using Microsoft.EntityFrameworkCore;
 
 namespace McPanel.Api.Tests;
@@ -13,6 +14,25 @@ public sealed partial class ApiValidationRegressionTests
         request.Headers.Add("X-XSRF-TOKEN", await GetAntiforgeryAsync());
         request.Headers.Add("Idempotency-Key", key.ToString());
         return await _client!.SendAsync(request);
+    }
+
+    [Fact]
+    public async Task Manual_backup_retry_returns_the_original_job_after_a_crash_but_new_requests_are_blocked()
+    {
+        var path = $"/servers/{_serverId}/backups";
+        var key = Guid.NewGuid();
+        using var accepted = await SendKeyedRequestAsync(path, key);
+        var job = (await accepted.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        await WaitForJobAsync(job);
+        await WithStateDbAsync(async db => await db.Servers.Where(x => x.Id == _serverId)
+            .ExecuteUpdateAsync(update => update.SetProperty(x => x.State, ServerState.Crashed)));
+
+        using var retry = await SendKeyedRequestAsync(path, key);
+        Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
+        Assert.Equal(job, (await retry.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid());
+        using var fresh = await SendKeyedRequestAsync(path, Guid.NewGuid());
+        await AssertProblemAsync(fresh, HttpStatusCode.Conflict, "SERVER_BUSY");
+        Assert.Equal(1, await CountJobsAsync());
     }
 
     [Fact]

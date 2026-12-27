@@ -31,12 +31,8 @@ export function BackupTarget({ serverId, locked, proxy }: { serverId: string; lo
   const current = target.data
   const [draft, setDraft] = useState<ReturnType<typeof toDraft>>()
   const save = useMutation({
-    mutationFn: (settings: ReturnType<typeof toDraft>) =>
-      api.saveBackupTarget(serverId, {
-        revision: settings.revision,
-        graceMinutes: Number(settings.grace),
-        targetMinutes: settings.mode === "auto" ? null : settings.mode === "off" ? 0 : Number(settings.age),
-      }),
+    mutationFn: (settings: Pick<BackupDeadline, "revision" | "graceMinutes" | "targetMinutes">) =>
+      api.saveBackupTarget(serverId, settings),
     onSuccess: (data) => {
       client.setQueryData(key, data)
       setDraft(undefined)
@@ -46,7 +42,8 @@ export function BackupTarget({ serverId, locked, proxy }: { serverId: string; lo
   })
   const stale = draft?.revision !== current?.revision
   const invalidAge = draft?.mode === "custom" && !valid(draft.age, 1, 525600)
-  const invalidGrace = draft && draft.mode !== "off" && !valid(draft.grace, 0, 10080)
+  const showGrace = draft && draft.mode !== "off" && !(proxy && draft.mode === "auto")
+  const invalidGrace = showGrace && !valid(draft.grace, 0, 10080)
   return (
     <div className="grid min-w-0 gap-3 border-t border-kumo-hairline pt-3 text-sm">
       <QueryFeedback query={target} title="Backup target unavailable" />
@@ -94,7 +91,11 @@ export function BackupTarget({ serverId, locked, proxy }: { serverId: string; lo
                 onSubmit={(event) => {
                   event.preventDefault()
                   if (!stale && !invalidAge && !invalidGrace && !locked && !target.isError && !save.isPending)
-                    save.mutate(draft)
+                    save.mutate({
+                      revision: draft.revision,
+                      graceMinutes: showGrace ? Number(draft.grace) : current.graceMinutes,
+                      targetMinutes: draft.mode === "auto" ? null : draft.mode === "off" ? 0 : Number(draft.age),
+                    })
                 }}
               >
                 {JSON.stringify(draft) !== JSON.stringify(toDraft(current)) && <DraftGuard />}
@@ -127,7 +128,7 @@ export function BackupTarget({ serverId, locked, proxy }: { serverId: string; lo
                       aria-invalid={invalidAge}
                     />
                   )}
-                  {draft.mode !== "off" && !(proxy && draft.mode === "auto") && (
+                  {showGrace && (
                     <Input
                       label="Grace period in minutes"
                       type="number"
@@ -141,7 +142,7 @@ export function BackupTarget({ serverId, locked, proxy }: { serverId: string; lo
                   )}
                 </fieldset>
                 <p className="text-kumo-subtle">
-                  {draft.mode === "off" || (proxy && draft.mode === "auto")
+                  {!showGrace
                     ? "Overdue warnings will be off. Failed backups will still be reported."
                     : draft.mode === "auto"
                       ? "The first recurring backup due after a verified copy sets the deadline. Without a recurring schedule the target is one hour."

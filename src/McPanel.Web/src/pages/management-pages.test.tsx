@@ -124,6 +124,40 @@ describe("schedule defaults", () => {
     await waitFor(()=>expect(mockedApi.createSchedule).toHaveBeenCalledWith("server-1",expect.objectContaining({actions:[{action:"Backup"},{action:"Start",delaySeconds:15}]})))
   })
   const schedule={id:"schedule-1",name:"Morning",frequency:"Daily" as const,actions:[{action:"Backup" as const}],enabled:true,timeZone:"UTC",nextRunAt:"2032-01-05T05:00:00Z",revision:"r1"}
+  it("preserves fractional seconds and the selected offset when renaming a one-time run", async () => {
+    const user = userEvent.setup()
+    const runAt = "2030-11-03T01:30:45.1234567"
+    mockedApi.schedules.mockResolvedValue([{ ...schedule, frequency: "Once", timeZone: "America/Los_Angeles",
+      runAt: runAt + "-08:00", utcOffsetMinutes: -480 }])
+    mockedApi.schedulePreview.mockResolvedValue({ occurrences: [runAt + "-08:00"], offsetChoices: [-420, -480] })
+    renderSchedules()
+    await user.click(await screen.findByRole("button", { name: "Manage Morning" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit schedule" }))
+    await user.type(dialog.getByLabelText("Name"), " backup")
+    await dialog.findByRole("button", { name: /Second.*08:00/ })
+    expect(dialog.getByLabelText("Run at")).toHaveValue("2030-11-03T01:30:45.123")
+    expect(mockedApi.schedulePreview).toHaveBeenCalledWith(expect.objectContaining({ runAt }), expect.anything())
+    await user.click(dialog.getByRole("button", { name: "Save schedule" }))
+    await waitFor(() => expect(mockedApi.updateSchedule).toHaveBeenCalledWith("server-1", schedule.id,
+      expect.objectContaining({ name: "Morning backup", runAt, utcOffsetMinutes: -480 })))
+  })
+
+  it("lets an operator edit a schedule that restarts after an offline backup", async () => {
+    const user = userEvent.setup()
+    mockedApi.schedules.mockResolvedValue([{ ...schedule, actions: [
+      { action: "Stop" }, { action: "Backup" }, { action: "Restart" }, { action: "Command", command: "list" },
+    ] }])
+    renderSchedules()
+    await user.click(await screen.findByRole("button", { name: "Manage Morning" }))
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit schedule" }))
+    await user.type(dialog.getByLabelText("Name"), " backup")
+    await user.click(dialog.getByRole("button", { name: "Save schedule" }))
+    await waitFor(() => expect(mockedApi.updateSchedule).toHaveBeenCalledWith("server-1", schedule.id,
+      expect.objectContaining({ name: "Morning backup", revision: "r1" })))
+  })
+
   it("holds a schedule draft across a newer revision and reapplies only edited settings",async()=>{
     const user=userEvent.setup()
     const client=newClient()

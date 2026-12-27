@@ -55,7 +55,7 @@ export function describeSteps(actions: DraftAction[], customJar: boolean) {
       return "Enter one line of command text."
     if (["Update", "Start"].includes(action) && state === "running")
       return "This step needs a stopped server. Add Stop before it."
-    if (["Command", "Stop", "Restart"].includes(action) && state === "stopped")
+    if (["Command", "Stop"].includes(action) && state === "stopped")
       return "This step needs a running server. Add Start before it."
     if (["Command", "Start", "Restart"].includes(action)) state = "running"
     if (action === "Stop" || action === "Update") state = "stopped"

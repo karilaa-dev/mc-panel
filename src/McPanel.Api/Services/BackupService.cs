@@ -80,8 +80,15 @@ public sealed partial class BackupService(
     public async Task<JobDto> QueueCreateAsync(Guid serverId, string reason, CancellationToken cancellationToken, string? clientRequestId = null)
     {
         using var serverLock = await keyedLock.AcquireAsync(serverId, cancellationToken);
-        await EnsureCreateAllowedAsync(serverId, cancellationToken);
-        return await operations.EnqueueAsync("Backup", serverId, (_, jobId, token) => CreateAsync(serverId, jobId, reason, token), cancellationToken, clientRequestId, inputJson: System.Text.Json.JsonSerializer.Serialize(new { reason }));
+        var input = JsonSerializer.Serialize(new { reason });
+        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
+        if (!string.IsNullOrWhiteSpace(clientRequestId) &&
+            await OperationQueue.ExistingRequestAsync(db, clientRequestId.Trim(), "Backup", serverId, input, cancellationToken) is { } existing)
+            return existing;
+        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == serverId, cancellationToken) ?? throw PanelProblems.NotFound("Server");
+        EnsureCreateAllowed(server.State, supervisor.IsRunning(serverId));
+        return await operations.EnqueueAsync("Backup", serverId, (_, jobId, token) => CreateAsync(serverId, jobId, reason, token),
+            cancellationToken, clientRequestId, inputJson: input);
     }
 
     public Task<JobDto> QueueRestoreAsync(Guid serverId, Guid backupId, CancellationToken cancellationToken, string? clientRequestId = null) =>
@@ -860,13 +867,6 @@ public sealed partial class BackupService(
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         if (!await db.Servers.AnyAsync(x => x.Id == id, cancellationToken)) throw PanelProblems.NotFound("Server");
-    }
-
-    private async Task EnsureCreateAllowedAsync(Guid id, CancellationToken cancellationToken)
-    {
-        await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
-        var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Server");
-        EnsureCreateAllowed(server.State, supervisor.IsRunning(id));
     }
 
     private static void EnsureCreateAllowed(ServerState state, bool processRunning)

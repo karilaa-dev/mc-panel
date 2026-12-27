@@ -70,7 +70,7 @@ function toWrite(schedule: ScheduleDto): ScheduleWriteDto {
     timeZone: schedule.timeZone,
     enabled: schedule.enabled,
     revision: schedule.revision,
-    runAt: schedule.runAt?.slice(0, 16),
+    runAt: schedule.runAt?.replace(/(?:Z|[+-]\d{2}:\d{2})$/, ""),
     utcOffsetMinutes: schedule.utcOffsetMinutes,
     intervalMinutes: schedule.intervalMinutes,
     timeOfDay: schedule.timeOfDay,
@@ -254,7 +254,9 @@ function ScheduleEditor({
             <Input
               label="Run at"
               type="datetime-local"
-              value={form.runAt ?? ""}
+              step="any"
+              // Native inputs support milliseconds. Keep the full precision in the draft until edited.
+              value={form.runAt?.slice(0, 23) ?? ""}
               onChange={(event) => update("runAt", event.target.value)}
             />
           )}

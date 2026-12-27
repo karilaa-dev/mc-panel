@@ -9,6 +9,46 @@ namespace McPanel.Api.Tests;
 
 public sealed partial class ApiValidationRegressionTests
 {
+    [Theory]
+    [InlineData("Daily", null)]
+    [InlineData("Cron", "0 4 * * *")]
+    public async Task Schedule_recovery_preserves_the_already_reserved_next_run(string frequency, string? cron)
+    {
+        var scheduler = _factory!.Services.GetRequiredService<SchedulerService>();
+        var created = await scheduler.CreateAsync(_serverId, new("Morning", frequency, "UTC", true, null, null,
+            cron is null ? "04:00" : null, null, cron, [new("Backup")]), default);
+        var tomorrow = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(1).AddHours(4));
+        await WithStateDbAsync(async db =>
+        {
+            var entity = await db.Schedules.SingleAsync(x => x.Id == created.Id);
+            entity.NextRunAt = tomorrow;
+            entity.IsRunning = true;
+            db.ScheduleRuns.Add(new() { ScheduleId = created.Id, ServerId = _serverId, Result = "Running" });
+            await db.SaveChangesAsync();
+        });
+
+        await scheduler.SkipMissedAsync(default);
+        var recovered = Assert.Single(await scheduler.ListAsync(_serverId, default));
+        Assert.False(recovered.IsRunning);
+        Assert.Equal(tomorrow, recovered.NextRunAt);
+        var interrupted = Assert.Single(await scheduler.HistoryAsync(_serverId, created.Id, default));
+        Assert.NotNull(interrupted.FinishedAt);
+        Assert.Contains("Interrupted", interrupted.Result);
+        Assert.Equal(interrupted.Result, recovered.LastResult);
+    }
+
+    [Fact]
+    public async Task Schedule_restart_can_start_a_stopped_server_and_leaves_it_running()
+    {
+        var scheduler = _factory!.Services.GetRequiredService<SchedulerService>();
+        var request = new SaveScheduleRequest("Maintenance", "Daily", "UTC", true, null, null, "04:00", null, null,
+            [new("Stop"), new("Backup"), new("Restart"), new("Command", "list")]);
+        var created = await scheduler.CreateAsync(_serverId, request, default);
+        await scheduler.UpdateAsync(_serverId, created.Id, request with { Name = "Renamed" }, default);
+        await Assert.ThrowsAsync<PanelException>(() => scheduler.CreateAsync(_serverId,
+            request with { Actions = [new("Stop"), new("Restart"), new("Start")] }, default));
+    }
+
     [Fact]
     public async Task Schedule_early_run_consumes_one_occurrence_and_records_failed_and_skipped_steps()
     {

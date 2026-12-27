@@ -278,7 +278,7 @@ public sealed partial class SchedulerService(
                 throw PanelProblems.Conflict("ACTION_UNAVAILABLE", "A custom JAR must be replaced in Software.");
             if (running == true && verb is "update" or "start")
                 throw PanelProblems.Validation($"Step {index + 1} needs a stopped server. Add Stop first.");
-            if (running == false && verb is "command" or "restart" or "stop")
+            if (running == false && verb is "command" or "stop")
                 throw PanelProblems.Validation($"Step {index + 1} needs a running server. Add Start first.");
             running = verb switch { "start" or "restart" or "command" => true, "stop" or "update" => false, _ => running };
         }

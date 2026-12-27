@@ -149,21 +149,28 @@ public sealed partial class SchedulerService
         }
     }
 
-    private async Task SkipMissedAsync(CancellationToken cancellationToken)
+    internal async Task SkipMissedAsync(CancellationToken cancellationToken)
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var now = DateTimeOffset.UtcNow;
+        const string interruptedResult = "Interrupted by panel restart. Inspect operation history.";
         var schedules = await db.Schedules.Where(x => x.IsRunning || x.Enabled && (x.NextRunAt == null || x.NextRunAt <= now)).ToListAsync(cancellationToken);
         foreach (var entity in schedules)
         {
             entity.IsRunning = false;
+            // RunAsync already reserved the next occurrence when it claimed the interrupted run.
+            if (entity.NextRunAt > now || !entity.Enabled)
+            {
+                entity.LastResult = interruptedResult;
+                continue;
+            }
             var timing = Trigger(entity);
             var clean = timing with { ManualOccurrence = null, CatchUp = false };
             entity.TriggerJson = JsonSerializer.Serialize(clean, JsonOptions);
             try
             {
                 var actions = Actions(entity);
-                if (entity.Enabled && entity.NextRunAt <= now && actions.Count > 0 && actions.All(a => a.Action.Equals("Backup", StringComparison.OrdinalIgnoreCase)))
+                if (entity.NextRunAt <= now && actions.Count > 0 && actions.All(a => a.Action.Equals("Backup", StringComparison.OrdinalIgnoreCase)))
                 {
                     entity.LastResult = "One overdue backup will run after downtime.";
                     entity.TriggerJson = JsonSerializer.Serialize(clean with { CatchUp = true }, JsonOptions);
@@ -171,7 +178,7 @@ public sealed partial class SchedulerService
                     continue;
                 }
                 entity.LastResult = "Missed while the panel was offline. Skipped.";
-                entity.NextRunAt = entity.Enabled ? Advance(entity, clean, entity.NextRunAt, now) : null;
+                entity.NextRunAt = Advance(entity, clean, entity.NextRunAt, now);
                 if (entity.NextRunAt is null) entity.Enabled = false;
             }
             catch (PanelException error)
@@ -185,9 +192,8 @@ public sealed partial class SchedulerService
         foreach (var run in interrupted)
         {
             var old = History(run);
-            const string result = "Interrupted by panel restart. Inspect operation history.";
             run.FinishedAt = now;
-            run.Result = JsonSerializer.Serialize(new Progress(result, old.Trigger ?? "Unknown", old.ScheduledFor, old.Steps.Select(s => s.State switch
+            run.Result = JsonSerializer.Serialize(new Progress(interruptedResult, old.Trigger ?? "Unknown", old.ScheduledFor, old.Steps.Select(s => s.State switch
             {
                 "Pending" => s with { State = "Skipped" },
                 "Running" or "Waiting" => s with { State = "Interrupted", FinishedAt = now },
