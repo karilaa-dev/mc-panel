@@ -54,17 +54,8 @@ public sealed partial class ModpackService(
         return await CreateImportAsync(new("Upload", null, null, safeName), async destination =>
         {
             await using var source = file.OpenReadStream();
-            await using var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
-            var buffer = new byte[128 * 1024];
-            long total = 0;
-            int read;
-            while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
-            {
-                total += read;
-                if (total > options.Value.MaxUploadBytes)
-                    throw new PanelException(413, "FILE_TOO_LARGE", "The uploaded modpack exceeds the configured limit.");
-                await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            }
+            await ArchiveIO.CopyToNewFileAsync(source, destination, options.Value.MaxUploadBytes,
+                () => new PanelException(413, "FILE_TOO_LARGE", "The uploaded modpack exceeds the configured limit."), cancellationToken);
         }, cancellationToken);
     }
 

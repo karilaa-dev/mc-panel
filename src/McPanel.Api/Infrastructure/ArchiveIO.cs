@@ -164,6 +164,15 @@ public static class ArchiveIO
         }
     }
 
+    public static async Task<long> CopyToNewFileAsync(
+        Stream source, string path, long limit, Func<Exception> onExceeded, CancellationToken token)
+    {
+        await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
+        var size = await CopyWithLimitAsync(source, output, 0, limit, onExceeded, token);
+        await output.FlushAsync(token);
+        return size;
+    }
+
     public static async Task<long> CopyWithLimitAsync(
         Stream source, Stream destination, long total, long limit, Func<Exception> onExceeded, CancellationToken token)
     {

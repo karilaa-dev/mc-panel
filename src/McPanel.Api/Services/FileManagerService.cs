@@ -112,17 +112,8 @@ public sealed partial class FileManagerService(
         try
         {
             await using var source = file.OpenReadStream();
-            await using var destination = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true);
-            var buffer = new byte[128 * 1024];
-            long total = 0;
-            int read;
-            while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
-            {
-                total += read;
-                if (total > options.Value.MaxUploadBytes) throw new PanelException(413, "FILE_TOO_LARGE", "The uploaded file exceeds the configured limit.");
-                await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            }
-            await destination.FlushAsync(cancellationToken);
+            await ArchiveIO.CopyToNewFileAsync(source, temporary, options.Value.MaxUploadBytes,
+                () => new PanelException(413, "FILE_TOO_LARGE", "The uploaded file exceeds the configured limit."), cancellationToken);
             if (overwrite && (!File.Exists(target) || string.IsNullOrEmpty(expectedRevision) ||
                 (await DescribeAsync(mutation.Root, target, cancellationToken)).Revision != expectedRevision))
                 throw PanelProblems.Conflict("FILE_REVISION_CONFLICT", "The replacement target changed. Review its current version before replacing it.");

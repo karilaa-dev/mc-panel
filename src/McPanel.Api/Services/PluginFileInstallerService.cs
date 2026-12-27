@@ -236,18 +236,7 @@ public sealed class PluginFileInstallerService(
 
     private async Task CopyToStageAsync(Stream source, string staged, CancellationToken cancellationToken)
     {
-        await using var output = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-            128 * 1024, FileOptions.Asynchronous);
-        var buffer = new byte[128 * 1024];
-        long total = 0;
-        int read;
-        while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
-        {
-            total += read;
-            if (total > options.Value.MaxUploadBytes) throw TooLarge();
-            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-        }
-        await output.FlushAsync(cancellationToken);
+        var total = await ArchiveIO.CopyToNewFileAsync(source, staged, options.Value.MaxUploadBytes, TooLarge, cancellationToken);
         if (total == 0) throw PanelProblems.Validation("Choose a non-empty plugin JAR.");
     }
 
