@@ -20,7 +20,8 @@ public sealed partial class BackupService(
     SafePathResolver resolver,
     IOptions<PanelOptions> options,
     InstancePermissionService? permissions = null,
-    ILogger<BackupService>? logger = null)
+    ILogger<BackupService>? logger = null,
+    GateProxyService? gate = null)
 {
     private static readonly JsonSerializerOptions MetadataJsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -353,10 +354,14 @@ public sealed partial class BackupService(
                 "This backup excluded the launch target and uses different server software or Java settings. Select a backup that includes the launch target or matches the current installation.");
         if (backupMetadata?.ModpackName is not null && !restoreModpack)
             targetMetadata = WithoutModpack(targetMetadata);
-        // The port lives in velocity.toml too. When that file is kept live, so is the port it binds, so the
-        // backup's port is neither applied, journaled nor checked for collisions.
-        if (BackupExclusions.Covers(excluded, VelocityToml.FileName))
+        // An excluded listener config stays live, so its old port must not be claimed by the restore.
+        if (targetMetadata.Kind == ServerKind.Velocity && BackupExclusions.Covers(excluded, VelocityToml.FileName))
             targetMetadata = targetMetadata with { VelocityPort = originalMetadata.VelocityPort };
+        if (targetMetadata.Kind == ServerKind.Calcite && BackupExclusions.Covers(excluded, "server.properties"))
+            targetMetadata = targetMetadata with { ListenerPort = server.Port };
+        // A rollback must also undo a port change when the current core does not normally capture its port.
+        if (targetMetadata.RestoredPort is not null && originalMetadata.RestoredPort is null)
+            originalMetadata = originalMetadata with { ListenerPort = server.Port };
         await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);
         var archivePath = Path.Combine(paths.ServerBackups(serverId), backup.FileName);
         if (!File.Exists(archivePath)) throw PanelProblems.NotFound("Backup file");
@@ -381,11 +386,17 @@ public sealed partial class BackupService(
             var launchTarget = ProcessSupervisor.ResolveLaunchTarget(restore.Stage, targetMetadata.LaunchTarget);
             if (!File.Exists(keepLaunchTarget ? liveLaunchTarget : launchTarget))
                 throw new PanelException(400, "OPERATION_FAILED", "The backup does not contain this server's launch target.");
+            // ZIP snapshots store file contents without Unix execute permissions.
+            if (targetMetadata.Kind == ServerKind.Calcite && !keepLaunchTarget)
+                CalciteDistribution.MakeExecutable(restore.Stage);
             // Another server's lock may have claimed the port while the safety backup ran.
             await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);
             restore.Activate();
             if (permissions is not null) await permissions.NormalizeInstanceAsync(serverId, cancellationToken, excluded);
+            var portChanged = targetMetadata.RestoredPort is { } port && port != server.Port;
             targetMetadata.Restore(server);
+            if (portChanged && server.Kind == ServerKind.Calcite && gate is not null)
+                await gate.MarkBackendChangedAsync(db, serverId, cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
             restore.MarkCommitted();
             try { restore.Commit(); }
@@ -429,10 +440,10 @@ public sealed partial class BackupService(
     private static async Task EnsureRestoredPortAvailableAsync(StateDbContext db, ServerEntity server,
         SoftwareActivationService.SoftwareMetadataSnapshot target, CancellationToken cancellationToken)
     {
-        if (target.VelocityPort is not { } port || port == server.Port) return;
+        if (target.RestoredPort is not { } port || port == server.Port) return;
         if (await db.Servers.AnyAsync(x => x.Id != server.Id && x.Port == port, cancellationToken))
             throw PanelProblems.Conflict("PORT_IN_USE",
-                $"The backup's Velocity listener port {port} is now assigned to another server. Free that port, then restore again.");
+                $"The backup's {target.Kind} listener port {port} is now assigned to another server. Free that port, then restore again.");
     }
 
     private static SoftwareActivationService.SoftwareMetadataSnapshot? ReadSoftwareMetadata(BackupEntity backup)
@@ -444,6 +455,8 @@ public sealed partial class BackupService(
                                backup.SoftwareMetadataJson, MetadataJsonOptions)
                            ?? throw new JsonException("The metadata document is empty.");
             if (metadata.VelocityPort is < 1 or > 65535) throw new JsonException("The Velocity listener port is out of range.");
+            if (metadata.ListenerPort is < 1024 or > 65535 || (metadata.ListenerPort.HasValue && metadata.Kind != ServerKind.Calcite))
+                throw new JsonException("Invalid Calcite listener port.");
             return metadata;
         }
         catch (JsonException)

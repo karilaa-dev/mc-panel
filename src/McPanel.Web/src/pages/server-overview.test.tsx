@@ -3,6 +3,7 @@ import { act, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api"
 import type { ServerState, ServerSummaryDto } from "@/lib/contracts"
+import { serverRam } from "@/lib/server-display"
 import { ServerOverviewPage } from "@/pages/overview-page"
 import { makeServer, renderRoute } from "@/test-helpers"
 
@@ -39,6 +40,27 @@ describe("ServerOverviewPage lifecycle controls", () => {
     mockedApi.recentConsole.mockResolvedValue([])
     mockedApi.players.mockResolvedValue([])
     mockedApi.command.mockResolvedValue(undefined)
+  })
+
+  it("shows Calcite's live cgroup limit separately from a change awaiting restart", async () => {
+    const settings = makeServer({
+      state: "Running", kind: "Calcite", memoryMb: 4096, memoryUsedMb: 700, processMemoryLimitMb: 2048,
+      memoryEnforced: true, restartRequired: true,
+    })
+    renderPage("Running", settings)
+    expect(await screen.findByText("Process budget 2048 MiB · Enforced · After restart 4096 MiB")).toBeVisible()
+    expect(screen.getByText("/ 2048 MiB")).toBeInTheDocument()
+    expect(serverRam(settings)).toBe("700 / 2048 MiB")
+  })
+
+  it("does not treat the saved Calcite memory as an observed limit without a live sample", async () => {
+    const settings = makeServer({
+      state: "Running", kind: "Calcite", memoryMb: 4096, memoryUsedMb: 700, memoryEnforced: true,
+    })
+    renderPage("Running", settings)
+    expect(await screen.findByText("Live limit unavailable · Saved limit 4096 MiB")).toBeVisible()
+    expect(screen.queryByText("/ 4096 MiB")).not.toBeInTheDocument()
+    expect(serverRam(settings)).toBe("700 MiB")
   })
 
   it.each<{

@@ -30,7 +30,7 @@ public sealed class ServerExportService(PanelPaths paths, IDbContextFactory<Stat
             if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(stage, (UnixFileMode)448); File.SetUnixFileMode(Path.GetDirectoryName(file)!, (UnixFileMode)448); }
             var backup = await backups.CreateLockedAsync(id, job, "Server export", token, reservedSourceBytes: checked(source + 4 * 1024 * 1024));
             await backups.ExtractForRecoveryAsync(Path.Combine(paths.ServerBackups(id), backup.FileName), Path.Combine(stage, "instance"), token);
-            InstancePermissionService.ProtectExportedSecrets(server.Kind, Path.Combine(stage, "instance"), paths.Instance(id));
+            InstancePermissionService.ApplyExportPermissions(server.Kind, Path.Combine(stage, "instance"), paths.Instance(id));
             if (Directory.Exists(paths.ServerModpack(id))) await ArchiveIO.CopyAsync(paths.ServerModpack(id), Path.Combine(stage, "modpack"), token);
             await File.WriteAllTextAsync(Path.Combine(stage, "server.json"), JsonSerializer.Serialize(server), token);
             await RecoveryArchive.PackAsync(stage, temporary, "server", backup.CreatedAt, token);
@@ -54,6 +54,7 @@ public sealed class ServerExportService(PanelPaths paths, IDbContextFactory<Stat
             if (server.Kind == ServerKind.Gate || server.Id == Guid.Empty) throw new InvalidDataException("Unsupported server export.");
             var launch = ProcessSupervisor.ResolveLaunchTarget(Path.Combine(stage, "instance"), server.LaunchTarget);
             if (!File.Exists(launch)) throw new InvalidDataException("The server launch target is missing.");
+            if (server.Kind == ServerKind.Calcite) CalciteDistribution.ValidatePlatform(Path.Combine(stage, "instance"));
             await SchemaMigration.MigrateAsync(paths.StateDatabase, token);
             await using var db = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={paths.StateDatabase};Pooling=False").Options);
             if (await db.Servers.AnyAsync(x => x.Id == server.Id || x.Port == server.Port || x.Name == server.Name, token))
@@ -63,7 +64,7 @@ public sealed class ServerExportService(PanelPaths paths, IDbContextFactory<Stat
             server.State = ServerState.Stopped; server.ProcessId = null; server.StartedAt = null; server.StartOnBoot = false; server.CrashRecovery = false; server.CrashAttempts = 0;
             server.BackupExclusionsJson = BackupExclusions.Sanitize(server.BackupExclusionsJson);
             BackupDeadlines.ResetForImport(server);
-            InstancePermissionService.ProtectExportedSecrets(server.Kind, Path.Combine(stage, "instance"), instance);
+            InstancePermissionService.ApplyExportPermissions(server.Kind, Path.Combine(stage, "instance"), instance);
             Directory.Move(Path.Combine(stage, "instance"), instance); movedInstance = true;
             if (Directory.Exists(Path.Combine(stage, "modpack"))) { Directory.Move(Path.Combine(stage, "modpack"), modpack); movedModpack = true; }
             db.Servers.Add(server);

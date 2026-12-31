@@ -14,9 +14,16 @@ export const kindDescription = (server: Pick<ServerSummaryDto, "kind" | "version
     ? `${serverKindLabel(server.kind)} · ${server.version}`
     : `${serverKindLabel(server.kind)} · Minecraft ${server.version}`
 
+export function processLimitMb(server: ServerSummaryDto) {
+  if (server.kind === "Gate") return server.memoryMb
+  if (server.kind === "Calcite" && server.memoryEnforced && server.runtimeMetricsKnown !== false)
+    return server.processMemoryLimitMb
+}
+
 export function serverRam(server: ServerSummaryDto) {
   if (server.runtimeMetricsKnown === false) return server.state === "Running" ? "Unavailable" : "—"
   const usedMiB = server.memoryUsedMb.toFixed(0)
-  if (server.kind === "Gate") return `${usedMiB} / ${server.memoryMb} MiB`
+  const limit = processLimitMb(server)
+  if (limit != null) return `${usedMiB} / ${limit} MiB`
   return server.memoryUsedMb < 1024 ? `${usedMiB} MiB` : gib(server.memoryUsedMb)
 }

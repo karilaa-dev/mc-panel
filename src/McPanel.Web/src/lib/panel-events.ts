@@ -8,6 +8,8 @@ type MeterUpdate = Pick<
   | "state"
   | "cpuPercent"
   | "memoryUsedMb"
+  | "processMemoryLimitMb"
+  | "memoryEnforced"
   | "playerCount"
   | "uptimeSeconds"
   | "playerCountKnown"

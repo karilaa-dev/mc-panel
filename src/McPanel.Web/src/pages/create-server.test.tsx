@@ -62,6 +62,29 @@ describe("CreateServerPage", () => {
     })
   })
 
+  it("creates Calcite with an explicit stable build, a process limit and the Minecraft EULA without Java", async () => {
+    mockedApi.java.mockResolvedValue([])
+    mockedApi.catalog.mockResolvedValue(makeCatalog({
+      calcite: ["26.4.1"],
+      calciteBuilds: { "26.4.1": [{ id: "v1.0.2", channel: "Stable", experimental: false }] },
+    }))
+    const user = userEvent.setup()
+    renderPage()
+    await user.click(screen.getByRole("button", { name: "Calcite" }))
+    await user.click(screen.getByRole("button", { name: /continue/i }))
+    expect(await screen.findByRole("combobox", { name: "Calcite build" })).toHaveTextContent("v1.0.2")
+    await user.click(screen.getByRole("button", { name: /continue/i }))
+    expect(await screen.findByText("Process memory limit: 4.0 GiB")).toBeInTheDocument()
+    expect(screen.queryByText("Java runtime")).not.toBeInTheDocument()
+    await user.click(screen.getByRole("button", { name: /continue/i }))
+    expect(screen.getByText("Native Linux executable")).toBeVisible()
+    await user.click(screen.getByRole("checkbox", { name: /I accept the Minecraft EULA/i }))
+    await user.click(screen.getByRole("button", { name: "Create server" }))
+    await waitFor(() => expect(mockedApi.createServer).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "Calcite", version: "26.4.1", build: "v1.0.2", javaRuntimeId: "", memoryMb: 4096, eulaAccepted: true,
+    })))
+  })
+
   it("creates Gate through the normal server flow without Minecraft-only fields", async () => {
     const user = userEvent.setup()
     renderPage()

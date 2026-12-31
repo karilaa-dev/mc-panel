@@ -16,7 +16,7 @@ namespace McPanel.Api.Services;
 public sealed record ServerRuntimeMetrics(
     double CpuPercent, double MemoryUsedMb, double MemoryPeakMb, double SwapUsedMb,
     double AnonymousMemoryMb, double FileMemoryMb, double KernelMemoryMb, double SocketMemoryMb,
-    bool MemoryEnforced, long UptimeSeconds, bool Available = true, DateTimeOffset? SampleTime = null);
+    bool MemoryEnforced, long UptimeSeconds, bool Available = true, DateTimeOffset? SampleTime = null, int? ProcessMemoryLimitMb = null);
 
 public interface IServerProcessStatus
 {
@@ -191,13 +191,19 @@ public sealed class ProcessSupervisor(
             await StartPersistentGateLockedAsync(server, db, recovery, cancellationToken);
             return;
         }
-        var (javaPath, _, instance) = await ValidateJavaLaunchAsync(db, server, cancellationToken);
+        if (server.Kind == ServerKind.Calcite &&
+            (await persistentRuntime.CapabilitiesAsync(cancellationToken))?.Features.Contains("calcite") != true)
+            throw PanelProblems.Conflict("RUNTIME_UPGRADE_REQUIRED",
+                "The active runtime predates Calcite support. Restart the updated runtime when all servers are stopped.");
+        var (executable, _, instance) = await ValidateLaunchAsync(db, server, cancellationToken);
         await _memoryAdmission.WaitAsync(cancellationToken);
         try
         {
             EnsurePortAvailable(server.Port);
-            var startInfo = BuildStartInfo(server, javaPath, instance);
-            var launch = new RuntimeLaunchRequest(id, javaPath, instance, startInfo.ArgumentList.ToList(), server.MemoryMb, options.Value.GracefulStopSeconds, CrashRecovery: server.CrashRecovery, GamePort: server.Port);
+            var startInfo = BuildStartInfo(server, executable, instance);
+            var launch = new RuntimeLaunchRequest(id, executable, instance, startInfo.ArgumentList.ToList(), server.MemoryMb, options.Value.GracefulStopSeconds,
+                server.Kind == ServerKind.Calcite ? RuntimeWorkloadKind.Calcite : RuntimeWorkloadKind.Minecraft,
+                CrashRecovery: server.CrashRecovery, GamePort: server.Port);
             await DispatchPersistentStartAsync(db, server, launch, recovery, cancellationToken);
         }
         finally { _memoryAdmission.Release(); }
@@ -250,18 +256,24 @@ public sealed class ProcessSupervisor(
         _runtimeStates[server.Id] = snapshot.State;
     }
 
-    private async Task<(string JavaPath, int Major, string Instance)> ValidateJavaLaunchAsync(
+    private async Task<(string Executable, int Major, string Instance)> ValidateLaunchAsync(
         StateDbContext db, ServerEntity server, CancellationToken cancellationToken)
     {
         if (server.MemoryMb < PanelOptions.MinimumServerMemoryMb)
             throw new PanelException(409, "MEMORY_LIMIT_TOO_LOW", "The configured server memory is below the supported minimum.",
-                $"Select at least {PanelOptions.MinimumServerMemoryMb} MiB for the Java heap.");
+                $"Select at least {PanelOptions.MinimumServerMemoryMb} MiB for the server.");
+        var instance = paths.Instance(server.Id);
+        if (server.Kind == ServerKind.Calcite)
+        {
+            if (server.LaunchMode != LaunchMode.Native || server.LaunchTarget != CalciteDistribution.LaunchTarget)
+                throw PanelProblems.Conflict("UPDATE_TARGET_INVALID", "Review the Calcite launcher in Runtime.");
+            return (CalciteDistribution.Executable(instance), 0, instance);
+        }
         var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == server.JavaRuntimeId, cancellationToken)
             ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
         var probed = await javaDiscovery.ProbeAsync(runtime.Path, runtime.IsCustom, cancellationToken);
         var required = MinecraftJavaVersion.Required(server.Kind, server.Version, server.RequiredJavaMajor);
         MinecraftJavaVersion.RequireCompatible(server.Kind, server.Version, required, probed.Major);
-        var instance = paths.Instance(server.Id);
         var launchTarget = ResolveLaunchTarget(instance, server.LaunchTarget);
         if (!File.Exists(launchTarget)) throw new PanelException(409, "OPERATION_FAILED", "The server launch target is missing.");
         return (runtime.Path, probed.Major, instance);
@@ -483,7 +495,7 @@ public sealed class ProcessSupervisor(
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         ServerLifecycle.RequireStartable(server, _processes.ContainsKey(id));
-        var (javaPath, javaMajor, instance) = await ValidateJavaLaunchAsync(db, server, cancellationToken);
+        var (executable, javaMajor, instance) = await ValidateLaunchAsync(db, server, cancellationToken);
         await _memoryAdmission.WaitAsync(cancellationToken);
         Process process;
         ManagedProcess managedProcess;
@@ -491,8 +503,8 @@ public sealed class ProcessSupervisor(
         try
         {
             EnsurePortAvailable(server.Port);
-            workload = cgroups.Create(id, null);
-            var start = cgroups.Wrap(BuildStartInfo(server, javaPath, instance), workload);
+            workload = cgroups.Create(id, server.Kind == ServerKind.Calcite ? server.MemoryMb : null);
+            var start = cgroups.Wrap(BuildStartInfo(server, executable, instance), workload);
             ServerLifecycle.BeginStart(server, recovery);
             await db.SaveChangesAsync(cancellationToken);
             await PublishStateAsync(server, cancellationToken);
@@ -501,7 +513,7 @@ public sealed class ProcessSupervisor(
             {
                 cgroups.Remove(workload);
                 ServerLifecycle.StartFailed(server); await db.SaveChangesAsync(cancellationToken);
-                throw new PanelException(500, "OPERATION_FAILED", "Java could not start.", exception.Message);
+                throw new PanelException(500, "OPERATION_FAILED", "The server process could not start.", exception.Message);
             }
             managedProcess = new ManagedProcess(process, DateTimeOffset.UtcNow, workload, cgroups.Read(workload)?.OomKillCount ?? 0);
             if (!_processes.TryAdd(id, managedProcess))
@@ -527,7 +539,9 @@ public sealed class ProcessSupervisor(
             throw;
         }
         finally { _memoryAdmission.Release(); }
-        try { await console.AppendAsync(id, "system", $"Started Java process {process.Id} using Java {javaMajor}.", cancellationToken); }
+        var startMessage = server.Kind == ServerKind.Calcite
+            ? $"Started Calcite process {process.Id}." : $"Started Java process {process.Id} using Java {javaMajor}.";
+        try { await console.AppendAsync(id, "system", startMessage, cancellationToken); }
         catch (Exception exception) { logger.LogWarning(exception, "Could not persist start message for {ServerId}", id); }
         await PublishStateAsync(server, cancellationToken);
         return new StartAttempt(readinessCursor, managedProcess);
@@ -536,12 +550,12 @@ public sealed class ProcessSupervisor(
     private async Task CompleteStartAsync(Guid id, StartAttempt attempt, CancellationToken cancellationToken)
     {
         if (!_processes.TryGetValue(id, out var managed) || !ReferenceEquals(managed, attempt.Managed))
-            throw new PanelException(500, "OPERATION_FAILED", "The Java process exited during startup.");
+            throw new PanelException(500, "OPERATION_FAILED", "The server process exited during startup.");
         var readyTask = console.WaitForAsync(id, attempt.ReadinessCursor,
             line => line.Text.Contains("Done (", StringComparison.OrdinalIgnoreCase) || line.Text.Contains("For help, type", StringComparison.OrdinalIgnoreCase),
             TimeSpan.FromSeconds(options.Value.StartupTimeoutSeconds), cancellationToken);
         var first = await Task.WhenAny(readyTask, managed.Exit.Task);
-        if (first == managed.Exit.Task) throw new PanelException(500, "OPERATION_FAILED", "The Java process exited before Minecraft became ready.");
+        if (first == managed.Exit.Task) throw new PanelException(500, "OPERATION_FAILED", "The server process exited before Minecraft became ready.");
         var ready = await readyTask;
         cancellationToken.ThrowIfCancellationRequested();
         if (!ready)
@@ -655,7 +669,7 @@ public sealed class ProcessSupervisor(
             return snapshot is null ? new(0, 0, 0, 0, 0, 0, 0, 0, false, 0, Available: false) : new(snapshot.CpuPercent, snapshot.MemoryUsedMb, snapshot.MemoryPeakMb, snapshot.SwapUsedMb,
                 snapshot.AnonymousMemoryMb, snapshot.FileMemoryMb, snapshot.KernelMemoryMb, snapshot.SocketMemoryMb, snapshot.MemoryEnforced, snapshot.UptimeSeconds,
                 snapshot.MetricsAvailable && PersistentRuntimeClient.IsActive(snapshot.State) &&
-                DateTimeOffset.UtcNow - snapshot.UpdatedAt < TimeSpan.FromSeconds(15), snapshot.UpdatedAt);
+                DateTimeOffset.UtcNow - snapshot.UpdatedAt < TimeSpan.FromSeconds(15), snapshot.UpdatedAt, snapshot.ProcessMemoryLimitMb);
         }
         if (!_processes.TryGetValue(id, out var managed)) return new(0, 0, 0, 0, 0, 0, 0, 0, false, 0, Available: false);
         try
@@ -792,15 +806,21 @@ public sealed class ProcessSupervisor(
 
     // The Aikar preset tunes a Minecraft server's world workload. Velocity is a proxy, so a
     // flag stored before proxies hid the option is ignored rather than applied at launch.
-    internal static bool UsesAikarFlags(ServerEntity server) => server.UseAikarFlags && server.Kind != ServerKind.Velocity;
+    internal static bool UsesAikarFlags(ServerEntity server) => server.UseAikarFlags && server.Kind is not (ServerKind.Velocity or ServerKind.Calcite);
 
-    internal static ProcessStartInfo BuildStartInfo(ServerEntity server, string javaPath, string instance)
+    internal static ProcessStartInfo BuildStartInfo(ServerEntity server, string executable, string instance)
     {
         var start = new ProcessStartInfo
         {
-            FileName = javaPath, WorkingDirectory = instance, UseShellExecute = false,
+            FileName = executable, WorkingDirectory = instance, UseShellExecute = false,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
         };
+        ClearJavaInjection(start);
+        if (server.Kind == ServerKind.Calcite)
+        {
+            foreach (var argument in CalciteDistribution.Arguments(server.Port)) start.ArgumentList.Add(argument);
+            return start;
+        }
         start.ArgumentList.Add($"-Xms{server.MemoryMb}M");
         start.ArgumentList.Add($"-Xmx{server.MemoryMb}M");
         if (UsesAikarFlags(server))
@@ -816,7 +836,6 @@ public sealed class ProcessSupervisor(
             start.ArgumentList.Add(server.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         else start.ArgumentList.Add("nogui");
-        ClearJavaInjection(start);
         return start;
     }
 
@@ -910,7 +929,7 @@ internal sealed class ProcessMetricSampler(DateTimeOffset startedAt, TimeSpan in
                     (memory?.KernelBytes ?? 0) / 1024d / 1024d,
                     (memory?.SocketBytes ?? 0) / 1024d / 1024d,
                     cgroup?.MemoryEnforced == true,
-                    Math.Max(0, (long)(now - _startedAt).TotalSeconds), SampleTime: now));
+                    Math.Max(0, (long)(now - _startedAt).TotalSeconds), SampleTime: now, ProcessMemoryLimitMb: memory?.LimitMb));
             }
         }
         catch

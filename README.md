@@ -1,15 +1,16 @@
 # MC Panel
 
 MC Panel manages Minecraft servers from a web browser. It supports Vanilla,
-Paper, Fabric, Forge, NeoForge, custom executable JARs, Modrinth packs, and PaperMC Velocity and Minekube Gate proxies. The
-panel handles installs, Java selection, console access, files, players,
-backups, schedules, mods, and plugins.
+Paper, Calcite, Fabric, Forge, NeoForge, custom executable JARs, Modrinth packs,
+and PaperMC Velocity and Minekube Gate proxies. The panel handles installs,
+Java selection, console access, files, players, backups, schedules, mods,
+and plugins.
 
 For proxy setup, see [Velocity proxies](deploy/VELOCITY.md) and [Gate setup](deploy/GATE.md).
 
-It runs Java processes directly under systemd. Docker is not required. MC
-Panel finds Java runtimes already installed on the host but does not install
-Java itself.
+It runs Java and native processes directly under systemd. Docker is not
+required. MC Panel finds Java runtimes already installed on the host but
+does not install Java itself.
 
 > MC Panel is for a trusted private network. Its built-in web server uses
 > HTTP. Do not expose the panel port to the Internet. Read
@@ -21,7 +22,7 @@ Java itself.
 - An x86-64 or ARM64 processor
 - `curl`, GNU `tar`, and `sha256sum`
 - Root access, or a regular account with `sudo` access
-- A 64-bit Java runtime supported by each Minecraft version you plan to run
+- A compatible 64-bit Java runtime for Java-based servers and Velocity
 
 The default installer downloads a self-contained application from GitHub. The
 .NET 10 SDK and Node.js are needed only for source builds. Use Node.js 26
@@ -83,6 +84,39 @@ When creating a server, choose `Regular server` or `Proxy`. Regular servers can
 use verified official software, a Modrinth pack, or an uploaded executable
 Custom JAR. Open **Runtime** on a stopped server to change its core, Minecraft
 version, loader, build, Java runtime or launch JAR.
+
+## Calcite
+
+Choose **Regular server → Official server core → Calcite**. Select a Minecraft
+version and a stable build, or enable **Show experimental versions** for
+nightlies. Accept the Minecraft EULA during creation. The panel selects the
+Linux x86-64 or ARM64 archive, verifies its SHA-256 checksum, and installs
+the executable and companion files under `calcite-bin/`. Calcite needs
+libcurl and CA certificates on the host. It can fetch game data from Mojang
+on first start. See [Calcite setup](https://calcitemc.com/docs/start).
+
+Calcite runs without Java. On a managed installation, its memory slider
+limits the whole process through cgroup v2. If you change the limit while
+Calcite is running, **Overview** shows the live limit and the value that
+will apply after restart. **Update** stays on the same
+Minecraft version and release channel. MC Panel handles crash recovery and
+updates by default. Use **Server properties** for Minecraft settings and
+**Files** for `calcite.properties` and Calcite plugins.
+If the panel was upgraded while other servers were running, Calcite can
+start once the updated runtime takes over after those servers stop.
+
+Back up the world before switching an existing stopped server to Calcite
+in **Runtime**. Calcite uses Calx and WebAssembly plugins. Java mods and
+Bukkit plugins stay on disk but do not load. For a proxy backend, see
+[Calcite’s modern Velocity forwarding guide](https://calcitemc.com/docs/proxies).
+The standalone `import-server` wizard handles Java installations only.
+
+Restoring a Calcite backup restores the listener port unless you excluded
+`server.properties`. When moving an instance between hosts, keep
+`calcite-bin/` intact. The importer checks `calcite-bin/archive-name` and
+rejects builds that cannot run on the destination CPU. To move between
+x86-64 and ARM64, install the same Calcite version on the new host and
+copy the world and settings while both servers are stopped.
 
 ## Day-to-day operations
 
@@ -275,10 +309,11 @@ and off-host replication need separate integration checks.
 
 ### Minecraft memory
 
-The RAM slider sets the initial and maximum Java heap. For example, 4096 MiB
-sets `-Xms4096M -Xmx4096M`. Native allocations and filesystem cache can
-raise total memory use above this value. **Server RAM** excludes inactive
-file cache when cgroup accounting is available. Gate also displays its process limit.
+For Java servers, the RAM slider sets the initial and maximum heap. For
+example, 4096 MiB sets `-Xms4096M -Xmx4096M`. Native allocations and
+filesystem cache can raise total memory use above this value. **Server RAM**
+excludes inactive file cache when cgroup accounting is available. Gate and
+Calcite also display their process limits.
 After an update the metric changes when the runtime restarts, once all workloads stop.
 
 Updating from the previous memory policy requires stopping running workloads

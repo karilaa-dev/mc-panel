@@ -54,6 +54,39 @@ describe("Runtime server core settings", () => {
     mockedApi.job.mockResolvedValue({ id: "change-job", type: "ChangeSoftware", state: "Completed", progress: 100, serverId: "server-1" })
   })
 
+  it("offers native runtime settings and Calcite builds when Java discovery fails", async () => {
+    mockedApi.server.mockResolvedValue(makeServer({ kind: "Calcite", version: "26.4.1", javaRuntimeId: "" }))
+    mockedApi.java.mockRejectedValue(new Error("Java discovery failed"))
+    mockedApi.runtime.mockResolvedValue({
+      initialMemoryMb: 4096, maximumMemoryMb: 4096, totalMemoryMb: 4096, javaRuntimeId: "",
+      jvmArguments: "", useAikarFlags: false, startOnBoot: false, crashRecovery: true,
+      launchArguments: ["--nogui", "--port", "25565"],
+    })
+    mockedApi.software.mockResolvedValue({
+      revision: "native", kind: "Calcite", version: "26.4.1", build: "v1.0.1", loaderVersion: null, installerVersion: null,
+      launchMode: "Native", launchTarget: "calcite-bin/calcite", javaRuntimeId: "", requiredJavaMajor: 0,
+      isExperimental: false, jarCandidates: [],
+    })
+    mockedApi.catalog.mockResolvedValue(makeCatalog({
+      calcite: ["26.4.1"],
+      calciteBuilds: { "26.4.1": [{ id: "v1.0.2", channel: "Stable", experimental: false }] },
+    }))
+    const user = userEvent.setup()
+    renderPage()
+    expect(await screen.findByText("Process memory limit: 4.0 GiB")).toBeVisible()
+    expect(screen.queryByText("Java runtime")).not.toBeInTheDocument()
+    expect(screen.queryByText("Additional JVM arguments")).not.toBeInTheDocument()
+    expect(screen.queryByText("Use Aikar flags")).not.toBeInTheDocument()
+    expect(screen.getByText("--nogui --port 25565")).toBeInTheDocument()
+    const review = await screen.findByRole("button", { name: "Review server core change" })
+    await waitFor(() => expect(review).toBeEnabled())
+    await user.click(review)
+    await user.click(await screen.findByRole("button", { name: "Change server core" }))
+    await waitFor(() => expect(mockedApi.changeSoftware).toHaveBeenCalledWith("server-1", expect.objectContaining({
+      kind: "Calcite", version: "26.4.1", javaRuntimeId: "", build: "v1.0.2", createBackup: true,
+    })))
+  })
+
   it("defaults to a backup and confirms the exact official change", async () => {
     const user = userEvent.setup()
     renderPage()

@@ -32,13 +32,13 @@ public sealed record ServerSummaryDto(
     string? RecoveryReason = null, int RequiredJavaMajor = 0, string? LaunchTarget = null,
     string? InheritedAddress = null, string? JavaRuntimeId = null,
     Guid? ActiveJobId = null, string? ActiveAction = null, bool RuntimeMetricsKnown = true,
-    DateTimeOffset? RuntimeSampleTime = null, DateTimeOffset? PlayerSampleTime = null);
+    DateTimeOffset? RuntimeSampleTime = null, DateTimeOffset? PlayerSampleTime = null, int? ProcessMemoryLimitMb = null);
 
 public sealed record CreateServerRequest(
     [property: Required, StringLength(48, MinimumLength = 2)] string Name,
     ServerKind Kind,
     [property: Required, StringLength(64)] string Version,
-    [property: Required] string JavaRuntimeId,
+    string? JavaRuntimeId,
     [property: Range(PanelOptions.MinimumServerMemoryMb, 1_048_576)] int MemoryMb,
     [property: Range(1024, 65535)] int Port,
     bool EulaAccepted,
@@ -61,7 +61,7 @@ public sealed record ServerSoftwareDto(
 public sealed record ChangeServerSoftwareRequest(
     ServerKind Kind,
     [property: Required, StringLength(64)] string Version,
-    [property: Required] string JavaRuntimeId,
+    string? JavaRuntimeId,
     bool IncludeExperimental = false,
     bool CreateBackup = true,
     string? Build = null,
@@ -252,7 +252,9 @@ public sealed record CatalogDto(
     DateTimeOffset FetchedAt,
     IReadOnlyList<string>? Velocity = null,
     IReadOnlyDictionary<string, IReadOnlyList<PaperBuildDto>>? VelocityBuilds = null,
-    IReadOnlyDictionary<string, int>? VelocityJava = null);
+    IReadOnlyDictionary<string, int>? VelocityJava = null,
+    IReadOnlyList<string>? Calcite = null,
+    IReadOnlyDictionary<string, IReadOnlyList<PaperBuildDto>>? CalciteBuilds = null);
 
 public sealed record VelocityBackendDto(string Name, string Address, Guid? ServerId, string? ServerName);
 public sealed record VelocityBackendWriteDto(string Name, string Address);

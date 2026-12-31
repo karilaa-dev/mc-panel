@@ -52,7 +52,7 @@ internal sealed partial class RuntimeEngine
 
     public RuntimeCapabilities Capabilities() => new(RuntimeWire.Version, Data.SchemaMigration.ConsoleVersion,
         Infrastructure.RecoveryArchive.Version,
-        ["save-leases", "runtime-recovery", "bounded-logging", "health", "gate-feature-memory", "minecraft-heap-only"]);
+        ["save-leases", "runtime-recovery", "bounded-logging", "health", "gate-feature-memory", "minecraft-heap-only", "calcite"]);
 
     private Task QueueLogAsync(Guid id, string stream, string text, CancellationToken _)
     {
@@ -104,7 +104,7 @@ internal sealed partial class RuntimeEngine
         lock (_admissionGate)
         {
             var reserved = _memoryReservations.Where(x => x.Key != launch.ServerId).Sum(x => (long)x.Value);
-            if (launch.WorkloadKind == RuntimeWorkloadKind.Gate && (reserved + launch.MemoryLimitMb) * 1024L * 1024 > HostMetricsService.ReadMemory().Total * Settings.MemoryAllocationFraction)
+            if (launch.WorkloadKind is RuntimeWorkloadKind.Gate or RuntimeWorkloadKind.Calcite && (reserved + launch.MemoryLimitMb) * 1024L * 1024 > HostMetricsService.ReadMemory().Total * Settings.MemoryAllocationFraction)
                 throw new InvalidOperationException("Starting this workload would exceed the host memory allocation limit.");
             _memoryReservations[launch.ServerId] = launch.MemoryLimitMb;
         }
@@ -118,7 +118,7 @@ internal sealed partial class RuntimeEngine
         try
         {
             if (_leases.ContainsKey(id)) throw new InvalidOperationException("A save suspension already exists for this server.");
-            if (!_active.TryGetValue(id, out var managed) || managed.WorkloadKind != RuntimeWorkloadKind.Minecraft || managed.StopRequested)
+            if (!_active.TryGetValue(id, out var managed) || managed.WorkloadKind is not (RuntimeWorkloadKind.Minecraft or RuntimeWorkloadKind.Calcite) || managed.StopRequested)
                 throw new InvalidOperationException("Minecraft must be running to suspend saves.");
             var lease = new RuntimeSaveLease(id, Guid.NewGuid(), DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(Settings.BackupLeaseSeconds, 1, 120)));
             await PersistLeaseAsync(lease, token);

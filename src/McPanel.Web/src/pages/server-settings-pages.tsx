@@ -743,16 +743,17 @@ export function RuntimeSettingsPage() {
   const runtime = useQuery({ queryKey: ["runtime", serverId], queryFn: ({ signal }) => api.runtime(serverId, signal) })
   const java = useQuery({ queryKey: ["java"], queryFn: api.java })
   const system = useQuery({ queryKey: ["system-info"], queryFn: api.systemInfo })
-  const queries = [server, runtime, java, system]
+  const calcite = server.data?.kind === "Calcite"
+  const queries = calcite ? [server, runtime, system] : [server, runtime, java, system]
   const feedback = (
     <>
       <QueryFeedback query={server} title="Server state unavailable" />
       <QueryFeedback query={runtime} title="Runtime settings unavailable" />
-      <QueryFeedback query={java} title="Java registrations unavailable" />
+      {!calcite && <QueryFeedback query={java} title="Java registrations unavailable" />}
       <QueryFeedback query={system} title="Host capacity unavailable" />
     </>
   )
-  if (!runtime.data || !system.data || !server.data || !java.data)
+  if (!runtime.data || !system.data || !server.data || (!calcite && !java.data))
     return (
       <Page title="Runtime">
         {feedback}
@@ -764,7 +765,7 @@ export function RuntimeSettingsPage() {
       key={serverId}
       server={server.data}
       initial={runtime.data}
-      java={java.data}
+      java={java.data ?? []}
       memoryLimitMb={Math.max(runtime.data.maximumMemoryMb, memoryLimitMb(system.data.memoryAllocationLimitBytes))}
       stale={queries.some((q) => q.isError)}
       feedback={feedback}
@@ -790,13 +791,14 @@ function RuntimeSettingsEditor({
   const queryClient = useQueryClient()
   const { id: serverId, state: serverState, kind: serverKind } = server
   const velocity = serverKind === "Velocity"
+  const calcite = serverKind === "Calcite"
   const heap = clampMemoryMb(initial.maximumMemoryMb, memoryLimitMb, MEMORY_MIN_MB)
   const normalized = {
     ...initial,
     totalMemoryMb: heap,
     maximumMemoryMb: heap,
     initialMemoryMb: heap,
-    useAikarFlags: velocity ? false : initial.useAikarFlags,
+    useAikarFlags: velocity || calcite ? false : initial.useAikarFlags,
   }
   const key = `runtime/${serverId}`
   const restored = useExpiredDraft(key)?.runtime
@@ -812,9 +814,9 @@ function RuntimeSettingsEditor({
     initial.initialMemoryMb !== heap
   const minimum = server.requiredJavaMajor || recommendedJavaMajor(server.version, server.kind)
   const compatible = compatibleJavaRuntimes(java, serverKind, minimum)
-  const validJava = compatible.some((runtime) => runtime.id === form.javaRuntimeId)
+  const validJava = calcite || compatible.some((runtime) => runtime.id === form.javaRuntimeId)
   const preset = form.useAikarFlags ? (initial.presetArguments ?? []) : []
-  const launchArgs = [
+  const launchArgs = calcite ? (initial.launchArguments ?? []) : [
     `-Xms${form.maximumMemoryMb}M`,
     `-Xmx${form.maximumMemoryMb}M`,
     ...preset,
@@ -823,7 +825,7 @@ function RuntimeSettingsEditor({
   ].filter(Boolean)
   const restartChanges = [
     form.javaRuntimeId !== initial.javaRuntimeId && "Java runtime",
-    form.maximumMemoryMb !== initial.maximumMemoryMb && "heap",
+    form.maximumMemoryMb !== initial.maximumMemoryMb && (calcite ? "process memory limit" : "heap"),
     form.jvmArguments !== initial.jvmArguments && "JVM arguments",
     form.useAikarFlags !== initial.useAikarFlags && "preset",
   ].filter(Boolean)
@@ -867,7 +869,7 @@ function RuntimeSettingsEditor({
     <Page
       title="Runtime"
       description={
-        velocity
+        calcite ? "Server core, process memory limit, and startup behavior." : velocity
           ? "Velocity version, Java, heap, startup behavior and JVM arguments."
           : "Server core, Java, heap size, startup behavior, and JVM arguments."
       }
@@ -904,8 +906,7 @@ function RuntimeSettingsEditor({
       {draft.dirty && <DraftGuard />}
       {restored && draft.dirty && (
         <p role="status" className="text-sm text-kumo-subtle">
-          Restored runtime choices after sign-in. Review these settings before saving. Unsaved JVM arguments were
-          cleared.
+          Restored runtime choices after sign-in. Review these settings before saving.{!calcite && " Unsaved JVM arguments were cleared."}
         </p>
       )}
       {draft.stale && (
@@ -920,60 +921,65 @@ function RuntimeSettingsEditor({
           action={<Button onClick={draft.reapply}>Keep my changes</Button>}
         />
       )}
-      <Section title="Java and memory">
-        <Select
-          label="Java runtime"
-          className="w-full"
-          disabled={save.isPending}
-          items={compatible.map((runtime) => ({
-            value: runtime.id,
-            label: `Java ${runtime.major} · ${runtime.vendor}`,
-          }))}
-          placeholder="Select a compatible runtime"
-          value={validJava ? form.javaRuntimeId : ""}
-          onValueChange={(value) => value && update("javaRuntimeId", String(value))}
-        />
-        <div className="text-sm text-kumo-subtle">
-          {!validJava && (
-            <p role="alert" className="text-kumo-danger">
-              Configured Java is missing, unavailable or incompatible.
-            </p>
-          )}
-          {serverKind} {server.version} requires Java {minimum}
-          {serverKind === "Forge" && minimum === 8 ? " exactly" : " or newer"}.{" "}
-          <Link to="/java" className="text-kumo-link underline">
-            Verify or rescan Java
-          </Link>
-          {compatible.length !== java.length && (
-            <details>
-              <summary className="cursor-pointer">Unavailable choices ({java.length - compatible.length})</summary>
-              {java
-                .filter((r) => !compatible.includes(r))
-                .map((r) => (
-                  <p className="wrap-anywhere" key={r.id}>
-                    {r.path} · Java {r.major} ·{" "}
-                    {r.available === false ? "Executable unavailable" : "Incompatible version"}
-                  </p>
-                ))}
-            </details>
-          )}
-        </div>
+      <Section title={calcite ? "Memory" : "Java and memory"}>
+        {!calcite && (
+          <>
+            <Select
+              label="Java runtime"
+              className="w-full"
+              disabled={save.isPending}
+              items={compatible.map((runtime) => ({
+                value: runtime.id,
+                label: `Java ${runtime.major} · ${runtime.vendor}`,
+              }))}
+              placeholder="Select a compatible runtime"
+              value={validJava ? form.javaRuntimeId : ""}
+              onValueChange={(value) => value && update("javaRuntimeId", String(value))}
+            />
+            <div className="text-sm text-kumo-subtle">
+              {!validJava && (
+                <p role="alert" className="text-kumo-danger">
+                  Configured Java is missing, unavailable or incompatible.
+                </p>
+              )}
+              {serverKind} {server.version} requires Java {minimum}
+              {serverKind === "Forge" && minimum === 8 ? " exactly" : " or newer"}.{" "}
+              <Link to="/java" className="text-kumo-link underline">
+                Verify or rescan Java
+              </Link>
+              {compatible.length !== java.length && (
+                <details>
+                  <summary className="cursor-pointer">Unavailable choices ({java.length - compatible.length})</summary>
+                  {java
+                    .filter((r) => !compatible.includes(r))
+                    .map((r) => (
+                      <p className="wrap-anywhere" key={r.id}>
+                        {r.path} · Java {r.major} ·{" "}
+                        {r.available === false ? "Executable unavailable" : "Incompatible version"}
+                      </p>
+                    ))}
+                </details>
+              )}
+            </div>
+          </>
+        )}
         <MemoryField
+          label={calcite ? "Process memory limit" : undefined}
           disabled={save.isPending}
           valueMb={form.maximumMemoryMb}
           limitMb={memoryLimitMb}
           onChange={changeMemory}
-          description="Java can use additional memory outside the heap."
+          description={calcite ? "This limit covers the entire native process, including plugins." : "Java can use additional memory outside the heap."}
         />
       </Section>
       <Section
-        title="Startup and JVM"
+        title={calcite ? "Startup" : "Startup and JVM"}
         description={
           velocity ? "How the proxy process starts and recovers." : "How the server process starts and recovers."
         }
       >
         <div className="flex flex-col gap-5">
-          {!velocity && (
+          {!velocity && !calcite && (
             <SwitchField
               disabled={save.isPending}
               id="aikar-flags"
@@ -999,31 +1005,33 @@ function RuntimeSettingsEditor({
             checked={form.crashRecovery}
             onCheckedChange={(checked) => update("crashRecovery", checked)}
           />
-          <InputArea
-            disabled={save.isPending}
-            label="Additional JVM arguments"
-            className="font-mono text-sm"
-            rows={3}
-            maxLength={2048}
-            value={form.jvmArguments}
-            onChange={(event) => update("jvmArguments", event.target.value)}
-            description={
-              velocity
-                ? "Custom arguments follow the heap flags. -jar, Xms/Xmx and control characters are rejected."
-                : "Custom arguments follow the Aikar preset. -jar, Xms/Xmx, and control characters are rejected."
-            }
-          />
+          {!calcite && (
+            <InputArea
+              disabled={save.isPending}
+              label="Additional JVM arguments"
+              className="font-mono text-sm"
+              rows={3}
+              maxLength={2048}
+              value={form.jvmArguments}
+              onChange={(event) => update("jvmArguments", event.target.value)}
+              description={
+                velocity
+                  ? "Custom arguments follow the heap flags. -jar, Xms/Xmx and control characters are rejected."
+                  : "Custom arguments follow the Aikar preset. -jar, Xms/Xmx, and control characters are rejected."
+              }
+            />
+          )}
         </div>
       </Section>
       <Section
         title="Next start"
-        description="Heap limits are separate from total process memory. Native memory and other processes also use host RAM."
+        description={calcite ? "The managed runtime applies the process memory limit on startup." : "Heap limits are separate from total process memory. Native memory and other processes also use host RAM."}
       >
         <DetailList
           className="grid-cols-1 @xl/section:grid-cols-3"
           items={[
-            { label: "Saved heap", value: gib(initial.maximumMemoryMb) },
-            { label: "Proposed heap", value: gib(form.maximumMemoryMb) },
+            { label: calcite ? "Saved limit" : "Saved heap", value: gib(initial.maximumMemoryMb) },
+            { label: calcite ? "Proposed limit" : "Proposed heap", value: gib(form.maximumMemoryMb) },
             { label: "Observed process", value: serverState === "Running" ? serverRam(server) : "Offline" },
           ]}
         />
@@ -1043,7 +1051,7 @@ function RuntimeSettingsEditor({
       <div id="software" className="flex scroll-mt-24 flex-col gap-5">
         <ServerCoreSettingsSection runtimeDirty={draft.dirty || save.isPending} />
       </div>
-      {!velocity && (
+      {!velocity && !calcite && (
         <ConfirmDialog
           open={confirmAikar}
           onOpenChange={setConfirmAikar}

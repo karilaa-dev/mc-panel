@@ -76,7 +76,7 @@ type NavigationItem = {
 
 const isGate = (server: ServerSummaryDto) => server.kind === "Gate"
 const isVelocity = (server: ServerSummaryDto) => server.kind === "Velocity"
-const isJavaServer = (server: ServerSummaryDto) => server.kind !== "Gate"
+const isNonGate = (server: ServerSummaryDto) => server.kind !== "Gate"
 const isMinecraft = (server: ServerSummaryDto) => !isProxyKind(server.kind)
 
 const dashboardItem: NavigationItem = { label: "Dashboard", path: "/", icon: LayoutDashboardIcon }
@@ -91,13 +91,13 @@ const serverItems: NavigationItem[] = [
   { label: "Backends", path: "/velocity", icon: SignRightIcon, kinds: isVelocity },
   { label: "Gate settings", path: "/gate", icon: ShareIcon, kinds: isGate },
   { label: "Players", path: "/players", icon: UsersIcon, kinds: isMinecraft },
-  { label: "Backups", path: "/backups", icon: ArchiveIcon, kinds: isJavaServer },
-  { label: "Schedules", path: "/schedules", icon: CalendarCheckIcon, kinds: isJavaServer },
+  { label: "Backups", path: "/backups", icon: ArchiveIcon, kinds: isNonGate },
+  { label: "Schedules", path: "/schedules", icon: CalendarCheckIcon, kinds: isNonGate },
 ]
 const configurationItems: NavigationItem[] = [
   { label: "Server properties", path: "/properties", icon: AdjustmentsHorizontalIcon, kinds: isMinecraft },
-  { label: "Server icon", path: "/icon", icon: PhotoIcon, kinds: isJavaServer },
-  { label: "Runtime", path: "/runtime", icon: CpuIcon, kinds: isJavaServer },
+  { label: "Server icon", path: "/icon", icon: PhotoIcon, kinds: isNonGate },
+  { label: "Runtime", path: "/runtime", icon: CpuIcon, kinds: isNonGate },
   // Loader-specific pages go last, where their presence never moves the rows above.
   { label: "Mods", path: "/mods", icon: PackageIcon, kinds: (server) => isMinecraft(server) && isModded(server) },
   { label: "Plugins", path: "/plugins", icon: PlugIcon, kinds: (server) => server.kind === "Paper" || server.kind === "Velocity" },

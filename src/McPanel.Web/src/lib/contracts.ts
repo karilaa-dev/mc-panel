@@ -1,4 +1,4 @@
-export type ServerKind = "Vanilla" | "Paper" | "Fabric" | "Forge" | "NeoForge" | "CustomJar" | "Gate" | "Velocity"
+export type ServerKind = "Vanilla" | "Paper" | "Fabric" | "Forge" | "NeoForge" | "CustomJar" | "Gate" | "Velocity" | "Calcite"
 
 export type ServerState =
   | "Installing"
@@ -86,6 +86,7 @@ export interface ServerSummaryDto {
   kernelMemoryMb?: number
   socketMemoryMb?: number
   memoryEnforced?: boolean
+  processMemoryLimitMb?: number | null
   uptimeSeconds: number
   restartRequired: boolean
   startOnBoot: boolean
@@ -687,6 +688,8 @@ export interface CatalogDto {
   velocityBuilds?: Record<string, PaperBuildDto[]> | null
   /** Minimum Java major per Velocity version, from Fill metadata. */
   velocityJava?: Record<string, number> | null
+  calcite?: string[] | null
+  calciteBuilds?: Record<string, PaperBuildDto[]> | null
 }
 
 export type VelocityForwardingMode = "NONE" | "LEGACY" | "BUNGEEGUARD" | "MODERN"
@@ -1040,7 +1043,7 @@ export interface ServerSoftwareDto {
   build?: string | null
   loaderVersion?: string | null
   installerVersion?: string | null
-  launchMode: "Jar" | "ArgumentFile"
+  launchMode: "Jar" | "ArgumentFile" | "Native"
   launchTarget: string
   javaRuntimeId: string
   requiredJavaMajor: number

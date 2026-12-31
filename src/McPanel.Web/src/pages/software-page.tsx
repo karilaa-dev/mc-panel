@@ -21,7 +21,7 @@ import { ErrorBanner, QueryFeedback, SectionSkeleton } from "@/components/feedba
 import { Modal, ModalClose } from "@/components/modal"
 import { DetailList, Section } from "@/components/section"
 
-type OfficialKind = "Vanilla" | "Paper" | "Fabric" | "Forge" | "NeoForge" | "Velocity"
+type OfficialKind = "Vanilla" | "Paper" | "Fabric" | "Forge" | "NeoForge" | "Calcite" | "Velocity"
 
 export function ServerCoreSettingsSection({ runtimeDirty = false }: { runtimeDirty?: boolean } = {}) {
   const { serverId = "" } = useParams()
@@ -99,6 +99,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
     setInitializedServerId(serverId)
     setMode(software.data.kind === "CustomJar" ? "CustomJar" : "Official")
     if (software.data.kind !== "CustomJar" && software.data.kind !== "Gate") setKind(software.data.kind)
+    if (software.data.kind === "Calcite") setExperimental(software.data.isExperimental)
     setVersion(software.data.version)
     setJavaRuntimeId(software.data.javaRuntimeId)
     setSelected({
@@ -115,6 +116,8 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
   const release = resolveBuild(catalog.data, kind, selectedVersion, selected)
   const { build, loaderVersion, installerVersion } = release.values
   const targetKind: ServerKind = mode === "CustomJar" ? "CustomJar" : kind
+  const calcite = targetKind === "Calcite"
+  const hasBuild = kind === "Paper" || kind === "Velocity" || kind === "Calcite"
   const requiredJava = recommendedJavaMajor(selectedVersion, targetKind, catalog.data?.velocityJava)
   const compatibleJava = compatibleJavaRuntimes(java.data ?? [], targetKind, requiredJava)
   const selectedJava = pickOrFirst(compatibleJava, javaRuntimeId, (runtime) => runtime.id)
@@ -122,10 +125,10 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
   const stopped = server.data?.state === "Stopped"
   const customReady = customSource === "upload" ? Boolean(customJar && !expired) : Boolean(existingJar)
   const targetDetail = mode === "CustomJar" ? (customSource === "upload" ? customJar?.fileName : existingJar)
-    : kind === "Paper" || kind === "Velocity" ? `build ${build ?? ""}`
+    : hasBuild ? `build ${build ?? ""}`
     : kind === "Fabric" ? `loader ${loaderVersion}, installer ${installerVersion}`
     : kind === "Forge" || kind === "NeoForge" ? `loader ${loaderVersion}` : undefined
-  const selectionsReady = Boolean(selectedVersion && selectedJava) && (mode === "CustomJar" ? customReady : release.ready)
+  const selectionsReady = Boolean(selectedVersion && (calcite || selectedJava)) && (mode === "CustomJar" ? customReady : release.ready)
   const changeIntent: Omit<ChangeServerSoftwareRequest, "clientRequestId"> = {
     kind: targetKind,
     revision: software.data?.revision,
@@ -204,7 +207,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
       selected.installerVersion !== (software.data.installerVersion ?? "") ||
       javaRuntimeId !== software.data.javaRuntimeId ||
       !createBackup ||
-      experimental ||
+      experimental !== (software.data.kind === "Calcite" && software.data.isExperimental) ||
       (mode === "CustomJar" &&
         customSource === "existing" &&
         !!existingJar &&
@@ -226,7 +229,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
     runtimeDirty ||
     server.isError ||
     software.isError ||
-    java.isError ||
+    (!calcite && java.isError) ||
     (mode === "Official" && catalog.isError)
   const recovery = unconfirmed && (
     <div className="grid gap-2 text-sm" role="alert">
@@ -310,7 +313,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
             { label: velocity ? "Proxy" : "Core", value: serverKindLabel(software.data.kind) },
             { label: velocity ? "Version" : "Minecraft", value: software.data.version },
             { label: "Launcher", value: software.data.launchTarget, mono: true },
-            {
+            software.data.kind === "Calcite" ? { label: "Calcite build", value: software.data.build ?? "Unknown" } : {
               label: "Java",
               value:
                 java.data?.find((item) => item.id === software.data?.javaRuntimeId)?.version ??
@@ -383,7 +386,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
               <SwitchField
                 id="software-experimental"
                 label="Show experimental choices"
-                description="Allow snapshots and unstable loader builds."
+                description={calcite ? "Include nightly Calcite builds." : "Allow snapshots and unstable loader builds."}
                 checked={experimental}
                 onCheckedChange={setExperimental}
               />
@@ -394,7 +397,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
                     aria-label="Server core"
                     value={kind}
                     onValueChange={(values) => values[0] && setKind(values[0])}
-                    options={(["Vanilla", "Paper", "Fabric", "Forge", "NeoForge"] as OfficialKind[]).map((item) => ({
+                    options={(["Vanilla", "Paper", "Calcite", "Fabric", "Forge", "NeoForge"] as OfficialKind[]).map((item) => ({
                       value: item,
                       label: item,
                     }))}
@@ -464,22 +467,32 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
               )}
             </>
           )}
-          {!compatibleJava.length && (
-            <p role="alert">
-              Java {requiredJava}
-              {targetKind === "Forge" && requiredJava === 8 ? " exactly" : " or newer"} required.{" "}
-              <a href="/java" target="_blank" rel="noreferrer" className="text-kumo-link underline">
-                Manage Java
-              </a>
-            </p>
+          {calcite ? (
+            <Banner
+              icon={<InfoCircleFilledIcon />}
+              title="Calcite runs natively on Linux"
+              description="Back up your world first. Calcite uses Calx and WebAssembly plugins. Java mods and Bukkit plugins will stay on disk but will not load. The memory setting limits the entire process."
+            />
+          ) : (
+            <>
+              {!compatibleJava.length && (
+                <p role="alert">
+                  Java {requiredJava}
+                  {targetKind === "Forge" && requiredJava === 8 ? " exactly" : " or newer"} required.{" "}
+                  <a href="/java" target="_blank" rel="noreferrer" className="text-kumo-link underline">
+                    Manage Java
+                  </a>
+                </p>
+              )}
+              <Choice
+                label="Java runtime"
+                value={selectedJava}
+                choices={compatibleJava.map((item) => ({ value: item.id, label: javaLabel(item.major, item.vendor) }))}
+                onChange={setJavaRuntimeId}
+                placeholder={`Choose Java ${requiredJava}+`}
+              />
+            </>
           )}
-          <Choice
-            label="Java runtime"
-            value={selectedJava}
-            choices={compatibleJava.map((item) => ({ value: item.id, label: javaLabel(item.major, item.vendor) }))}
-            onChange={setJavaRuntimeId}
-            placeholder={`Choose Java ${requiredJava}+`}
-          />
           <div className="flex flex-col gap-1 rounded-lg bg-kumo-elevated p-4 ring ring-kumo-hairline">
             <Checkbox
               label={
@@ -513,7 +526,7 @@ function ServerCoreSettings({ serverId, runtimeDirty }: { serverId: string; runt
         }}
         dismissible={!change.isPending && !lookup.isPending}
         title={velocity ? "Change Velocity version?" : `Change to ${serverKindLabel(targetKind)}?`}
-        description={`${velocity ? "Velocity" : "Minecraft"} ${selectedVersion} · Java ${compatibleJava.find((item) => item.id === selectedJava)?.major ?? requiredJava}${targetDetail ? ` · ${targetDetail}` : ""}`}
+        description={`${velocity ? "Velocity" : "Minecraft"} ${selectedVersion} · ${calcite ? "Native Linux" : `Java ${compatibleJava.find((item) => item.id === selectedJava)?.major ?? requiredJava}`}${targetDetail ? ` · ${targetDetail}` : ""}`}
         footer={
           <>
             <ModalClose disabled={change.isPending || lookup.isPending} />

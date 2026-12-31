@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { uptime, gib } from "@/lib/server-display"
+import { uptime, gib, processLimitMb } from "@/lib/server-display"
 import { Link } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
 import { cn } from "@cloudflare/kumo"
@@ -166,6 +166,7 @@ export function ServerMetrics({ server }: ServerProps) {
   const running = server.state === "Running"
   const samples = server.samples ?? []
   const gate = server.kind === "Gate"
+  const limit = processLimitMb(server)
   const used = server.memoryUsedMb
   const available = server.runtimeMetricsKnown !== false
   const measured = samples.filter((x) => x.runtimeMetricsKnown !== false)
@@ -194,12 +195,11 @@ export function ServerMetrics({ server }: ServerProps) {
       <Metric label="CPU" icon={<CpuIcon size={18} />} value={available ? `${server.cpuPercent.toFixed(0)}%` : "—"}>
         <Sparkline samples={samples} metric="cpu" color="text-kumo-link" />
       </Metric>
-      {/* JVM heap settings are not a cap on the total process memory. Only Gate has a process budget. */}
       <Metric
         label="Memory"
         icon={<MemoryIcon size={18} />}
-        value={!available ? "—" : gate || used < 1024 ? Math.round(used) : (used / 1024).toFixed(1)}
-        suffix={!available ? undefined : gate ? ` / ${server.memoryMb} MiB` : used < 1024 ? " MiB" : " GiB"}
+        value={!available ? "—" : limit != null || used < 1024 ? Math.round(used) : (used / 1024).toFixed(1)}
+        suffix={!available ? undefined : limit != null ? ` / ${limit} MiB` : used < 1024 ? " MiB" : " GiB"}
       >
         <Sparkline samples={samples} metric="memoryMb" color="text-violet-600 dark:text-violet-400" />
       </Metric>
@@ -221,9 +221,13 @@ export function ServerMetrics({ server }: ServerProps) {
             )}
             {running && (
               <p>
-                {gate
-                  ? `Process budget ${server.memoryMb} MiB · ${server.memoryEnforced ? "Enforced" : "Enforcement unconfirmed"}`
-                  : `Memory shows process use · Java heap limit ${gib(server.maximumHeapMemoryMb ?? server.memoryMb)}`}
+                {limit != null
+                  ? `Process budget ${limit} MiB · ${server.memoryEnforced ? "Enforced" : "Enforcement unconfirmed"}`
+                  : server.kind === "Calcite"
+                    ? `Live limit unavailable · Saved limit ${server.memoryMb} MiB`
+                    : `Memory shows process use · Java heap limit ${gib(server.maximumHeapMemoryMb ?? server.memoryMb)}`}
+                {server.kind === "Calcite" && limit != null && limit !== server.memoryMb &&
+                  ` · After restart ${server.memoryMb} MiB`}
                 {server.kind === "Velocity" && " · Capacity shown to players only"}
               </p>
             )}

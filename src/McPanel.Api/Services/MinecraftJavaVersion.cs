@@ -9,6 +9,7 @@ public static class MinecraftJavaVersion
     {
         ServerKind.Paper => DistributionCatalogService.InferPaperJava(version),
         ServerKind.Velocity => 17,
+        ServerKind.Calcite => 0,
         _ => Required(version)
     };
 

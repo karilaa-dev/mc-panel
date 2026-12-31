@@ -120,8 +120,7 @@ public sealed class ServerSoftwareService(
         EnsureCompatibleCore(server, request.Kind);
         EnsureStopped(server);
         var original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(server);
-        var runtime = await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == request.JavaRuntimeId, cancellationToken)
-            ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
+        var runtime = await ServerInstallerService.ResolveRuntimeAsync(db, request.Kind, request.JavaRuntimeId, cancellationToken);
 
         BackupEntity? preChangeBackup = null;
         if (request.CreateBackup)
@@ -152,7 +151,7 @@ public sealed class ServerSoftwareService(
             if (request.Kind == ServerKind.CustomJar)
             {
                 requiredJava = MinecraftJavaVersion.Required(request.Version);
-                EnsureJava(runtime.Major, requiredJava, request.Kind, request.Version);
+                MinecraftJavaVersion.RequireCompatible(request.Kind, request.Version, requiredJava, runtime!.Major);
                 if (request.CustomJarImportToken is { Length: > 0 } token)
                 {
                     await operations.ProgressAsync(jobId, 25, "Validating the uploaded custom JAR", cancellationToken);
@@ -170,8 +169,7 @@ public sealed class ServerSoftwareService(
                 await operations.ProgressAsync(jobId, 15, "Resolving official server core metadata", cancellationToken);
                 var plan = await catalog.ResolveAsync(request.Kind, request.Version, request.Build,
                     request.LoaderVersion, request.InstallerVersion, request.IncludeExperimental, cancellationToken);
-                EnsureJava(runtime.Major, plan.RequiredJavaMajor, request.Kind, request.Version);
-                var target = new ServerEntity { Id = server.Id, Name = server.Name, Kind = request.Kind, Version = request.Version, JavaRuntimeId = runtime.Id };
+                var target = new ServerEntity { Id = server.Id, Name = server.Name, Kind = request.Kind, Version = request.Version, JavaRuntimeId = runtime?.Id ?? string.Empty };
                 var staged = await installer.StageOfficialDistributionAsync(target, runtime, plan, stage,
                     (p, m) => operations.ProgressAsync(jobId, p, m, cancellationToken), 30, 50, cancellationToken);
                 launchMode = staged.LaunchMode;
@@ -194,7 +192,7 @@ public sealed class ServerSoftwareService(
             server.InstallerVersion = installerVersion;
             server.LaunchMode = launchMode;
             server.LaunchTarget = launchTarget.Replace(Path.DirectorySeparatorChar, '/');
-            server.JavaRuntimeId = runtime.Id;
+            server.JavaRuntimeId = runtime?.Id ?? string.Empty;
             server.RequiredJavaMajor = requiredJava;
             server.IsExperimental = experimental;
             server.ModpackName = null;
@@ -305,17 +303,16 @@ public sealed class ServerSoftwareService(
                 : "Create a separate Velocity proxy instead of converting a Minecraft server.");
     }
 
-    private static void EnsureJava(int actual, int required, ServerKind kind, string version)
-    {
-        MinecraftJavaVersion.RequireCompatible(kind, version, required, actual);
-    }
-
     private static void Validate(ChangeServerSoftwareRequest request)
     {
         if (request is null) throw PanelProblems.Validation("A server core change request is required.");
         if (request.Kind == ServerKind.Gate) throw PanelProblems.Validation("Gate is not a regular server core.");
-        if (string.IsNullOrWhiteSpace(request.Version) || request.Version.Length > 64 || string.IsNullOrWhiteSpace(request.JavaRuntimeId))
-            throw PanelProblems.Validation("Minecraft version and Java runtime are required.");
+        if (string.IsNullOrWhiteSpace(request.Version) || request.Version.Length > 64)
+            throw PanelProblems.Validation("A Minecraft version of up to 64 characters is required.");
+        if (request.Kind == ServerKind.Calcite)
+            CalciteDistribution.ValidateSettings(request.JavaRuntimeId, request.LoaderVersion, request.InstallerVersion);
+        else if (string.IsNullOrWhiteSpace(request.JavaRuntimeId))
+            throw PanelProblems.Validation("A Java runtime is required.");
         var upload = !string.IsNullOrWhiteSpace(request.CustomJarImportToken);
         var existing = !string.IsNullOrWhiteSpace(request.ExistingJarPath);
         if (request.Kind == ServerKind.CustomJar && upload == existing)
