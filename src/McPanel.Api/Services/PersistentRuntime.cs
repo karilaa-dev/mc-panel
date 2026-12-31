@@ -30,7 +30,7 @@ public sealed record RuntimeServerSnapshot(
     double CpuPercent, double MemoryUsedMb, double MemoryPeakMb, double SwapUsedMb,
     double AnonymousMemoryMb, double FileMemoryMb, double KernelMemoryMb, double SocketMemoryMb,
     bool MemoryEnforced, long UptimeSeconds, long DroppedLogLines = 0, string? StorageError = null, int RecoveryAttempts = 0,
-    string? GateVersion = null, bool MetricsAvailable = true);
+    string? GateVersion = null, bool MetricsAvailable = true, int? ProcessMemoryLimitMb = null);
 public sealed record RuntimeSubscription(long Revision, IReadOnlyList<RuntimeServerSnapshot> Servers);
 
 internal sealed record RuntimeWireRequest(int Version, Guid RequestId, string Operation, JsonElement Payload);
@@ -724,7 +724,8 @@ internal sealed partial class RuntimeEngine(
         var (now, m) = managed.Metrics.Sample(managed.Process, managed.Cgroup, cgroups);
         return new(Guid.Empty, RuntimeProcessState.Running, managed.ProcessId, managed.StartedAt, now, null, false,
             m.CpuPercent, m.MemoryUsedMb, m.MemoryPeakMb, m.SwapUsedMb, m.AnonymousMemoryMb, m.FileMemoryMb,
-            m.KernelMemoryMb, m.SocketMemoryMb, m.MemoryEnforced, m.UptimeSeconds, GateVersion: managed.GateVersion, MetricsAvailable: m.Available);
+            m.KernelMemoryMb, m.SocketMemoryMb, m.MemoryEnforced, m.UptimeSeconds, GateVersion: managed.GateVersion, MetricsAvailable: m.Available,
+            ProcessMemoryLimitMb: m.ProcessMemoryLimitMb);
     }
 
     private Task PersistAsync(RuntimeServerSnapshot snapshot, CancellationToken cancellationToken) =>

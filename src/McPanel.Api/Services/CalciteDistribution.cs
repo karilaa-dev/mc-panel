@@ -15,6 +15,7 @@ internal static partial class CalciteDistribution
 {
     private const string BinDirectory = "calcite-bin";
     internal const string LaunchTarget = BinDirectory + "/calcite";
+    internal const string ArchiveMarker = BinDirectory + "/archive-name";
     private static readonly Uri Index = new("https://calcitemc.com/api/releases.json");
 
     // Match the Linux installer's x86-64-v3 requirement, with the legacy build for older hosts.
@@ -52,12 +53,13 @@ internal static partial class CalciteDistribution
     }
 
     internal static async Task<InstallPlan> ResolveAsync(ValidatedDownloadClient http, string version,
-        string? requestedBuild, bool experimental, CancellationToken token)
+        string? requestedBuild, bool includeExperimental, CancellationToken token, bool update = false)
     {
         var catalog = await CatalogAsync(http, token);
-        // Updates omit the build and stay on the installed channel, even when a stable build also exists.
-        var build = catalog.GetValueOrDefault(version)?.FirstOrDefault(x =>
-            requestedBuild is null ? x.Experimental == experimental : x.Id == requestedBuild && (!x.Experimental || experimental))
+        // Installations prefer stable builds. Only updates are pinned to the installed channel.
+        var build = catalog.GetValueOrDefault(version)?.FirstOrDefault(x => update
+            ? x.Experimental == includeExperimental
+            : (!x.Experimental || includeExperimental) && (requestedBuild is null || x.Id == requestedBuild))
             ?? throw PanelProblems.Validation("The selected Calcite build is unavailable for this Minecraft version or requires experimental builds.");
         var root = new Uri($"https://github.com/ellipog/calcite/releases/download/{build.Id}/");
         var sums = await http.StringAsync(new Uri(root, "SHA256SUMS"), token, DownloadPolicy.Calcite, 64 * 1024);
@@ -95,7 +97,20 @@ internal static partial class CalciteDistribution
             if (output.Length != entry.Length) throw new InvalidDataException("Truncated Calcite release archive.");
         }
         if (!extracted.Contains("calcite/calcite")) throw new InvalidDataException("The Calcite executable is missing.");
+        await File.WriteAllTextAsync(Path.Combine(stage, ArchiveMarker), Path.GetFileName(archive), token);
         MakeExecutable(stage);
+    }
+
+    internal static void ValidatePlatform(string root)
+    {
+        var host = ArchiveName();
+        var marker = new FileInfo(new SafePathResolver().Resolve(root, ArchiveMarker));
+        if (!marker.Exists || marker.Length is < 1 or > 64)
+            throw new InvalidDataException("The Calcite export is missing a valid platform marker.");
+        var archive = File.ReadAllText(marker.FullName);
+        // The baseline x64 build also runs on hosts that support the newer instruction set.
+        if (archive != host && !(archive == "calcite-linux-x64-v2.tar.gz" && host == "calcite-linux-x64.tar.gz"))
+            throw new InvalidDataException($"The exported Calcite build is incompatible with this host. It requires {host}.");
     }
 
     internal static string Executable(string root)

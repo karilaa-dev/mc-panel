@@ -54,6 +54,7 @@ public sealed class ServerExportService(PanelPaths paths, IDbContextFactory<Stat
             if (server.Kind == ServerKind.Gate || server.Id == Guid.Empty) throw new InvalidDataException("Unsupported server export.");
             var launch = ProcessSupervisor.ResolveLaunchTarget(Path.Combine(stage, "instance"), server.LaunchTarget);
             if (!File.Exists(launch)) throw new InvalidDataException("The server launch target is missing.");
+            if (server.Kind == ServerKind.Calcite) CalciteDistribution.ValidatePlatform(Path.Combine(stage, "instance"));
             await SchemaMigration.MigrateAsync(paths.StateDatabase, token);
             await using var db = new StateDbContext(new DbContextOptionsBuilder<StateDbContext>().UseSqlite($"Data Source={paths.StateDatabase};Pooling=False").Options);
             if (await db.Servers.AnyAsync(x => x.Id == server.Id || x.Port == server.Port || x.Name == server.Name, token))

@@ -326,6 +326,11 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
     public Task<IReadOnlyList<PaperBuildDto>> PaperBuildsAsync(string version, bool experimental, CancellationToken cancellationToken) =>
         GetPaperBuildsAsync(version, experimental, cancellationToken);
 
+    public Task<InstallPlan> ResolveUpdateAsync(ServerEntity server, CancellationToken token) =>
+        server.Kind == ServerKind.Calcite
+            ? CalciteDistribution.ResolveAsync(http, server.Version, null, server.IsExperimental, token, update: true)
+            : ResolveAsync(server.Kind, server.Version, null, null, null, server.IsExperimental, token);
+
     public async Task<InstallPlan> ResolveAsync(ServerKind kind, string version, string? build, string? loader, string? installer, bool includeExperimental, CancellationToken cancellationToken)
     {
         return kind switch

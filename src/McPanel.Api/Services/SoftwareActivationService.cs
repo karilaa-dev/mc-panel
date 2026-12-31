@@ -93,17 +93,19 @@ public sealed class SoftwareActivationService(
         LaunchMode LaunchMode, string LaunchTarget, string JavaRuntimeId, int RequiredJava,
         bool Experimental, string? ModpackName, string? ModpackVersion, string? ProjectId,
         string? VersionId, string? ModpackSource, bool RestartRequired,
-        // Velocity's listener port lives in both velocity.toml and the database, so restoring one
-        // without the other launches on a port the restored config does not expect. Null for other
-        // kinds and for snapshots written before the field existed: those keep the current port.
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? VelocityPort = null)
+        // Keep the original Velocity field for existing backups and rollback journals.
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? VelocityPort = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? ListenerPort = null)
     {
+        [JsonIgnore] public int? RestoredPort => ListenerPort ?? VelocityPort;
+
         public static SoftwareMetadataSnapshot Capture(ServerEntity server) => new(
             server.Kind, server.Version, server.DistributionBuild, server.LoaderVersion, server.InstallerVersion,
             server.LaunchMode, server.LaunchTarget, server.JavaRuntimeId, server.RequiredJavaMajor,
             server.IsExperimental, server.ModpackName, server.ModpackVersion, server.ModrinthProjectId,
             server.ModrinthVersionId, server.ModpackSource, server.RestartRequired,
-            server.Kind == ServerKind.Velocity ? server.Port : null);
+            server.Kind == ServerKind.Velocity ? server.Port : null,
+            server.Kind == ServerKind.Calcite ? server.Port : null);
 
         public bool HasSameLaunchConfiguration(SoftwareMetadataSnapshot other) =>
             Kind == other.Kind && Version == other.Version && Build == other.Build &&
@@ -119,7 +121,7 @@ public sealed class SoftwareActivationService(
             server.ModpackName = ModpackName; server.ModpackVersion = ModpackVersion;
             server.ModrinthProjectId = ProjectId; server.ModrinthVersionId = VersionId;
             server.ModpackSource = ModpackSource; server.RestartRequired = RestartRequired;
-            if (VelocityPort is { } port) server.Port = port;
+            if (RestoredPort is { } port) server.Port = port;
             server.State = ServerState.Stopped; server.UpdatedAt = DateTimeOffset.UtcNow;
         }
     }

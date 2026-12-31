@@ -64,6 +64,23 @@ public sealed class PersistentRuntimeTests : IAsyncLifetime
         Assert.Equal(1000, snapshot.PeakBytes);
     }
 
+    [Fact]
+    public void Calcite_reports_the_live_cgroup_limit_and_handles_unlimited_memory()
+    {
+        var workload = new CgroupWorkload(Guid.NewGuid(), _root, Path.Combine(_root, "cgroup.procs"));
+        File.WriteAllText(workload.File("memory.current"), "1000");
+        File.WriteAllText(workload.File("memory.stat"), "");
+        File.WriteAllText(workload.File("memory.events"), "oom_kill 0");
+        var cgroups = new CgroupMemoryService(new TestEnvironment(), NullLogger<CgroupMemoryService>.Instance);
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        var sampler = new ProcessMetricSampler(DateTimeOffset.UtcNow, process.TotalProcessorTime);
+        File.WriteAllText(workload.File("memory.max"), "2147483648\n");
+        Assert.Equal(2048, sampler.Sample(process, workload, cgroups).Metrics.ProcessMemoryLimitMb);
+        File.WriteAllText(workload.File("memory.max"), "max\n");
+        Assert.Null(sampler.Sample(process, workload, cgroups).Metrics.ProcessMemoryLimitMb);
+        Assert.Equal(1000, cgroups.Read(workload)!.WorkingSetBytes);
+    }
+
     [Theory]
     [InlineData(512)]
     [InlineData(1_048_576)]

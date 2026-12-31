@@ -127,6 +127,7 @@ public sealed class InstanceExportService(PanelPaths paths, IDbContextFactory<St
                 throw new InvalidDataException("The server launch target is missing.");
             if (Directory.Exists(paths.Instance(server.Id)) || Directory.Exists(paths.ServerModpack(server.Id)))
                 throw new IOException("Existing instance data would be replaced. No instances were imported.");
+            if (server.Kind == ServerKind.Calcite) CalciteDistribution.ValidatePlatform(source);
             InstancePermissionService.ApplyExportPermissions(server.Kind, source, paths.Instance(server.Id));
             server.State = ServerState.Stopped; server.ProcessId = null; server.StartedAt = null;
             server.StartOnBoot = false; server.CrashRecovery = false; server.CrashAttempts = 0;

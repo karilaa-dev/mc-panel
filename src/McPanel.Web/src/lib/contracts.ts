@@ -86,6 +86,7 @@ export interface ServerSummaryDto {
   kernelMemoryMb?: number
   socketMemoryMb?: number
   memoryEnforced?: boolean
+  processMemoryLimitMb?: number | null
   uptimeSeconds: number
   restartRequired: boolean
   startOnBoot: boolean

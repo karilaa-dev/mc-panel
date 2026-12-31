@@ -477,7 +477,7 @@ public sealed partial class ServerInstallerService(
         {
             Directory.CreateDirectory(stage);
             await operations.ProgressAsync(jobId, 15, "Resolving latest pinned-version build", cancellationToken);
-            var plan = await catalog.ResolveAsync(server.Kind, server.Version, null, null, null, server.IsExperimental, cancellationToken);
+            var plan = await catalog.ResolveUpdateAsync(server, cancellationToken);
             ServerSoftwareService.CheckReview(server, revision, plan);
             var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage,
                 (progress, message) => operations.ProgressAsync(jobId, progress, message, cancellationToken), 30, 50, cancellationToken);

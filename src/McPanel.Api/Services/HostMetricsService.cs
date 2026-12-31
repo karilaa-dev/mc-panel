@@ -78,6 +78,7 @@ public sealed class HostMetricsService(PanelPaths paths, IHubContext<PanelHub> h
                         s.KernelMemoryMb,
                         s.SocketMemoryMb,
                         s.MemoryEnforced,
+                        s.ProcessMemoryLimitMb,
                         s.UptimeSeconds,
                         s.RestartRequired,
                         s.RecoveryRequired,
@@ -258,6 +259,7 @@ public sealed class ServerQueryService(
             InheritedAddress: GateConfigurationService.NormalizeHost(settings.GlobalServerHost) is { } inherited
                 ? GateConfigurationService.FormatAddress(inherited, server.Port) : null, JavaRuntimeId: server.JavaRuntimeId,
             RuntimeMetricsKnown: runtime.Available, RuntimeSampleTime: runtime.SampleTime,
-            PlayerSampleTime: playerCount.HasValue ? DateTimeOffset.UtcNow : null);
+            PlayerSampleTime: playerCount.HasValue ? DateTimeOffset.UtcNow : null,
+            ProcessMemoryLimitMb: runtime.Available ? runtime.ProcessMemoryLimitMb : null);
     }
 }

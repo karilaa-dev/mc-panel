@@ -96,7 +96,9 @@ libcurl and CA certificates on the host. It can fetch game data from Mojang
 on first start. See [Calcite setup](https://calcitemc.com/docs/start).
 
 Calcite runs without Java. On a managed installation, its memory slider
-limits the whole process through cgroup v2. **Update** stays on the same
+limits the whole process through cgroup v2. If you change the limit while
+Calcite is running, **Overview** shows the live limit and the value that
+will apply after restart. **Update** stays on the same
 Minecraft version and release channel. MC Panel handles crash recovery and
 updates by default. Use **Server properties** for Minecraft settings and
 **Files** for `calcite.properties` and Calcite plugins.
@@ -108,6 +110,13 @@ in **Runtime**. Calcite uses Calx and WebAssembly plugins. Java mods and
 Bukkit plugins stay on disk but do not load. For a proxy backend, see
 [Calcite’s modern Velocity forwarding guide](https://calcitemc.com/docs/proxies).
 The standalone `import-server` wizard handles Java installations only.
+
+Restoring a Calcite backup restores the listener port unless you excluded
+`server.properties`. When moving an instance between hosts, keep
+`calcite-bin/` intact. The importer checks `calcite-bin/archive-name` and
+rejects builds that cannot run on the destination CPU. To move between
+x86-64 and ARM64, install the same Calcite version on the new host and
+copy the world and settings while both servers are stopped.
 
 ## Day-to-day operations
 

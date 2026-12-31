@@ -16,7 +16,7 @@ namespace McPanel.Api.Services;
 public sealed record ServerRuntimeMetrics(
     double CpuPercent, double MemoryUsedMb, double MemoryPeakMb, double SwapUsedMb,
     double AnonymousMemoryMb, double FileMemoryMb, double KernelMemoryMb, double SocketMemoryMb,
-    bool MemoryEnforced, long UptimeSeconds, bool Available = true, DateTimeOffset? SampleTime = null);
+    bool MemoryEnforced, long UptimeSeconds, bool Available = true, DateTimeOffset? SampleTime = null, int? ProcessMemoryLimitMb = null);
 
 public interface IServerProcessStatus
 {
@@ -669,7 +669,7 @@ public sealed class ProcessSupervisor(
             return snapshot is null ? new(0, 0, 0, 0, 0, 0, 0, 0, false, 0, Available: false) : new(snapshot.CpuPercent, snapshot.MemoryUsedMb, snapshot.MemoryPeakMb, snapshot.SwapUsedMb,
                 snapshot.AnonymousMemoryMb, snapshot.FileMemoryMb, snapshot.KernelMemoryMb, snapshot.SocketMemoryMb, snapshot.MemoryEnforced, snapshot.UptimeSeconds,
                 snapshot.MetricsAvailable && PersistentRuntimeClient.IsActive(snapshot.State) &&
-                DateTimeOffset.UtcNow - snapshot.UpdatedAt < TimeSpan.FromSeconds(15), snapshot.UpdatedAt);
+                DateTimeOffset.UtcNow - snapshot.UpdatedAt < TimeSpan.FromSeconds(15), snapshot.UpdatedAt, snapshot.ProcessMemoryLimitMb);
         }
         if (!_processes.TryGetValue(id, out var managed)) return new(0, 0, 0, 0, 0, 0, 0, 0, false, 0, Available: false);
         try
@@ -929,7 +929,7 @@ internal sealed class ProcessMetricSampler(DateTimeOffset startedAt, TimeSpan in
                     (memory?.KernelBytes ?? 0) / 1024d / 1024d,
                     (memory?.SocketBytes ?? 0) / 1024d / 1024d,
                     cgroup?.MemoryEnforced == true,
-                    Math.Max(0, (long)(now - _startedAt).TotalSeconds), SampleTime: now));
+                    Math.Max(0, (long)(now - _startedAt).TotalSeconds), SampleTime: now, ProcessMemoryLimitMb: memory?.LimitMb));
             }
         }
         catch

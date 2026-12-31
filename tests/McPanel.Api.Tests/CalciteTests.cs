@@ -56,7 +56,7 @@ internal static class CalciteFixture
         return buffer.ToArray();
     }
 
-    internal static ValidatedDownloadClient Downloads(string? sums = null)
+    internal static ValidatedDownloadClient Downloads(string? sums = null, bool stableOnly = false)
     {
         var archive = Archive("calcite/calcite", "calcite/libwasmtime.so");
         var fileName = CalciteDistribution.ArchiveName();
@@ -65,7 +65,7 @@ internal static class CalciteFixture
             var uri = request.RequestUri!;
             HttpContent content = uri.AbsoluteUri switch
             {
-                "https://calcitemc.com/api/releases.json" => new StringContent(Index),
+                "https://calcitemc.com/api/releases.json" => new StringContent(stableOnly ? Index.Replace("nightly-2026-12-30", "invalid") : Index),
                 "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json" => new StringContent("""{"versions":[]}"""),
                 "https://fill.papermc.io/v3/projects/paper" => new StringContent("""{"versions":{}}"""),
                 "https://fill.papermc.io/v3/projects/velocity/versions" => new StringContent("""{"versions":[]}"""),
@@ -113,7 +113,13 @@ public sealed class CalciteTests
         Assert.Equal($"https://github.com/ellipog/calcite/releases/download/v1.0.2/{CalciteDistribution.ArchiveName()}",
             stable.Artifact.Url.AbsoluteUri);
         Assert.False((await Resolve("26.4.1", "v1.0.1", true)).Experimental);
-        Assert.Equal("nightly-2026-12-30", (await Resolve("26.4.1", null, true)).Build);
+        Assert.Equal("v1.0.2", (await Resolve("26.4.1", null, true)).Build);
+        Assert.Equal("nightly-26.3", (await Resolve("26.3", null, true)).Build);
+        var server = new ServerEntity { Name = "Test", Kind = ServerKind.Calcite, Version = "26.4.1", JavaRuntimeId = "", IsExperimental = true };
+        Assert.Equal("nightly-2026-12-30", (await catalog.ResolveUpdateAsync(server, default)).Build);
+        var stableOnly = new DistributionCatalogService(CalciteFixture.Downloads(stableOnly: true), NullLogger<DistributionCatalogService>.Instance);
+        Assert.Equal("v1.0.2", (await stableOnly.ResolveAsync(server.Kind, server.Version, null, null, null, true, default)).Build);
+        await Assert.ThrowsAsync<PanelException>(() => stableOnly.ResolveUpdateAsync(server, default));
         Assert.True((await Resolve("26.3", "nightly-26.3", true)).Experimental);
         await Assert.ThrowsAsync<PanelException>(() => Resolve("26.4.1", "nightly-2026-12-30", false));
         await Assert.ThrowsAsync<PanelException>(() => Resolve("26.3", "v1.0.2", true));
@@ -172,7 +178,7 @@ public sealed partial class ApiValidationRegressionTests
             server.UseAikarFlags = true;
             await db.SaveChangesAsync();
         }
-        var job = await software.QueueChangeAsync(_serverId, new(ServerKind.Calcite, "26.4.1", "", Build: "v1.0.2"), default);
+        var job = await software.QueueChangeAsync(_serverId, new(ServerKind.Calcite, "26.4.1", "", IncludeExperimental: true), default);
         var result = await WaitForJobAsync(job.Id);
         Assert.True(result.GetProperty("state").GetString() == "Completed", result.ToString());
         Assert.Equal("world data", await File.ReadAllTextAsync(Path.Combine(root, "world/level.dat")));
@@ -181,30 +187,47 @@ public sealed partial class ApiValidationRegressionTests
         var changed = await ReadServerAsync();
         Assert.Equal(ServerKind.Calcite, changed.Kind);
         Assert.Empty(changed.JavaRuntimeId);
+        Assert.Equal("v1.0.2", changed.DistributionBuild);
+        Assert.False(changed.IsExperimental);
         var runtime = await services.GetRequiredService<PropertiesService>().ReadRuntimeAsync(_serverId, default);
         Assert.Empty(runtime.JvmArguments);
         Assert.False(runtime.UseAikarFlags);
         Assert.Equal(runtime.LaunchArguments, ProcessSupervisor.BuildStartInfo(changed, CalciteDistribution.Executable(root), root).ArgumentList);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Export_and_offline_import_restore_Calcite_execute_permission(bool multi)
+    private async Task PrepareCalciteAsync()
     {
-        if (!OperatingSystem.IsLinux()) return;
         var root = _paths!.Instance(_serverId);
         WriteFile(root, CalciteDistribution.LaunchTarget, "#!/bin/sh\nexit 0\n");
+        WriteFile(root, CalciteDistribution.ArchiveMarker, CalciteDistribution.ArchiveName());
+        WriteFile(root, "server.properties", $"server-port={BackupPort}\n");
         CalciteDistribution.MakeExecutable(root);
         await using (var db = await CreateStateAsync())
         {
             var server = await db.Servers.SingleAsync(x => x.Id == _serverId);
             server.Kind = ServerKind.Calcite;
+            server.Port = BackupPort;
             server.LaunchMode = LaunchMode.Native;
             server.LaunchTarget = CalciteDistribution.LaunchTarget;
             server.JavaRuntimeId = string.Empty;
             server.RequiredJavaMajor = 0;
             await db.SaveChangesAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Calcite_export_import_validates_platform_before_committing(bool multi, bool incompatible)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        await PrepareCalciteAsync();
+        if (incompatible)
+        {
+            var other = CalciteDistribution.ArchiveName().Contains("arm64") ? "calcite-linux-x64.tar.gz" : "calcite-linux-arm64.tar.gz";
+            WriteFile(_paths!.Instance(_serverId), CalciteDistribution.ArchiveMarker, other);
         }
         var single = _factory!.Services.GetRequiredService<ServerExportService>();
         var multiple = _factory.Services.GetRequiredService<InstanceExportService>();
@@ -219,9 +242,59 @@ public sealed partial class ApiValidationRegressionTests
             ReservedDiskBytes = 0
         };
         var restored = new PanelPaths(options);
+        if (incompatible)
+        {
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => ServerExportService.ImportAsync(archive, restored, options, default));
+            Assert.Contains("incompatible", error.Message);
+            Assert.False(Directory.Exists(restored.Instance(_serverId)));
+            return;
+        }
         await ServerExportService.ImportAsync(archive, restored, options, default);
         var executable = CalciteDistribution.Executable(restored.Instance(_serverId));
         Assert.True(File.GetUnixFileMode(executable).HasFlag(UnixFileMode.UserExecute));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Calcite_restore_keeps_the_launcher_and_properties_on_the_same_free_port(bool exclude, bool occupied)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        await PrepareCalciteAsync();
+        if (exclude) await SetExclusionsAsync("server.properties");
+        var backups = _factory!.Services.GetRequiredService<BackupService>();
+        await backups.CreateAsync(_serverId, Guid.NewGuid(), "Manual", default);
+        var backup = await ReadBackupAsync(x => x.Reason == "Manual");
+        Assert.Equal(BackupPort, ReadSnapshot(backup).RestoredPort);
+        await using (var db = await CreateStateAsync())
+        {
+            (await db.Servers.SingleAsync(x => x.Id == _serverId)).Port = SwitchedPort;
+            if (occupied)
+                db.Servers.Add(new ServerEntity { Id = Guid.NewGuid(), Name = "Other", Version = "26.4.1",
+                    Kind = ServerKind.Paper, Port = BackupPort, JavaRuntimeId = JavaId, State = ServerState.Stopped });
+            await db.SaveChangesAsync();
+        }
+        var root = _paths!.Instance(_serverId);
+        WriteFile(root, "server.properties", $"server-port={SwitchedPort}\n");
+        Task Restore() => backups.RestoreAsync(_serverId, backup.Id, Guid.NewGuid(), default);
+        if (occupied && !exclude)
+        {
+            Assert.Equal("PORT_IN_USE", (await Assert.ThrowsAsync<PanelException>(Restore)).Code);
+            Assert.Single(await backups.ListAsync(_serverId, default));
+        }
+        else
+        {
+            await Restore();
+            var safety = await ReadBackupAsync(x => x.Reason == "Pre-restore safety");
+            Assert.Equal(SwitchedPort, ReadSnapshot(safety).RestoredPort);
+        }
+        var expected = occupied || exclude ? SwitchedPort : BackupPort;
+        var restored = await ReadServerAsync();
+        Assert.Equal(expected, restored.Port);
+        var settings = await _factory.Services.GetRequiredService<PropertiesService>().ReadRuntimeAsync(_serverId, default);
+        Assert.Equal(CalciteDistribution.Arguments(expected), settings.LaunchArguments);
+        Assert.Contains($"server-port={expected}", await File.ReadAllTextAsync(Path.Combine(root, "server.properties")));
     }
 
     [Fact]
@@ -245,6 +318,7 @@ public sealed partial class ApiValidationRegressionTests
         Assert.Contains("server-port=32191", await File.ReadAllTextAsync(Path.Combine(root, "server.properties")));
         Assert.True(File.Exists(Path.Combine(root, "calcite-bin", "libwasmtime.so")));
         Assert.False(File.Exists(Path.Combine(root, "server.jar")));
+        Assert.Equal(CalciteDistribution.ArchiveName(), await File.ReadAllTextAsync(Path.Combine(root, CalciteDistribution.ArchiveMarker)));
         var properties = services.GetRequiredService<PropertiesService>();
         var settings = await properties.ReadRuntimeAsync(id, default);
         Assert.Empty(settings.JavaRuntimeId);

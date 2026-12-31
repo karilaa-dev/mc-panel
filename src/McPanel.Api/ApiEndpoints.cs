@@ -50,7 +50,7 @@ public static partial class ApiEndpoints
             var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, token) ?? throw PanelProblems.NotFound("Server");
             if (server.Kind is ServerKind.Gate or ServerKind.CustomJar)
                 throw PanelProblems.Conflict("UPDATE_UNSUPPORTED", "Use this server’s software settings to change software.");
-            var plan = await catalog.ResolveAsync(server.Kind, server.Version, null, null, null, server.IsExperimental, token);
+            var plan = await catalog.ResolveUpdateAsync(server, token);
             return Results.Ok(new
             {
                 revision = ServerSoftwareService.Revision(server, plan),

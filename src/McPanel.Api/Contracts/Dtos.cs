@@ -32,7 +32,7 @@ public sealed record ServerSummaryDto(
     string? RecoveryReason = null, int RequiredJavaMajor = 0, string? LaunchTarget = null,
     string? InheritedAddress = null, string? JavaRuntimeId = null,
     Guid? ActiveJobId = null, string? ActiveAction = null, bool RuntimeMetricsKnown = true,
-    DateTimeOffset? RuntimeSampleTime = null, DateTimeOffset? PlayerSampleTime = null);
+    DateTimeOffset? RuntimeSampleTime = null, DateTimeOffset? PlayerSampleTime = null, int? ProcessMemoryLimitMb = null);
 
 public sealed record CreateServerRequest(
     [property: Required, StringLength(48, MinimumLength = 2)] string Name,

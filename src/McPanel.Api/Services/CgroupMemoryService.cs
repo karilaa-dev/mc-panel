@@ -7,7 +7,7 @@ namespace McPanel.Api.Services;
 
 public sealed record CgroupMemorySnapshot(
     long WorkingSetBytes, long PeakBytes, long SwapBytes, long AnonymousBytes,
-    long FileBytes, long KernelBytes, long SocketBytes, long OomKillCount);
+    long FileBytes, long KernelBytes, long SocketBytes, long OomKillCount, int? LimitMb = null);
 
 public sealed record CgroupWorkload(Guid ServerId, string Directory, string ProcsFile, bool MemoryEnforced = true)
 {
@@ -124,7 +124,8 @@ public sealed class CgroupMemoryService
                 ReadKey(stat, "file"),
                 ReadKey(stat, "kernel"),
                 ReadKey(stat, "sock"),
-                ReadKey(File.ReadLines(workload.File("memory.events")), "oom_kill"));
+                ReadKey(File.ReadLines(workload.File("memory.events")), "oom_kill"),
+                workload.MemoryEnforced ? ReadLimitMb(workload.File("memory.max")) : null);
         }
         catch (Exception exception)
         {
@@ -184,6 +185,19 @@ public sealed class CgroupMemoryService
     }
 
     private static void Write(string directory, string file, string value) => File.WriteAllText(Path.Combine(directory, file), value);
+    private static int? ReadLimitMb(string file)
+    {
+        // "max" is unlimited. A missing limit must not discard the rest of the sample.
+        try
+        {
+            if (long.TryParse(File.ReadAllText(file), CultureInfo.InvariantCulture, out var bytes) &&
+                bytes / (1024 * 1024) is > 0 and <= int.MaxValue)
+                return (int)(bytes / (1024 * 1024));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return null;
+    }
+
     private static long ReadLong(string file) => long.Parse(File.ReadAllText(file).Trim(), CultureInfo.InvariantCulture);
     private static long ReadOptionalLong(string file, long fallback) => File.Exists(file) ? ReadLong(file) : fallback;
 
