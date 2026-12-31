@@ -5,6 +5,7 @@ export function recommendedJavaMajor(
   kind?: ServerKind,
   velocityJava?: Record<string, number> | null
 ) {
+  if (kind === "Calcite") return 0
   // Velocity versions are not Minecraft versions; Fill publishes each one's minimum Java.
   if (kind === "Velocity") return velocityJava?.[version] ?? 17
   const match = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(version)
@@ -28,6 +29,7 @@ export function recommendedJavaMajor(
 
 export function catalogVersions(catalog: CatalogDto | undefined, kind: ServerKind) {
   if (!catalog || kind === "Gate" || kind === "CustomJar") return []
+  if (kind === "Calcite") return catalog.calcite ?? []
   if (kind === "Velocity") return catalog.velocity ?? []
   if (kind === "NeoForge") return catalog.neoForge
   return catalog[kind.toLowerCase() as "vanilla" | "paper" | "fabric" | "forge"]
@@ -56,8 +58,9 @@ export function resolveBuild(
   })
   const visible = (item: { experimental: boolean }) => experimental || !item.experimental
 
-  if (kind === "Paper" || kind === "Velocity") {
-    const builds = kind === "Paper" ? catalog?.paperBuilds[version] : catalog?.velocityBuilds?.[version]
+  if (kind === "Paper" || kind === "Velocity" || kind === "Calcite") {
+    const builds = kind === "Calcite" ? catalog?.calciteBuilds?.[version]
+      : kind === "Paper" ? catalog?.paperBuilds[version] : catalog?.velocityBuilds?.[version]
     const choices = (builds ?? []).filter(visible).map((item) => channel(item.id, item))
     fields.push({ key: "build", label: `${kind} build`, choices })
   } else if (kind === "Forge" || kind === "NeoForge") {
@@ -99,7 +102,7 @@ export function resolveBuild(
     const value = pickOrFirst(choices, selected[key], (item) => item.value)
     if (selected[key] && selected[key] !== value) stale = true
     // Paper and Velocity can resolve a default build when the catalog lists no builds.
-    if (!value && key === "build") continue
+    if (!value && key === "build" && kind !== "Calcite") continue
     if (!value) ready = false
     values[key] = value
   }
@@ -107,6 +110,7 @@ export function resolveBuild(
 }
 
 export function compatibleJavaRuntimes(runtimes: JavaRuntimeDto[], kind: ServerKind, requiredJava: number) {
+  if (kind === "Calcite") return []
   return runtimes.filter(
     (runtime) =>
       runtime.available !== false &&

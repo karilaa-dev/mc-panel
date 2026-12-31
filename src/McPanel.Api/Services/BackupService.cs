@@ -381,6 +381,9 @@ public sealed partial class BackupService(
             var launchTarget = ProcessSupervisor.ResolveLaunchTarget(restore.Stage, targetMetadata.LaunchTarget);
             if (!File.Exists(keepLaunchTarget ? liveLaunchTarget : launchTarget))
                 throw new PanelException(400, "OPERATION_FAILED", "The backup does not contain this server's launch target.");
+            // ZIP snapshots store file contents without Unix execute permissions.
+            if (targetMetadata.Kind == ServerKind.Calcite && !keepLaunchTarget)
+                CalciteDistribution.MakeExecutable(restore.Stage);
             // Another server's lock may have claimed the port while the safety backup ran.
             await EnsureRestoredPortAvailableAsync(db, server, targetMetadata, cancellationToken);
             restore.Activate();

@@ -17,6 +17,6 @@ export const kindDescription = (server: Pick<ServerSummaryDto, "kind" | "version
 export function serverRam(server: ServerSummaryDto) {
   if (server.runtimeMetricsKnown === false) return server.state === "Running" ? "Unavailable" : "—"
   const usedMiB = server.memoryUsedMb.toFixed(0)
-  if (server.kind === "Gate") return `${usedMiB} / ${server.memoryMb} MiB`
+  if (server.kind === "Gate" || server.kind === "Calcite") return `${usedMiB} / ${server.memoryMb} MiB`
   return server.memoryUsedMb < 1024 ? `${usedMiB} MiB` : gib(server.memoryUsedMb)
 }

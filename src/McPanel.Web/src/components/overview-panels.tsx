@@ -166,6 +166,7 @@ export function ServerMetrics({ server }: ServerProps) {
   const running = server.state === "Running"
   const samples = server.samples ?? []
   const gate = server.kind === "Gate"
+  const native = gate || server.kind === "Calcite"
   const used = server.memoryUsedMb
   const available = server.runtimeMetricsKnown !== false
   const measured = samples.filter((x) => x.runtimeMetricsKnown !== false)
@@ -194,12 +195,11 @@ export function ServerMetrics({ server }: ServerProps) {
       <Metric label="CPU" icon={<CpuIcon size={18} />} value={available ? `${server.cpuPercent.toFixed(0)}%` : "—"}>
         <Sparkline samples={samples} metric="cpu" color="text-kumo-link" />
       </Metric>
-      {/* JVM heap settings are not a cap on the total process memory. Only Gate has a process budget. */}
       <Metric
         label="Memory"
         icon={<MemoryIcon size={18} />}
-        value={!available ? "—" : gate || used < 1024 ? Math.round(used) : (used / 1024).toFixed(1)}
-        suffix={!available ? undefined : gate ? ` / ${server.memoryMb} MiB` : used < 1024 ? " MiB" : " GiB"}
+        value={!available ? "—" : native || used < 1024 ? Math.round(used) : (used / 1024).toFixed(1)}
+        suffix={!available ? undefined : native ? ` / ${server.memoryMb} MiB` : used < 1024 ? " MiB" : " GiB"}
       >
         <Sparkline samples={samples} metric="memoryMb" color="text-violet-600 dark:text-violet-400" />
       </Metric>
@@ -221,7 +221,7 @@ export function ServerMetrics({ server }: ServerProps) {
             )}
             {running && (
               <p>
-                {gate
+                {native
                   ? `Process budget ${server.memoryMb} MiB · ${server.memoryEnforced ? "Enforced" : "Enforcement unconfirmed"}`
                   : `Memory shows process use · Java heap limit ${gib(server.maximumHeapMemoryMb ?? server.memoryMb)}`}
                 {server.kind === "Velocity" && " · Capacity shown to players only"}

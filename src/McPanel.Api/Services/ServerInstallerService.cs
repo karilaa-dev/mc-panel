@@ -37,7 +37,7 @@ public sealed partial class ServerInstallerService(
         if (request.Kind == ServerKind.CustomJar)
             await (customJars ?? throw new InvalidOperationException("Custom JAR service is unavailable."))
                 .InspectAsync(request.CustomJarImportToken!, cancellationToken);
-        var runtime = await RequireJavaRuntimeAsync(db, request.JavaRuntimeId, cancellationToken);
+        var runtime = await ResolveRuntimeAsync(db, request.Kind, request.JavaRuntimeId, cancellationToken);
         await EnsurePortAndNameAvailableAsync(db, request.Port, request.Name, cancellationToken);
 
         CustomJarService.ClaimedCustomJar? customJarClaim = null;
@@ -47,7 +47,7 @@ public sealed partial class ServerInstallerService(
         {
             Id = Guid.NewGuid(), Name = request.Name.Trim(), Kind = request.Kind, Version = request.Version,
             DistributionBuild = request.Build, LoaderVersion = request.LoaderVersion,
-            InstallerVersion = request.InstallerVersion, JavaRuntimeId = runtime.Id,
+            InstallerVersion = request.InstallerVersion, JavaRuntimeId = runtime?.Id ?? string.Empty,
             MemoryLimitMb = request.MemoryMb,
             MemoryMb = request.MemoryMb,
             InitialMemoryMb = request.MemoryMb,
@@ -209,7 +209,10 @@ public sealed partial class ServerInstallerService(
         return id.ToString("N");
     }
 
-    private static async Task<JavaRuntimeEntity> RequireJavaRuntimeAsync(StateDbContext db, string runtimeId, CancellationToken cancellationToken) =>
+    internal static async Task<JavaRuntimeEntity?> ResolveRuntimeAsync(StateDbContext db, ServerKind kind, string? runtimeId, CancellationToken token) =>
+        kind == ServerKind.Calcite ? null : await RequireJavaRuntimeAsync(db, runtimeId, token);
+
+    private static async Task<JavaRuntimeEntity> RequireJavaRuntimeAsync(StateDbContext db, string? runtimeId, CancellationToken cancellationToken) =>
         await db.JavaRuntimes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runtimeId, cancellationToken)
             ?? throw new PanelException(400, "JAVA_RUNTIME_NOT_FOUND", "The selected Java runtime was not found.");
 
@@ -231,16 +234,28 @@ public sealed partial class ServerInstallerService(
         string? InstallerVersion, int RequiredJavaMajor, bool IsExperimental);
 
     internal async Task<StagedOfficialDistribution> StageOfficialDistributionAsync(
-        ServerEntity server, JavaRuntimeEntity runtime, InstallPlan plan, string stage,
+        ServerEntity server, JavaRuntimeEntity? runtime, InstallPlan plan, string stage,
         Func<int, string, Task> progress, int downloadProgress, int loaderProgress, CancellationToken cancellationToken)
     {
+        if (server.Kind != ServerKind.Calcite)
+            EnsureJavaCompatible(server, runtime!.Major, plan.RequiredJavaMajor);
         await progress(downloadProgress, "Downloading and verifying server files");
         var artifactPath = Path.Combine(stage, plan.Artifact.FileName);
         await downloads.DownloadAsync(plan.Artifact, artifactPath, cancellationToken);
+        if (server.Kind == ServerKind.Calcite)
+        {
+            await CalciteDistribution.ExtractAsync(artifactPath, stage, cancellationToken);
+            File.Delete(artifactPath);
+            // The panel handles process recovery and reviewed updates. Preserve any existing preferences.
+            if (!File.Exists(Path.Combine(paths.Instance(server.Id), "calcite.properties")))
+                await File.WriteAllTextAsync(Path.Combine(stage, "calcite.properties"),
+                    "crash-guard=false\nauto-update=off\n", cancellationToken);
+            return new(LaunchMode.Native, CalciteDistribution.LaunchTarget, plan.Build, null, null, 0, plan.Experimental);
+        }
         if (IsModLoader(server.Kind))
         {
             await progress(loaderProgress, $"Running the verified {server.Kind} installer");
-            var launch = await RunLoaderInstallerAsync(server, runtime.Path, plan, artifactPath, stage, cancellationToken);
+            var launch = await RunLoaderInstallerAsync(server, runtime!.Path, plan, artifactPath, stage, cancellationToken);
             File.Delete(artifactPath);
             Directory.CreateDirectory(Path.Combine(stage, "mods"));
             return new(launch.Mode, launch.Target, null, plan.LoaderVersion, plan.InstallerVersion, plan.RequiredJavaMajor, plan.Experimental);
@@ -365,12 +380,12 @@ public sealed partial class ServerInstallerService(
             PrepareStageDirectory(stage);
             await using var db = await stateFactory.CreateDbContextAsync(token);
             var server = await db.Servers.FindAsync([id], token) ?? throw PanelProblems.NotFound("Server");
-            var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, token);
+            var runtime = await ResolveRuntimeAsync(db, server.Kind, server.JavaRuntimeId, token);
             string installed;
             if (jar is not null)
             {
                 server.RequiredJavaMajor = MinecraftJavaVersion.Required(server.Version);
-                EnsureJavaCompatible(server, runtime.Major, server.RequiredJavaMajor);
+                EnsureJavaCompatible(server, runtime!.Major, server.RequiredJavaMajor);
                 await Progress(30, "Validating the uploaded executable JAR");
                 CustomJarService.ValidateExecutableJar(jar.JarPath);
                 server.LaunchMode = LaunchMode.Jar;
@@ -409,7 +424,7 @@ public sealed partial class ServerInstallerService(
         finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
     }
 
-    private async Task<string> PrepareDistributionAsync(ServerEntity server, JavaRuntimeEntity runtime, string stage,
+    private async Task<string> PrepareDistributionAsync(ServerEntity server, JavaRuntimeEntity? runtime, string stage,
         bool includeExperimental, ModpackService.ClaimedModpack? pack, IReadOnlyCollection<string>? optionalFiles,
         Func<int, string, Task> progress, CancellationToken token)
     {
@@ -417,7 +432,6 @@ public sealed partial class ServerInstallerService(
             ? "Resolving official distribution metadata" : "Resolving modpack server distribution");
         var plan = await catalog.ResolveAsync(server.Kind, server.Version, server.DistributionBuild,
             server.LoaderVersion, server.InstallerVersion, includeExperimental, token);
-        EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
         var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage, progress,
             pack is null ? 25 : 15, pack is null ? 55 : 25, token);
         ApplyStagedDistribution(server, staged);
@@ -452,7 +466,7 @@ public sealed partial class ServerInstallerService(
         var server = await db.Servers.FindAsync([id], cancellationToken) ?? throw PanelProblems.NotFound("Server");
         if (server.State != ServerState.Stopped) throw PanelProblems.Conflict("SERVER_NOT_STOPPED", "Stop the server before updating it.");
         if (server.RecoveryRequired) throw PanelProblems.Conflict("RECOVERY_REQUIRED", "Complete recovery before updating.");
-        var runtime = await RequireJavaRuntimeAsync(db, server.JavaRuntimeId, cancellationToken);
+        var runtime = await ResolveRuntimeAsync(db, server.Kind, server.JavaRuntimeId, cancellationToken);
         var original = SoftwareActivationService.SoftwareMetadataSnapshot.Capture(server);
         var stage = Path.Combine(paths.Staging, $"update-{id:N}-{jobId:N}");
         var rollback = Path.Combine(paths.Staging, $"software-rollback-{id:N}-{jobId:N}");
@@ -465,10 +479,9 @@ public sealed partial class ServerInstallerService(
             await operations.ProgressAsync(jobId, 15, "Resolving latest pinned-version build", cancellationToken);
             var plan = await catalog.ResolveAsync(server.Kind, server.Version, null, null, null, server.IsExperimental, cancellationToken);
             ServerSoftwareService.CheckReview(server, revision, plan);
-            EnsureJavaCompatible(server, runtime.Major, plan.RequiredJavaMajor);
             var staged = await StageOfficialDistributionAsync(server, runtime, plan, stage,
                 (progress, message) => operations.ProgressAsync(jobId, progress, message, cancellationToken), 30, 50, cancellationToken);
-            if (!IsModLoader(server.Kind))
+            if (staged.LaunchMode == LaunchMode.Jar && !IsModLoader(server.Kind))
                 staged = StageLaunchTarget(stage, server.LaunchTarget, staged);
             await operations.ProgressAsync(jobId, 70, $"Activating {staged.LaunchTarget}", cancellationToken);
             activation = activations.Begin(id, stage, rollback, original);
@@ -616,7 +629,9 @@ public sealed partial class ServerInstallerService(
             throw PanelProblems.Validation("A custom JAR import token is only valid for Custom JAR servers.");
         // Velocity is not Mojang software and never runs a world, so it has no EULA to accept.
         ValidateCommon(request.Name, request.Version, request.JavaRuntimeId, request.MemoryMb,
-            request.Port, request.EulaAccepted || request.Kind == ServerKind.Velocity);
+            request.Port, request.EulaAccepted || request.Kind == ServerKind.Velocity, request.Kind);
+        if (request.Kind == ServerKind.Calcite)
+            CalciteDistribution.ValidateSettings(request.JavaRuntimeId, request.LoaderVersion, request.InstallerVersion);
         if (request.Kind == ServerKind.Velocity && (request.LoaderVersion is not null || request.InstallerVersion is not null))
             throw PanelProblems.Validation("Velocity does not use loader or installer versions.");
         if (request.Version.Length > 64 || request.Build?.Length > 64 || request.LoaderVersion?.Length > 64 || request.InstallerVersion?.Length > 64)
@@ -624,10 +639,12 @@ public sealed partial class ServerInstallerService(
     }
 
     private static void ValidateCommon(
-        string name, string version, string javaRuntimeId, int memoryMb, int port, bool eulaAccepted)
+        string name, string version, string? javaRuntimeId, int memoryMb, int port, bool eulaAccepted, ServerKind? kind = null)
     {
-        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(javaRuntimeId))
-            throw PanelProblems.Validation("Name, version, and Java runtime are required.");
+        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(version))
+            throw PanelProblems.Validation("Server name and Minecraft version are required.");
+        if (kind != ServerKind.Calcite && string.IsNullOrWhiteSpace(javaRuntimeId))
+            throw PanelProblems.Validation("A Java runtime is required.");
         if (!eulaAccepted) throw PanelProblems.Validation("You must explicitly accept the Minecraft EULA.");
         if (!NameRegex().IsMatch(name.Trim())) throw PanelProblems.Validation("Server names may contain letters, numbers, spaces, '-' and '_'.");
         if (memoryMb is < PanelOptions.MinimumServerMemoryMb or > 1_048_576 || memoryMb % PanelOptions.ServerMemoryStepMb != 0)

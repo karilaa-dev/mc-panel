@@ -179,7 +179,7 @@ public sealed class PropertiesService(
     {
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Server");
-        EnsureJavaServer(server);
+        EnsureRuntimeAvailable(server);
         return RuntimeDto(server);
     }
 
@@ -190,9 +190,11 @@ public sealed class PropertiesService(
         using var serverLock = await keyedLock.AcquireAsync(id, cancellationToken);
         await using var db = await stateFactory.CreateDbContextAsync(cancellationToken);
         var server = await db.Servers.SingleOrDefaultAsync(x => x.Id == id, cancellationToken) ?? throw PanelProblems.NotFound("Server");
-        EnsureJavaServer(server);
+        EnsureRuntimeAvailable(server);
         EnsureStableState(server, processStatus.IsRunning(id));
-        await ValidateJavaAsync(db, server, dto.JavaRuntimeId, cancellationToken);
+        ValidateJavaSettings(server, dto.JavaRuntimeId, dto.JvmArguments, dto.UseAikarFlags);
+        if (server.Kind != ServerKind.Calcite)
+            await ValidateJavaAsync(db, server, dto.JavaRuntimeId, cancellationToken);
         if (dto.Revision is not null && dto.Revision != RuntimeRevision(server))
             throw PanelProblems.Conflict("CONFIGURATION_CHANGED", "Runtime settings have changed. Review the newer settings before saving.");
         var totalLimitMb = dto.MaximumMemoryMb;
@@ -201,13 +203,16 @@ public sealed class PropertiesService(
         var useAikarFlags = server.Kind != ServerKind.Velocity && dto.UseAikarFlags;
 
         var restartChanged = server.InitialMemoryMb != dto.MaximumMemoryMb || server.MemoryMb != dto.MaximumMemoryMb ||
-            server.JavaRuntimeId != dto.JavaRuntimeId || server.JvmArguments != dto.JvmArguments || ProcessSupervisor.UsesAikarFlags(server) != useAikarFlags;
+            server.JavaRuntimeId != dto.JavaRuntimeId || JvmArguments(server) != dto.JvmArguments || ProcessSupervisor.UsesAikarFlags(server) != useAikarFlags;
         server.InitialMemoryMb = dto.MaximumMemoryMb;
         server.MemoryMb = dto.MaximumMemoryMb;
         server.MemoryLimitMb = totalLimitMb;
         server.JavaRuntimeId = dto.JavaRuntimeId;
-        server.JvmArguments = dto.JvmArguments;
-        server.UseAikarFlags = useAikarFlags;
+        if (server.Kind != ServerKind.Calcite)
+        {
+            server.JvmArguments = dto.JvmArguments;
+            server.UseAikarFlags = useAikarFlags;
+        }
         server.StartOnBoot = dto.StartOnBoot;
         server.CrashRecovery = dto.CrashRecovery;
         server.RestartRequired |= server.State == ServerState.Running && restartChanged;
@@ -235,7 +240,7 @@ public sealed class PropertiesService(
             Boolean(document, "enable-command-block", false), Boolean(document, "allow-flight", false),
             Integer(document, "spawn-protection", 16), Integer(document, "view-distance", 10), Integer(document, "simulation-distance", 10),
             document.Get("level-name") ?? "world", Integer(document, "server-port", server.Port), server.MemoryMb,
-            server.JavaRuntimeId, server.JvmArguments, server.StartOnBoot, server.CrashRecovery,
+            server.JavaRuntimeId, JvmArguments(server), server.StartOnBoot, server.CrashRecovery,
             server.PublicHost is null ? null : GateConfigurationService.FormatAddress(server.PublicHost, server.PublicPort ?? 25565),
             connection.Address, connection.Source, connection.Kind, connection.Note, server.AddressRevision);
     }
@@ -256,6 +261,7 @@ public sealed class PropertiesService(
             throw PanelProblems.Conflict("PORT_IN_USE", "The selected port is already assigned.");
         // A legacy general-settings save can change only the MOTD. A new Java selection
         // still needs the same compatibility check as the dedicated runtime editor.
+        ValidateJavaSettings(server, dto.JavaRuntimeId, dto.JvmArguments, false);
         if (server.JavaRuntimeId != dto.JavaRuntimeId)
             await ValidateJavaAsync(db, server, dto.JavaRuntimeId, cancellationToken);
         var totalLimitMb = dto.MemoryMb;
@@ -274,9 +280,10 @@ public sealed class PropertiesService(
         var updatedText = document.ToString();
         var changedProperties = !fileExists || !string.Equals(originalText, updatedText, StringComparison.Ordinal);
         var portChanged = server.Port != dto.Port;
-        var changedRuntime = server.MemoryMb != dto.MemoryMb || server.InitialMemoryMb != dto.MemoryMb || server.JavaRuntimeId != dto.JavaRuntimeId || server.JvmArguments != dto.JvmArguments || server.Port != dto.Port;
+        var changedRuntime = server.MemoryMb != dto.MemoryMb || server.InitialMemoryMb != dto.MemoryMb || server.JavaRuntimeId != dto.JavaRuntimeId || JvmArguments(server) != dto.JvmArguments || server.Port != dto.Port;
         server.Port = dto.Port; server.MemoryLimitMb = totalLimitMb; server.MemoryMb = dto.MemoryMb; server.InitialMemoryMb = dto.MemoryMb; server.JavaRuntimeId = dto.JavaRuntimeId;
-        server.JvmArguments = dto.JvmArguments; server.StartOnBoot = dto.StartOnBoot; server.CrashRecovery = dto.CrashRecovery;
+        if (server.Kind != ServerKind.Calcite) server.JvmArguments = dto.JvmArguments;
+        server.StartOnBoot = dto.StartOnBoot; server.CrashRecovery = dto.CrashRecovery;
         server.RestartRequired |= server.State == ServerState.Running && (changedProperties || changedRuntime);
         server.UpdatedAt = DateTimeOffset.UtcNow;
         if (portChanged) await gate.MarkBackendChangedAsync(db, id, cancellationToken);
@@ -350,6 +357,20 @@ public sealed class PropertiesService(
         key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
         key.Contains("token", StringComparison.OrdinalIgnoreCase);
 
+    // Preserve dormant JVM preferences when switching between Java and Calcite.
+    private static string JvmArguments(ServerEntity server) => server.Kind == ServerKind.Calcite ? "" : server.JvmArguments;
+
+    private static void ValidateJavaSettings(ServerEntity server, string runtimeId, string arguments, bool preset)
+    {
+        if (server.Kind == ServerKind.Calcite)
+        {
+            if (runtimeId != "" || arguments != "" || preset)
+                throw PanelProblems.Validation("Calcite does not use Java or JVM arguments.");
+        }
+        else if (string.IsNullOrWhiteSpace(runtimeId))
+            throw PanelProblems.Validation("A Java runtime is required.");
+    }
+
     private static async Task ValidateJavaAsync(StateDbContext db, ServerEntity server, string id, CancellationToken token)
     {
         var major = await db.JavaRuntimes.Where(x => x.Id == id).Select(x => (int?)x.Major).SingleOrDefaultAsync(token)
@@ -382,10 +403,12 @@ public sealed class PropertiesService(
         server.MemoryMb,
         server.MemoryMb,
         server.JavaRuntimeId,
-        server.JvmArguments,
+        JvmArguments(server),
         ProcessSupervisor.UsesAikarFlags(server),
         server.StartOnBoot,
-        server.CrashRecovery, RuntimeRevision(server), server.Kind == ServerKind.Velocity ? [] : ProcessSupervisor.AikarFlags,
+        server.CrashRecovery, RuntimeRevision(server),
+        server.Kind is ServerKind.Velocity or ServerKind.Calcite ? [] : ProcessSupervisor.AikarFlags,
+        server.Kind == ServerKind.Calcite ? CalciteDistribution.Arguments(server.Port) :
         server.LaunchMode == LaunchMode.ArgumentFile ? ["@" + server.LaunchTarget, "nogui"] :
             server.Kind == ServerKind.Velocity ? ["-jar", server.LaunchTarget, "--port", server.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)] :
             ["-jar", server.LaunchTarget, "nogui"]);
@@ -398,12 +421,12 @@ public sealed class PropertiesService(
 
     private static void EnsureMinecraft(ServerEntity server)
     {
-        EnsureJavaServer(server);
+        EnsureRuntimeAvailable(server);
         if (server.Kind == ServerKind.Velocity)
             throw new PanelException(404, "VELOCITY_PAGE_UNAVAILABLE", "Velocity has no server.properties. Edit velocity.toml from the Backends page or Files.");
     }
 
-    private static void EnsureJavaServer(ServerEntity server)
+    private static void EnsureRuntimeAvailable(ServerEntity server)
     {
         if (server.Kind == ServerKind.Gate)
             throw new PanelException(404, "GATE_PAGE_UNAVAILABLE", "This Minecraft-only configuration is not available for Gate servers.");
@@ -411,18 +434,18 @@ public sealed class PropertiesService(
 
     private static void ValidateRuntime(RuntimeConfigurationDto dto)
     {
-        if (dto is null || string.IsNullOrWhiteSpace(dto.JavaRuntimeId) || dto.JvmArguments is null)
+        if (dto is null || dto.JavaRuntimeId is null || dto.JvmArguments is null)
             throw PanelProblems.Validation("Required runtime settings cannot be null.");
         if (dto.JvmArguments.Length > MaxJvmArgumentsLength)
             throw PanelProblems.Validation($"JVM arguments may contain at most {MaxJvmArgumentsLength} characters.");
         if (dto.MaximumMemoryMb is < PanelOptions.MinimumServerMemoryMb or > 1_048_576 || dto.MaximumMemoryMb % PanelOptions.ServerMemoryStepMb != 0)
-            throw PanelProblems.Validation("RAM must use 512 MiB steps and be at least 512 MiB. Xms and Xmx are set equally.");
+            throw PanelProblems.Validation("RAM must use 512 MiB steps and be at least 512 MiB.");
     }
 
     private static void Validate(ServerConfigurationDto dto)
     {
         if (dto is null || dto.Motd is null || string.IsNullOrWhiteSpace(dto.GameMode) || string.IsNullOrWhiteSpace(dto.Difficulty) ||
-            string.IsNullOrWhiteSpace(dto.WorldName) || string.IsNullOrWhiteSpace(dto.JavaRuntimeId) || dto.JvmArguments is null)
+            string.IsNullOrWhiteSpace(dto.WorldName) || dto.JavaRuntimeId is null || dto.JvmArguments is null)
             throw PanelProblems.Validation("Required server settings cannot be null.");
         if (dto.Motd.Length > MaxMotdLength)
             throw PanelProblems.Validation($"MOTD may contain at most {MaxMotdLength} characters.");

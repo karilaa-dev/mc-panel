@@ -23,6 +23,25 @@ public sealed class GateBackendCompatibilityServiceTests : IDisposable
         File.WriteAllText(_paths.GateBungeeGuardSecret(_settings.ServerId), "guard-token");
     }
 
+    [Fact]
+    public async Task Calcite_checks_modern_forwarding_in_its_own_properties_without_disclosing_secrets()
+    {
+        _backend.Kind = ServerKind.Calcite;
+        Write("server.properties", "online-mode=true\nserver-ip=127.0.0.1");
+        Write("spigot.yml", "settings: {bungeecord: true}");
+        Write("calcite.properties", "velocity-forwarding=true\nvelocity-secret=test-secret");
+        var report = await Check();
+        Assert.Empty(report.Problems);
+        Assert.Contains(report.Settings, x => x.Setting == "velocity-secret" && x.Status == "Passed");
+        Assert.DoesNotContain("test-secret", JsonSerializer.Serialize(report));
+        Write("calcite.properties", "velocity-forwarding=true\nvelocity-secret=other-secret");
+        report = await Check();
+        Assert.Contains(report.Problems, x => x.Contains("velocity-secret must match"));
+        Assert.DoesNotContain("other-secret", JsonSerializer.Serialize(report));
+        _settings.ClassicForwardingMode = GateForwardingMode.Legacy;
+        Assert.Contains((await Check()).Problems, x => x.Contains("does not support Legacy"));
+    }
+
     [Theory]
     [InlineData(GateMode.Lite, GateForwardingMode.Velocity)]
     [InlineData(GateMode.Classic, GateForwardingMode.Velocity)]

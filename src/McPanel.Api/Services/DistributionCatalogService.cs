@@ -12,7 +12,7 @@ using Microsoft.Extensions.Options;
 
 namespace McPanel.Api.Services;
 
-public enum DownloadPolicy { Distribution, Modrinth, Mrpack, Gate }
+public enum DownloadPolicy { Distribution, Modrinth, Mrpack, Gate, Calcite }
 public sealed record DownloadArtifact(
     Uri Url, string HashAlgorithm, string Hash, long? Size, string FileName,
     DownloadPolicy Policy = DownloadPolicy.Distribution);
@@ -64,6 +64,11 @@ public sealed class ValidatedDownloadClient(IHttpClientFactory clients, IOptions
     {
         "api.github.com", "github.com", "objects.githubusercontent.com",
         "release-assets.githubusercontent.com"
+    };
+
+    private static readonly HashSet<string> CalciteHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "calcitemc.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"
     };
 
     public Task<JsonDocument> JsonAsync(Uri uri, CancellationToken token, DownloadPolicy policy = DownloadPolicy.Distribution, long maximumBytes = MaximumMetadataBytes) =>
@@ -242,6 +247,7 @@ public sealed class ValidatedDownloadClient(IHttpClientFactory clients, IOptions
             DownloadPolicy.Modrinth => ModrinthHosts,
             DownloadPolicy.Mrpack => MrpackHosts,
             DownloadPolicy.Gate => GateHosts,
+            DownloadPolicy.Calcite => CalciteHosts,
             _ => DistributionHosts
         };
         if (uri.Scheme != Uri.UriSchemeHttps || !hosts.Contains(uri.IdnHost) || !string.IsNullOrEmpty(uri.UserInfo) || !uri.IsDefaultPort)
@@ -271,7 +277,8 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
             var forgeBuildsTask = GetForgeBuildsAsync(cancellationToken);
             var neoForgeBuildsTask = GetNeoForgeBuildsAsync(cancellationToken);
             var velocityTask = GetVelocityCatalogAsync(cancellationToken);
-            await Task.WhenAll(mojangTask, paperTask, fabricGamesTask, loadersTask, installersTask, forgeBuildsTask, neoForgeBuildsTask, velocityTask);
+            var calciteTask = GetCalciteCatalogAsync(cancellationToken);
+            await Task.WhenAll(mojangTask, paperTask, fabricGamesTask, loadersTask, installersTask, forgeBuildsTask, neoForgeBuildsTask, velocityTask, calciteTask);
             var mojang = await mojangTask;
             // Mojang's Piston metadata first exposes a dedicated server artifact at 1.2.5.
             // Later manifest entries (including snapshots) are artifact-bearing; older client-only
@@ -291,12 +298,14 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
                 catch (Exception exception) { logger.LogDebug(exception, "Paper builds unavailable for {Version}", version); }
             });
             var velocity = await velocityTask;
+            var calcite = await calciteTask;
             var value = new CatalogDto(
                 artifactMojang.Select(x => x.Id).ToList(), paper, fabric, forge, neoForge,
                 paperBuilds, await loadersTask, await installersTask, forgeBuilds, neoForgeBuilds, DateTimeOffset.UtcNow,
                 velocity.Select(x => x.Version).ToList(),
                 velocity.ToDictionary(x => x.Version, x => x.Builds, StringComparer.Ordinal),
-                velocity.ToDictionary(x => x.Version, x => x.RequiredJava, StringComparer.Ordinal));
+                velocity.ToDictionary(x => x.Version, x => x.RequiredJava, StringComparer.Ordinal),
+                calcite.Keys.ToList(), calcite);
             _cache = (value, DateTimeOffset.UtcNow.AddMinutes(15));
             var fabricGames = (await fabricGamesTask).ToDictionary(x => x.Version, x => x.Stable, StringComparer.Ordinal);
             var releaseVersions = artifactMojang.Where(x => x.Type == "release").Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
@@ -321,6 +330,7 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
     {
         return kind switch
         {
+            ServerKind.Calcite => await CalciteDistribution.ResolveAsync(http, version, build, includeExperimental, cancellationToken),
             ServerKind.Vanilla => await ResolveVanillaAsync(version, includeExperimental, cancellationToken),
             ServerKind.Paper => await ResolvePaperAsync(version, build, includeExperimental, cancellationToken),
             ServerKind.Fabric => await ResolveFabricAsync(version, loader, installer, includeExperimental, cancellationToken),
@@ -329,6 +339,16 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
             ServerKind.Velocity => await ResolveVelocityAsync(version, build, includeExperimental, cancellationToken),
             _ => throw PanelProblems.Validation("Unsupported server distribution.")
         };
+    }
+
+    private async Task<IReadOnlyDictionary<string, IReadOnlyList<PaperBuildDto>>> GetCalciteCatalogAsync(CancellationToken token)
+    {
+        try { return await CalciteDistribution.CatalogAsync(http, token); }
+        catch (Exception exception) when (!token.IsCancellationRequested)
+        {
+            logger.LogDebug(exception, "Calcite releases unavailable");
+            return new Dictionary<string, IReadOnlyList<PaperBuildDto>>();
+        }
     }
 
     private async Task<InstallPlan> ResolveVanillaAsync(string version, bool includeExperimental, CancellationToken cancellationToken)
@@ -692,6 +712,9 @@ public sealed class DistributionCatalogService(ValidatedDownloadClient http, ILo
 
     private static CatalogDto FilterStable(CatalogDto value) => value with
     {
+        Calcite = value.CalciteBuilds?.Where(x => x.Value.Any(y => !y.Experimental)).Select(x => x.Key).ToList(),
+        CalciteBuilds = value.CalciteBuilds?.Where(x => x.Value.Any(y => !y.Experimental))
+            .ToDictionary(x => x.Key, x => (IReadOnlyList<PaperBuildDto>)x.Value.Where(y => !y.Experimental).ToList(), StringComparer.Ordinal),
         PaperBuilds = value.PaperBuilds.ToDictionary(x => x.Key, x => (IReadOnlyList<PaperBuildDto>)x.Value.Where(y => !y.Experimental).ToList()),
         VelocityBuilds = value.VelocityBuilds?.ToDictionary(x => x.Key, x => (IReadOnlyList<PaperBuildDto>)x.Value.Where(y => !y.Experimental).ToList(), StringComparer.Ordinal),
         FabricLoaders = value.FabricLoaders.Where(x => x.Stable).ToList(), FabricInstallers = value.FabricInstallers.Where(x => x.Stable).ToList(),

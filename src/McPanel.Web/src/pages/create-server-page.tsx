@@ -91,7 +91,7 @@ const sourceOptions = [
   {
     value: "Official",
     title: "Official server core",
-    description: "Verified Vanilla, Paper, Fabric, Forge, or NeoForge downloads.",
+    description: "Verified Vanilla, Paper, Fabric, Forge, NeoForge, or Calcite downloads.",
   },
   { value: "CustomJar", title: "Custom JAR", description: "Upload your own executable server JAR." },
   { value: "Modpack", title: "Modrinth modpack", description: "Install a pack from Modrinth or a local .mrpack file." },
@@ -99,6 +99,7 @@ const sourceOptions = [
 const coreOptions = [
   { value: "Vanilla", title: "Vanilla", description: "The official Mojang server." },
   { value: "Paper", title: "Paper", description: "Fast and stable, with plugin support." },
+  { value: "Calcite", title: "Calcite", description: "Native Linux server with Calx and WebAssembly plugins. No Java required." },
   { value: "Fabric", title: "Fabric", description: "Lightweight, modern mod loader." },
   { value: "Forge", title: "Forge", description: "The long-standing mod loader." },
   { value: "NeoForge", title: "NeoForge", description: "Community fork of Forge for current versions." },
@@ -216,6 +217,12 @@ export function CreateServerPage() {
   const velocity = creationPath === "Velocity"
   const [source, setSource] = useState<InstallSource>("Official")
   const [kind, setKind] = useState<ServerKind>("Paper")
+  const calcite = creationPath === "Regular" && source === "Official" && kind === "Calcite"
+  const stepInfo = (id: CreationStep) => {
+    if (calcite && id === "runtime") return { title: "Memory", description: "Set the memory limit for the Calcite process." }
+    if (calcite && id === "version") return { title: "Version", description: "Select the Minecraft version and Calcite build." }
+    return creationSteps[id]
+  }
   const jarUpload = useCustomJarUpload()
   const customJar = jarUpload.data
   const [packInspection, setPackInspection] = useState<ModpackInspectionDto>()
@@ -246,7 +253,7 @@ export function CreateServerPage() {
     enabled: catalogNeeded,
   })
   const { data: catalog, isLoading: catalogLoading } = catalogQuery
-  const javaQuery = useQuery({ queryKey: ["java"], queryFn: api.java, enabled: creationPath !== "Gate" })
+  const javaQuery = useQuery({ queryKey: ["java"], queryFn: api.java, enabled: creationPath !== "Gate" && !calcite })
   const rescan = useMutation({
     mutationFn: api.rescanJava,
     onSuccess: (runtimes) => {
@@ -328,7 +335,7 @@ export function CreateServerPage() {
   })
   const uploadReady = !staged || (!expired && !check.isError && !check.isFetching && check.isSuccess)
   const staleBuild = catalogNeeded && (release.stale || Boolean(selectedVersion && selectedVersion !== version))
-  const staleJava = !!selectedJavaId && javaId !== selectedJavaId
+  const staleJava = !calcite && !!selectedJavaId && javaId !== selectedJavaId
   const gateStale = !!gateVersion && gateVersion !== selectedGateVersion
   const installations = servers.reduce((sum, s) => sum + s.memoryMb, 0)
   const activeMemory = servers
@@ -344,7 +351,7 @@ export function CreateServerPage() {
     version && distributionReady && !staleBuild && !expired && (!catalogNeeded || !catalogQuery.isError)
   )
   const runtimeReady = Boolean(
-    javaId && !staleJava && !javaQuery.isError && memoryCapacityAvailable && !system.isPending
+    (calcite || (javaId && !staleJava && !javaQuery.isError)) && memoryCapacityAvailable && !system.isPending
   )
   const canAdvance = step === "type" || (step === "version" ? versionReady : versionReady && runtimeReady)
   const submitReady = versionReady && runtimeReady && uploadReady && !blocked
@@ -507,7 +514,7 @@ export function CreateServerPage() {
             Server name, port and memory restored. Review your choices and reselect any uploads.
           </p>
         )}
-        <Stepper steps={steps.map((id) => creationSteps[id].title)} current={index + 1} />
+        <Stepper steps={steps.map((id) => stepInfo(id).title)} current={index + 1} />
         {unknownRequest && (
           <div tabIndex={-1} ref={review} role="alert" aria-label="Installation confirmation">
             <Banner
@@ -587,8 +594,8 @@ export function CreateServerPage() {
           />
         )}
         <Section
-          title={creationSteps[step].title}
-          description={(velocity && velocityStepDescriptions[step]) || creationSteps[step].description}
+          title={stepInfo(step).title}
+          description={(velocity && velocityStepDescriptions[step]) || stepInfo(step).description}
           footer={<div className="flex w-full items-center justify-between gap-3">{footer}</div>}
         >
           <div>
@@ -772,7 +779,7 @@ export function CreateServerPage() {
                 <SwitchField
                   id="experimental"
                   label="Show experimental versions"
-                  description={velocity ? "Includes snapshot versions and beta builds."
+                  description={calcite ? "Include nightly Calcite builds." : velocity ? "Includes snapshot versions and beta builds."
                     : "Includes snapshots, unstable loader tools, and non-recommended builds."}
                   checked={showExperimental}
                   onCheckedChange={setShowExperimental}
@@ -814,40 +821,44 @@ export function CreateServerPage() {
 
             {step === "runtime" && (
               <FormStack>
-                {javaQuery.isPending ? (
-                  <Skeleton className="h-16" />
-                ) : javaQuery.isError ? (
-                  <QueryFeedback query={javaQuery} title="Java discovery unavailable" />
-                ) : compatibleJava.length ? (
-                  <Select
-                    label="Java runtime"
-                    className="w-full"
-                    placeholder="Choose Java"
-                    items={compatibleJava.map((item) => ({
-                      value: item.id,
-                      label: `Java ${item.major} · ${item.vendor}`,
-                    }))}
-                    value={javaId}
-                    onValueChange={(value) => value && setSelectedJavaId(value as string)}
-                  />
-                ) : (
-                  <ErrorBanner
-                    title={`Java ${requiredJava}+ is required`}
-                    description="Install a compatible Java runtime on the host, then rescan from the Java page."
-                  />
+                {!calcite && (
+                  <>
+                    {javaQuery.isPending ? (
+                      <Skeleton className="h-16" />
+                    ) : javaQuery.isError ? (
+                      <QueryFeedback query={javaQuery} title="Java discovery unavailable" />
+                    ) : compatibleJava.length ? (
+                      <Select
+                        label="Java runtime"
+                        className="w-full"
+                        placeholder="Choose Java"
+                        items={compatibleJava.map((item) => ({
+                          value: item.id,
+                          label: `Java ${item.major} · ${item.vendor}`,
+                        }))}
+                        value={javaId}
+                        onValueChange={(value) => value && setSelectedJavaId(value as string)}
+                      />
+                    ) : (
+                      <ErrorBanner
+                        title={`Java ${requiredJava}+ is required`}
+                        description="Install a compatible Java runtime on the host, then rescan from the Java page."
+                      />
+                    )}
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <p className="basis-full text-kumo-subtle">
+                        {serverKind} {version} requires Java {requiredJava}
+                        {serverKind === "Forge" && requiredJava === 8 ? " exactly" : " or newer"}.
+                      </p>
+                      <Button loading={rescan.isPending} onClick={() => rescan.mutate()}>
+                        Rescan Java
+                      </Button>
+                      <a className="text-kumo-link underline" href="/java" target="_blank" rel="noreferrer">
+                        Add Java in a new tab
+                      </a>
+                    </div>
+                  </>
                 )}
-                <div className="flex flex-wrap items-center gap-2 text-sm">
-                  <p className="basis-full text-kumo-subtle">
-                    {serverKind} {version} requires Java {requiredJava}
-                    {serverKind === "Forge" && requiredJava === 8 ? " exactly" : " or newer"}.
-                  </p>
-                  <Button loading={rescan.isPending} onClick={() => rescan.mutate()}>
-                    Rescan Java
-                  </Button>
-                  <a className="text-kumo-link underline" href="/java" target="_blank" rel="noreferrer">
-                    Add Java in a new tab
-                  </a>
-                </div>
                 <QueryFeedback query={system} title="Host capacity unknown" />
                 {selectedRuntime && (
                   <Banner
@@ -862,14 +873,17 @@ export function CreateServerPage() {
                 )}
                 {memoryCapacityAvailable ? (
                   <MemoryField
+                    label={calcite ? "Process memory limit" : undefined}
                     valueMb={effectiveMemoryMb}
                     limitMb={supportedMemoryLimitMb}
                     onChange={(value) => setMemoryMb(clampMemoryMb(value, supportedMemoryLimitMb, MEMORY_MIN_MB))}
                     description={
                       <>
-                        {systemInfo
-                          ? `Java can use additional memory outside the heap. Maximum selectable heap size: ${gib(supportedMemoryLimitMb)}.`
-                          : "Host capacity unknown. The slider uses a temporary estimate."}
+                        {calcite
+                          ? "This limit covers the entire native process, including plugins."
+                          : systemInfo
+                            ? `Java can use additional memory outside the heap. Maximum selectable heap size: ${gib(supportedMemoryLimitMb)}.`
+                            : "Host capacity unknown. The slider uses a temporary estimate."}
                         {roster.data && (
                           <span className="mt-1 block">
                             {gib(activeMemory)} assigned to active servers · {gib(installations)} configured across all
@@ -903,7 +917,7 @@ export function CreateServerPage() {
                 ) : (
                   <ErrorBanner
                     title="Not enough allocatable host RAM"
-                    description={`A server needs at least a 0.5 GiB heap, but the host has ${gib(hostTotalMemoryLimitMb)}.`}
+                    description={`A server needs at least 0.5 GiB of memory, but the host has ${gib(hostTotalMemoryLimitMb)}.`}
                   />
                 )}
               </FormStack>
@@ -954,7 +968,7 @@ export function CreateServerPage() {
                         value: [
                           serverKind,
                           version,
-                          (velocity || serverKind === "Paper") &&
+                          (velocity || calcite || serverKind === "Paper") &&
                             (build ? `build ${build}` : "latest compatible build"),
                         ]
                           .filter(Boolean)
@@ -978,11 +992,13 @@ export function CreateServerPage() {
                           : []),
                       {
                         label: "Runtime",
-                        value: selectedRuntime
-                          ? `Java ${selectedRuntime.major} · ${selectedRuntime.vendor}`
-                          : "Unavailable",
+                        value: calcite
+                          ? "Native Linux executable"
+                          : selectedRuntime
+                            ? `Java ${selectedRuntime.major} · ${selectedRuntime.vendor}`
+                            : "Unavailable",
                       },
-                      { label: "Heap", value: gib(effectiveMemoryMb) },
+                      { label: calcite ? "Process memory limit" : "Heap", value: gib(effectiveMemoryMb) },
                     ]}
                   />
                   {catalogNeeded && showExperimental && (

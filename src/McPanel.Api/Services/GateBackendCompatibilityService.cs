@@ -31,12 +31,14 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
             try
             {
                 var properties = PropertiesDocument.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "server.properties"), token));
-                report.Boolean("server.properties", "online-mode", properties.Get("online-mode"), true, lite,
+                var calciteForwarding = backend.Kind == ServerKind.Calcite && forwarding == GateForwardingMode.Velocity;
+                report.Boolean("server.properties", "online-mode", properties.Get("online-mode"), true, calciteForwarding ? null : lite,
                     lite ? "Lite does not authenticate players. Set online-mode=true unless another authentication system is intentional."
                         : _velocitySecret is not null
                             ? "Velocity requires online-mode=false on the backend. Restrict direct access and review player UUIDs before changing an existing world."
                             : "Classic requires online-mode=false. Edit server.properties manually and restart the backend. Use Lite to keep backend authentication. Review player UUIDs before changing an existing world.",
-                    lite ? "Warning" : "Problem");
+                    lite ? "Warning" : "Problem",
+                    calciteForwarding ? "Calcite ignores online-mode when Velocity forwarding is enabled." : null);
                 if (SupportsSecureProfiles(backend.Version) || properties.Get("enforce-secure-profile") is not null)
                     report.Boolean("server.properties", "enforce-secure-profile", properties.Get("enforce-secure-profile"), SupportsSecureProfiles(backend.Version),
                         !lite && forwarding != GateForwardingMode.Velocity ? false : null,
@@ -71,6 +73,8 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
                     !lite && classic.ProxyProtocolBackend ? "Problem" : "Passed",
                     !lite && classic.ProxyProtocolBackend ? "Vanilla cannot receive PROXY protocol. Disable Gate's backend PROXY protocol setting." : $"{Proxy} sends no PROXY protocol header, as required by Vanilla.");
             }
+            else if (backend.Kind == ServerKind.Calcite)
+                await CheckCalciteAsync(settings, directory, forwarding, !lite && classic.ProxyProtocolBackend, report, token);
             else if (backend.Kind == ServerKind.Paper || File.Exists(Path.Combine(directory, "spigot.yml")) ||
                      File.Exists(Path.Combine(directory, "config", "paper-global.yml")) || File.Exists(Path.Combine(directory, "paper.yml")))
                 await CheckPaperAsync(settings, backend, report, token);
@@ -168,6 +172,34 @@ public sealed class GateBackendCompatibilityService(PanelPaths paths)
         catch (Exception exception) when (IsReadFailure(exception) || exception is YamlException)
         {
             report.Add(reading, "Configuration file", "Unreadable or invalid", "Valid readable YAML", "Problem", $"Cannot verify {reading}. Repair invalid YAML or setting types and check file permissions, then check again.");
+        }
+    }
+
+    private async Task CheckCalciteAsync(GateSettingsEntity settings, string directory, GateForwardingMode forwarding,
+        bool proxyProtocol, Report report, CancellationToken token)
+    {
+        const string file = "calcite.properties";
+        if (forwarding is GateForwardingMode.Legacy or GateForwardingMode.BungeeGuard)
+            report.Add(file, "Player forwarding", "Modern or none", forwarding.ToString(), "Problem",
+                $"Calcite does not support {forwarding}. Choose modern Velocity forwarding or none.");
+        if (proxyProtocol)
+            report.Add(file, "Backend PROXY protocol", "Not verified", "Enabled", "Unknown",
+                "Check that this Calcite build accepts PROXY protocol before allowing players to join.");
+        try
+        {
+            var path = Path.Combine(directory, file);
+            if (new FileInfo(path).LinkTarget is not null) throw new InvalidDataException();
+            var config = File.Exists(path) ? PropertiesDocument.Parse(await File.ReadAllTextAsync(path, token)) : PropertiesDocument.Empty();
+            var modern = forwarding == GateForwardingMode.Velocity;
+            report.Boolean(file, "velocity-forwarding", config.Get("velocity-forwarding"), false, modern,
+                modern ? "Set velocity-forwarding=true and configure the shared secret." : "Set velocity-forwarding=false.");
+            if (modern)
+                await CheckSecretAsync(paths.GateVelocitySecret(settings.ServerId), config.Get("velocity-secret"), file, "velocity-secret", report, token);
+        }
+        catch (Exception exception) when (IsReadFailure(exception))
+        {
+            report.Add(file, "Configuration file", "Unreadable or invalid", "Readable properties", "Problem",
+                "Check calcite.properties and the proxy forwarding settings.");
         }
     }
 

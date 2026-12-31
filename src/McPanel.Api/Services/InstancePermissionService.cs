@@ -73,8 +73,9 @@ public sealed class InstancePermissionService(
         if (velocity is not null) ProtectVelocitySecret(velocity);
     }
 
-    internal static void ProtectExportedSecrets(ServerKind kind, string stagedRoot, string instanceRoot)
+    internal static void ApplyExportPermissions(ServerKind kind, string stagedRoot, string instanceRoot)
     {
+        if (kind == ServerKind.Calcite) CalciteDistribution.MakeExecutable(stagedRoot);
         if (kind != ServerKind.Velocity || OperatingSystem.IsWindows()) return;
         var scope = VelocityProxyService.SecretScope(stagedRoot, instanceRoot);
         if (!scope.ConfigTrusted) NormalizeTree(stagedRoot, privateInstance: true, velocity: scope);

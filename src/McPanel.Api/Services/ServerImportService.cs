@@ -611,7 +611,7 @@ public sealed partial class ServerImportService(
         var name = request.Name?.Trim() ?? "";
         if (!NameRegex().IsMatch(name))
             throw Usage("IMPORT_NAME_INVALID", "Server names may contain letters, numbers, spaces, '-' and '_' and must be 2 to 48 characters.", "name");
-        if (request.Kind is ServerKind.Gate or ServerKind.Velocity)
+        if (request.Kind is ServerKind.Gate or ServerKind.Velocity or ServerKind.Calcite)
             throw Usage("IMPORT_KIND_INVALID", $"{request.Kind} installations cannot be imported with import-server.", "kind");
         var version = request.Version?.Trim() ?? "";
         if (version.Length is < 1 or > 64)

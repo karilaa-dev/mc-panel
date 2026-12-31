@@ -13,7 +13,7 @@ using Microsoft.Data.Sqlite;
 namespace McPanel.Api.Services;
 
 public enum RuntimeProcessState { Starting, Running, Stopping, Stopped, Crashed }
-public enum RuntimeWorkloadKind { Minecraft, Gate }
+public enum RuntimeWorkloadKind { Minecraft, Gate, Calcite }
 
 public sealed record RuntimeLaunchRequest(
     Guid ServerId, string JavaExecutable, string WorkingDirectory, IReadOnlyList<string> Arguments,
@@ -481,7 +481,7 @@ internal sealed partial class RuntimeEngine(
         Process process;
         try
         {
-            workload = cgroups.Create(launch.ServerId, launch.WorkloadKind == RuntimeWorkloadKind.Gate ? launch.MemoryLimitMb : null);
+            workload = cgroups.Create(launch.ServerId, launch.WorkloadKind is RuntimeWorkloadKind.Gate or RuntimeWorkloadKind.Calcite ? launch.MemoryLimitMb : null);
             var start = new ProcessStartInfo
             {
                 FileName = launch.JavaExecutable,
@@ -743,7 +743,17 @@ internal sealed partial class RuntimeEngine(
         if (launch.Arguments.Count is < 2 or > 256 || launch.Arguments.Any(x => x.Length > 4096 || x.Contains('\0')))
             throw new InvalidDataException("The workload argument list is invalid.");
         if (launch.GracefulStopSeconds is < 1 or > 600) throw new InvalidDataException("The runtime stop timeout is invalid.");
-        if (launch.WorkloadKind == RuntimeWorkloadKind.Gate)
+        if (launch.WorkloadKind == RuntimeWorkloadKind.Calcite)
+        {
+            if (launch.JavaExecutable != CalciteDistribution.Executable(work) ||
+                launch.GamePort is not (>= 1024 and <= 65535) ||
+                !launch.Arguments.SequenceEqual(CalciteDistribution.Arguments(launch.GamePort.Value)) ||
+                launch.ApiPort is not null || launch.VelocitySecretFile is not null || launch.BungeeGuardSecretFile is not null ||
+                launch.MemoryLimitMb is < PanelOptions.MinimumServerMemoryMb or > 1_048_576 ||
+                launch.MemoryLimitMb % PanelOptions.ServerMemoryStepMb != 0)
+                throw new InvalidDataException("The Calcite runtime request is invalid.");
+        }
+        else if (launch.WorkloadKind == RuntimeWorkloadKind.Gate)
         {
             var versions = Path.GetFullPath(paths.GateVersions(launch.ServerId)) + Path.DirectorySeparatorChar;
             if (!Path.GetFullPath(launch.JavaExecutable).StartsWith(versions, StringComparison.Ordinal) ||
